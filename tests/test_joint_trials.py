@@ -558,7 +558,17 @@ def test_unsampled_banks_defer_non_default_layouts_and_pricing(monkeypatch):
     # none: a bank prices only in its first round, never in a later pass of the trial.
     prepared = [b for b in banks if b._arms_ready]
     assert len(prepared) == td._ROUND_BANKS
-    assert all(all(s is not None for s in b._layouts) for b in prepared if b._layouts is not None)
+    assert all(_holds_live_layouts(b) for b in prepared)
+
+
+def _holds_live_layouts(bank):
+    """Whether a bank that prepared its arms holds the candidate layout of every arm its
+    trial still plays (how many arms a round drops depends on the timings, so the layouts of
+    dropped arms may or may not be there); a locked bank holds none."""
+    if bank._layouts is None:
+        return True
+    tr = _trial.trial(td._trial_key(bank), bank._joint_arms)
+    return all(bank._layouts[bank._arm_rank(a)] is not None for a in tr.live())
 
 
 def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
@@ -583,17 +593,13 @@ def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
             break
         TimeDomainFilterBank.filter_series_many([(b, data, {}) for b in banks])
     calls_after_cohort_warmup = len(priced_calls)
-    ever_sampled = sum(
-        1 for b in banks
-        if b._layouts is None or any(s is not None for s in b._layouts[1:])
-    )
+    ever_sampled = sum(1 for b in banks if b._layouts is None or b._arms_ready)
     if any(b._in_trial for b in banks):
         assert ever_sampled <= td._TRIAL_SAMPLE_BANKS
         # A sampled bank built every candidate layout in its first round (_prepare_arms): what
         # keeps later rounds from pricing, whichever configurations the trial's passes reach.
-        for b in banks:
-            if b._layouts is not None and any(s is not None for s in b._layouts[1:]):
-                assert all(s is not None for s in b._layouts)
+        # It holds the layout of every arm still live; a dropped arm's is freed at once.
+        assert all(_holds_live_layouts(b) for b in banks if b._arms_ready)
 
     for _ in range(_calls_to_lock(banks[0])):
         if all(not b._in_trial for b in banks):
