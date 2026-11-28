@@ -364,7 +364,8 @@ class Choice:
              config: Optional[Callable[[Hashable], Hashable]] = None,
              warm: Optional[Callable[[Hashable], Any]] = None,
              keep: Optional[Callable[[Any], Any]] = None,
-             cost: Optional[Callable[[Hashable, float], float]] = None):
+             cost: Optional[Callable[[Hashable, float], float]] = None,
+             note: Optional[Callable[[Dict[Hashable, float]], None]] = None):
         """One call of a paired choice, on its real input: the result of run(candidate).
 
         Locked, the winner runs once. Open, every live candidate runs the same call back to
@@ -381,7 +382,8 @@ class Choice:
         preference's result as soon as it is run, before another candidate's run can reuse
         its buffers. cost(candidate, seconds) is what the round holds for a candidate whose
         timed run took `seconds` (default: the seconds): a joint trial's full cost of an arm
-        (_trial.run_round)."""
+        (_trial.run_round). note(round) sees the round before the rule judges it (a log line
+        that comes before the lock's)."""
         if self.winner is not None or playing():
             return run(self.winner if self.winner is not None else self.preference)
         ran = set() if ran is None else ran
@@ -407,6 +409,8 @@ class Choice:
         if all(t > 0 for t in times.values()):     # a clock that did not move times nothing
             if cost is not None:
                 times = {c: cost(c, t) for c, t in times.items()}
+            if note is not None:
+                note(times)
             with _AUTOTUNE_LOCK:
                 self.round(times)
         return out

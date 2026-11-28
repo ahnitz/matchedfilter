@@ -500,3 +500,17 @@ library chooses the execution.
   within the pairs' scatter, chain records of 1,994 plans and triggers identical; goldens
   0 differ on both devices. The trial's two-bank replays on a GPU scatter: n=model read 0.87-0.98 of
   the default where the whole-batch replay read 1.01-1.03 and the job 1.00; not changed.
+- 2026-11-28: follow-ups to the bank trial's full cost. A dropped arm's candidate layouts are
+  freed when it is dropped, and the lock frees the losers' plans explicitly (it no longer makes
+  a plan for a group that had none, only to evict it). The round that locks the trial was
+  already the last one played; its log line now comes before the lock's. On the Radeon a cold
+  job's device memory is not changed by either (base and branch peak 1983 MiB); what raises a
+  cold job's peak there (1983 against 1113 MiB warm) is the first search's arena lease: the GPU
+  kernel trial alone raises it to 1596 MiB, the bank trial alone not at all, and both in the
+  first search to 1983 MiB, and an arena keeps the blocks it grew for the rest of the process.
+  On the RTX 6000 the base's bank trial took the first search's batches long enough that the
+  kernel trial began in the second search; the branch's trial locks after three rounds. The
+  trial's timed replay reruns a recorded call plan: on the Radeon a replay costs 0.07-0.28 ms of
+  host time per call where a production call costs 1.1-1.2 ms, all host, with the device 0.08-
+  0.10 ms; a production leaf call is host-bound at both block sizes, and the replay times mostly
+  the device. Not changed here; a node measurement is ready (followups/node_fidelity.sh).

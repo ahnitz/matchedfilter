@@ -32,6 +32,12 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Changed
 
+- A bank's joint trial frees an arm's candidate layouts when it drops the arm (one that can
+  no longer win, or every other one when a challenger goes to confirmation), not at the lock:
+  their plans and what the device holds for them go at once (`_release_layouts`). At the lock
+  the losing layouts' plans are let go explicitly too, and a group whose plan was never made
+  is no longer given one just to evict its caches. Each round's log line now comes before the
+  lock it leads to; the round that locks was the last one played, and still is.
 - A bank's joint trial weighs each arm's full cost over the work the bank will do: the setup
   the arm's lock makes a bank pay beyond the cheapest arm's, plus its timed calls times the
   calls the bank gets. Before, it weighed the timed calls alone, and on a cluster GPU it locked

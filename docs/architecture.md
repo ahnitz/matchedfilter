@@ -580,6 +580,10 @@ key:
     so banks on different devices sharing a cost file keep different locks. A lock stored
     under the earlier `bank|` key was judged on the calls alone and is not read,
     so a machine runs the trial once more (`tools/migrate_cost_file.py` removes those records).
+- **Dropped arms** (an arm that can no longer win, or the others when a challenger goes
+  to confirmation) never run again: a bank frees their candidate layouts at once
+  (`TimeDomainFilterBank._release_layouts`), keeping the default's layout (the others are
+  built from its templates) and any layout a live arm shares; the lock frees the rest.
 - **Coordinate passes** (`_trial.current_pass`). A first pass offers `default` and the arms
   that move one dimension. A pass that locks an arm other than its base opens the next pass
   around that arm, with each dimension it has not moved moved too (`_settings.around`). The

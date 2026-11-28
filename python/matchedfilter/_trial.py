@@ -226,14 +226,17 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
         (settle or replay)()
 
     ch = tr.choice
+
+    def note(values):
+        # logged before the rule judges the round, so a lock it makes is logged after it
+        _log_autotune("%s round %d: %s", ch.what, tr.rounds + 1,
+                      {a: "%.3g" % (v / max(work, 1e-30)) for a, v in values.items()})
     try:
         res = ch.play(run, set(), config=lambda a: tuple(s.arm_config(a) for s in subjects),
-                      warm=warm, keep=keep, cost=cost)
+                      warm=warm, keep=keep, cost=cost, note=note)
     except BaseException:
         use(ch.preference)
         raise
-    _log_autotune("%s round %d: %s", ch.what, tr.rounds,
-                  {a: "%.3g" % (v[-1] / max(work, 1e-30)) for a, v in ch.samples.items() if v})
     w = tr.winner
     for s in subjects:
         if w is not None:

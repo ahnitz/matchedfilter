@@ -415,6 +415,11 @@ def _joint_round(jobs):
             for b in banks:
                 if b._in_trial:
                     b._lock_arm(tr.winner)
+        else:
+            # an arm the round dropped never runs again: its layouts go now, not at the lock
+            live = {_rank_in(tr._sig, a) for a in tr.live()}
+            for b in banks:
+                b._release_layouts(live)
         for j, r in zip(idx, res):
             out[j] = r
         timed.update(idx)
@@ -439,6 +444,24 @@ def _life(bank) -> int:
     itself in the calls seen (the default, the preference, stands otherwise)."""
     life = getattr(bank, "_life_calls", None)
     return int(life) if life else max(int(getattr(bank, "_calls_seen", 0)), 1)
+
+
+def _free_layouts(snapshots):
+    """Free the plans of these candidate layouts (TimeDomainFilterBank snapshots no arm runs
+    any more), on the device too: each group's plan is let go, and the GPU contexts they
+    used drain and evict their caches, which LRU would evict only under pressure. A group
+    whose plan was never made is left alone (reading its plan would make one)."""
+    ctxs = {}
+    for snap in snapshots:
+        for g in snap.get('_built') or []:
+            plan = g.__dict__.get('_plan')
+            ctx = getattr(plan, '_gpu', None)
+            if ctx is not None:
+                ctxs[id(ctx)] = ctx
+            g._plan = None
+    for ctx in ctxs.values():
+        ctx._drain()
+        ctx._evict_all()
 
 
 class _BankArms:
@@ -1941,15 +1964,26 @@ class TimeDomainFilterBank:
                    if snap is not None and snap.get('_built') is not keep]
         self._layouts = None
         self._lazy_trial_ref = None
-        ctxs = {}
-        for snap in dropped:
-            for g in snap.get('_built') or []:
-                ctx = getattr(getattr(g, 'plan', None), '_gpu', None)
-                if ctx is not None:
-                    ctxs[id(ctx)] = ctx
-        for ctx in ctxs.values():
-            ctx._drain()
-            ctx._evict_all()                 # live layouts re-upload once, on their next call
+        _free_layouts(dropped)               # live layouts re-upload once, on their next call
+
+    def _release_layouts(self, keep) -> None:
+        """Free the candidate layouts of the trial's ranks not in `keep` (the ranks its live
+        arms run: an arm the trial dropped never runs again), as its lock frees the losers':
+        their plans and what the device holds for them. Rank 0 stays (the other layouts are
+        built from its templates), and so does a layout a kept rank shares."""
+        layouts = getattr(self, '_layouts', None)
+        if not layouts:
+            return
+        keep = set(keep) | {0, getattr(self, '_layout_rank', 0)}
+        kept = {id(layouts[r].get('_built')) for r in keep if r < len(layouts) and layouts[r] is not None}
+        kept.add(id(self.__dict__.get('_built')))
+        gone = []
+        for r, snap in enumerate(layouts):
+            if r in keep or snap is None or id(snap.get('_built')) in kept:
+                continue
+            gone.append(snap)
+            layouts[r] = None
+        _free_layouts(gone)
 
     # ---- the bank's joint trial (_trial, _joint_round) ---------------------------------
     def _arm_rank(self, label) -> int:

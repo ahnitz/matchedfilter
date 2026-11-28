@@ -244,3 +244,63 @@ def test_the_trial_key_names_the_device_the_bank_runs_on(monkeypatch):
     # the single-template side's choice names it the same way
     assert td._single_choice(None, 1024, 8).store_key == td._single_choice("cpu", 1024, 8).store_key
     assert td._single_choice(gpu, 1024, 8).store_key == "single-device|gpu:0 Some GPU|1024|8"
+
+
+def test_a_dropped_arms_layouts_are_released_with_the_collector_off():
+    """An arm the trial drops never runs again: its candidate layouts and their plans go at
+    once (_release_layouts), with nothing left for the garbage collector to find; the
+    default's layout (the others' template source) and the live arms' stay."""
+    import gc
+    import weakref
+    bank, _ = _inspiral_bank()
+    if not getattr(bank, "_layouts", None) or len(bank._layouts) < 3:
+        pytest.skip("the model offered fewer than three layouts")
+    bank._prepare_arms()
+    other = bank._arm_rank(_settings.arm("n", bank._trial_cands[1]))
+    model = bank._arm_rank(MODEL)
+    # the model's layout may be the other size's (or the default's) partition: then it stays
+    shared = bank._layouts[model].get("_built") is bank._layouts[other].get("_built")
+    plans = [weakref.ref(g._plan) for g in bank._layouts[other]["_built"] if g.__dict__.get("_plan") is not None]
+    assert plans
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        bank._release_layouts({0, model} if not shared else {0})
+        if not shared:
+            assert bank._layouts[other] is None
+            assert all(p() is None for p in plans)
+        assert bank._layouts[0] is not None
+        assert all(g.__dict__.get("_plan") is not None for g in bank._layouts[0]["_built"] if g.is_hier)
+    finally:
+        if was:
+            gc.enable()
+
+
+def test_the_round_that_decides_is_the_last_one_run_and_is_logged_before_the_lock(monkeypatch, capsys):
+    """The round whose result locks the trial is the last one played: no replay runs after
+    it, and its log line comes before the lock's."""
+    monkeypatch.setenv("MF_AUTOTUNE_LOG", "1")
+    clock = _Clock()
+    monkeypatch.setattr(time, "perf_counter", clock)
+    tr = _trial_with_setup("t|last", [(0.0, 0.05)])
+    bank = _Bank(clock, PER_CALL)
+    replays = []
+
+    def replay():
+        replays.append(bank.arm)
+        return bank.replay()
+    rounds = 0
+    while tr.winner is None:
+        _trial.run_round(tr, [bank], replay, 1.0,
+                         cost=lambda a, t: td._arm_cost(tr, a, t, 1, 2, 100))
+        rounds += 1
+    assert tr.winner == _trial.DEFAULT
+    # every round played its two arms once untimed and once timed, and nothing after the lock
+    assert len(replays) == rounds * 2 * 2
+    n = len(replays)
+    _trial.run_round(tr, [bank], replay, 1.0)          # locked: the winner runs once
+    assert len(replays) == n + 1
+    log = [line for line in capsys.readouterr().err.splitlines() if "TRIAL t|last" in line]
+    lock = next(i for i, line in enumerate(log) if "->" in line)
+    assert any("round %d:" % rounds in line for line in log[:lock])
+    assert not any(" round " in line for line in log[lock + 1:])
