@@ -197,6 +197,12 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Performance
 
+- A reader of the cost file (`MF_COST_FILE`) no longer opens and reads it when it is the
+  file it read last: it asks for the file's identity (device, inode, size and times; every
+  write replaces the file) and reads only when that has changed, so a record another process
+  stored is still seen at once. A leaf bank reads its joint trial's lock once per bank; with
+  the cost file on a network file system that was 4 ms a bank, 10.6 s of a PyCBC GPU job's
+  setup and 2.8 s of the CPU job's on a cluster node.
 - A GPU leaf call's peaks are assembled in C, by the assembly the CPU step table uses, and a
   `filter_series_many` batch's jobs in one call: the device's readback buffers (the counts,
   the survivor rows' bins or the compacted list) are read where the device wrote them on

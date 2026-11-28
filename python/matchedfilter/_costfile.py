@@ -36,9 +36,17 @@ def _cost_warn(path, what, msg):
         warnings.warn("MF_COST_FILE %s: %s" % (path, msg), RuntimeWarning, stacklevel=3)
 
 
-#: path -> (the bytes last parsed by a reusing read of the file at path, their records):
-#: _read_cost_file's parse, handed out again while the file holds the same bytes.
+#: path -> (the identity of the file last read by a reusing read of path, its bytes, the
+#: records parsed from them): _read_cost_file's parse, handed out again while path names the
+#: same unchanged file, or another file with the same bytes.
 _PARSED = {}
+
+
+def _file_identity(st):
+    """What tells one published cost file from the next: the device and inode (every write
+    of the library replaces the file, _write_cost_file), and the size and the change and
+    modification times for a file changed in place by something else."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _read_cost_file(path, reuse=False):
@@ -50,22 +58,30 @@ def _read_cost_file(path, reuse=False):
     path : str
         The cost file.
     reuse : bool, optional
-        Hand out the records parsed by the last reusing read of path when the file holds the
-        same bytes now (the same object: such a caller reads it and never changes it); the
-        file is still read every time, so a record another process stored is seen at once.
+        Hand out the records parsed by the last reusing read of path while path names the
+        same unchanged file, or a new file with the same bytes (the same object: such a
+        caller reads it and never changes it).
+        The file is asked for its identity every time (os.stat, _file_identity), so a record
+        another process stored is seen at once, but it is opened and read only when that
+        has changed: a lookup per leaf bank otherwise reads the whole file each time, which
+        on a network file system was 4 ms per bank (8 to 10 s of a PyCBC job's setup).
         Default False: records of a parse of their own, which the caller may change.
     """
     try:
+        if reuse:
+            held = _PARSED.get(path)
+            if held is not None and held[0] == _file_identity(os.stat(path)):
+                return held[2], "ok"
         with open(path, "rb") as f:
+            identity = _file_identity(os.fstat(f.fileno()))
             raw = f.read()
     except FileNotFoundError:
         return {}, "missing"
     except OSError:
         return {}, "unreadable"
-    if reuse:
-        held = _PARSED.get(path)
-        if held is not None and held[0] == raw:
-            return held[1], "ok"
+    if reuse and held is not None and held[1] == raw:
+        _PARSED[path] = (identity,) + held[1:]      # the same bytes published again
+        return held[2], "ok"
     try:
         data = json.loads(raw.decode("utf-8"))
     except ValueError:                  # (UnicodeDecodeError is a ValueError)
@@ -73,15 +89,14 @@ def _read_cost_file(path, reuse=False):
     if not isinstance(data, dict):
         return {}, "damaged"
     if reuse:
-        _PARSED[path] = (raw, data)
+        _PARSED[path] = (identity, raw, data)
     return data, "ok"
 
 
 def _load_cost_file(path):
     """The records of the cost file at path ({} when missing), for reading only: parsed
-    once per content of the file (_read_cost_file with reuse), since a JSON parse of the
-    whole file was most of a read (a joint trial's lock read once per leaf bank: 150 us, 0.15
-    s in a PyCBC job). A damaged or unreadable file reads as empty, with a warning; trial
+    once per published file (_read_cost_file with reuse), since reading and parsing the
+    whole file was the cost of a read (a joint trial's lock is read once per leaf bank). A damaged or unreadable file reads as empty, with a warning; trial
     records in the old format are reported once (tools/migrate_cost_file.py rewrites them)."""
     data, state = _read_cost_file(path, reuse=True)
     if state == "damaged":

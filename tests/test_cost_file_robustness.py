@@ -121,6 +121,39 @@ def test_a_read_parses_the_file_once_per_content_and_sees_every_write(cost, monk
     assert _costfile._load_cost_file(str(cost))["y"] == {"value": 2}
 
 
+def test_an_unchanged_file_is_not_opened_again(cost, monkeypatch):
+    """A reusing read of a file that is the one read last (same inode, size and times) asks
+    for its identity and does not open it; a replaced file and a file changed in place are
+    both opened and read."""
+    import builtins
+    opened = []
+    real_open = builtins.open
+
+    def counting_open(file, *args, **kwargs):
+        if str(file) == str(cost):
+            opened.append(1)
+        return real_open(file, *args, **kwargs)
+
+    cost.write_text(json.dumps({"x": {"value": 1}}))
+    monkeypatch.setattr(builtins, "open", counting_open)
+    first = _costfile._load_cost_file(str(cost))
+    assert len(opened) == 1
+    for _ in range(3):
+        assert _costfile._load_cost_file(str(cost)) is first
+    assert len(opened) == 1
+    # replaced by another file, as a writer publishes it
+    other = cost.parent / "other.json"
+    other.write_text(json.dumps({"x": {"value": 2}}))
+    os.replace(other, cost)
+    assert _costfile._load_cost_file(str(cost))["x"] == {"value": 2} and len(opened) == 2
+    # changed in place (same inode, another size)
+    with real_open(str(cost), "w") as f:
+        f.write(json.dumps({"x": {"value": 33}}))
+    assert _costfile._load_cost_file(str(cost))["x"] == {"value": 33} and len(opened) == 3
+    # a writer's read always opens the file
+    assert _costfile._read_cost_file(str(cost))[1] == "ok" and len(opened) == 4
+
+
 def test_migrate_refuses_a_damaged_file(cost, tmp_path):
     import importlib.util
     from pathlib import Path

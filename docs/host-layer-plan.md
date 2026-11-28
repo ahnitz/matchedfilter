@@ -470,3 +470,10 @@ library chooses the execution.
   reused): none differs. Warm chain records and triggers identical; goldens 0 differ; cold
   runs decide from timings and differ within each tree as much as between them (chain records
   of 2,006 plans: 94 differ between trees, 104 between two runs of the new tree).
+- 2026-11-28: setup on a cluster node (Xeon Gold 6248R, shared with another job): the lock read
+  above was still a read of the whole file per bank, and with the cost file on a network file
+  system each read slept (4.4 ms a bank: 10.6 s of the GPU job's setup, 2.8 s of the CPU
+  job's; setup's CPU time over wall is otherwise 0.96-1.00). The store now asks the file for
+  its identity (`os.stat`: device, inode, size, times) and opens it only when that has changed;
+  the same rule as before for what a reader sees (another process's record at once), since
+  every write replaces the file. Not a per-search memo, for the reason above.
