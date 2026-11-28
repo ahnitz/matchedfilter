@@ -710,6 +710,7 @@ class HierarchicalSearch:
         self._parent = {}
         self._kids = {}                  # node -> (inner children, leaf children)
         self._leaf_banks = {}
+        self._life_calls = {}            # leaf bank key -> the calls this run makes of it
         self._ready_banks = {}           # (leaf, channel) -> its bank, built and referenced
         self._references = {}            # (root, its profile's name) -> (w, delta_f) as its banks get it
         self._inner = {}
@@ -797,6 +798,7 @@ class HierarchicalSearch:
             opts = dict(self.leaf_options)
             opts["threshold"] = self.threshold * self.envelope_floor
             bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.taps, leaf.counts, **opts)
+            bank._life_calls = self._life_calls.get(key)
             self.timings["setup"] += time.perf_counter() - t0
         name = self._call_profile(root, channel)
         if prof is not None and (new if self._bank_per_profile else name not in bank.profiles):
@@ -988,6 +990,20 @@ class HierarchicalSearch:
         nchunks = max(len(inputs[c].spectra) for c in channels) if channels else 0
         for root in self.roots:
             leaves = list(self._leaves_below(root))
+            # The calls the run makes of each leaf bank, one a chunk and channel, which its
+            # joint trial weighs its arms' setup against (time_domain._life): known where every
+            # chunk is searched; with a windows callable a chunk may search nothing, and the
+            # bank counts the calls it has had instead.
+            self._life_calls = {}
+            if windows is None:
+                for lf in leaves:
+                    for c in channels:
+                        which = self._channel_profile(root, c)
+                        key = (id(lf), which) if self._bank_per_profile else id(lf)
+                        self._life_calls[key] = self._life_calls.get(key, 0) + len(inputs[c].spectra)
+            for key, calls in self._life_calls.items():
+                if key in self._leaf_banks:
+                    self._leaf_banks[key]._life_calls = calls
             pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
                     for lf in leaves}
             ahead = None                        # (chunk, channels, held, support) computed early

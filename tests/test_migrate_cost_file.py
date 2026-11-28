@@ -22,7 +22,10 @@ OLD = {
     "choice|block-trial|None|2048,4096,model": {"value": 0},
     "choice|chain-trial|2048|6|0.001|3|cpu:0": {"value": "256,512,1024"},
     "choice|q15-trial|2048|6|0.001|256,512,1024|cpu:0": {"value": "True"},
-    "choice|joint|bank|None|2048,4096,model|6|0.001": {"value": "default"},     # kept
+    "choice|joint|bank|None|2048,4096,model|6|0.001": {"value": "n=model"},
+    "choice|joint|bank|None|2048,4096,model|6|0.001|n=model": {"value": "n=model"},
+    "choice|joint|bank-cost|cpu:0 AVX2|2048,4096,model|6|0.001": {"value": "default"},  # kept
+    "choice|joint|plan|2048|6|0.001|3|cpu:0|256,512": {"value": "default"},       # kept
     "choice|single-device|gpu:0|2048|4": {"value": "gpu"},                       # kept
     "fft|2048": {"cost": 1.0},                                                   # kept
 }
@@ -33,9 +36,11 @@ def test_superseded_trial_records_are_removed(monkeypatch, tmp_path):
     path.write_text(json.dumps(OLD))
     assert _tool().main([str(path)]) == 0
     new = json.loads(path.read_text())
-    assert set(new) == {"choice|joint|bank|None|2048,4096,model|6|0.001",
+    assert set(new) == {"choice|joint|bank-cost|cpu:0 AVX2|2048,4096,model|6|0.001",
+                        "choice|joint|plan|2048|6|0.001|3|cpu:0|256,512",
                         "choice|single-device|gpu:0|2048|4", "fft|2048"}
     assert all(new[k] == OLD[k] for k in new)
     monkeypatch.setenv("MF_COST_FILE", str(path))
     mf.clear_autotune_cache()
-    assert _trial.winner("bank|None|2048,4096,model|6|0.001") == "default"   # read as before
+    assert _trial.winner("bank-cost|cpu:0 AVX2|2048,4096,model|6|0.001") == "default"   # read as before
+    assert _trial.winner("plan|2048|6|0.001|3|cpu:0|256,512") == "default"

@@ -32,6 +32,24 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Changed
 
+- A bank's joint trial weighs each arm's full cost over the work the bank will do: the setup
+  the arm's lock makes a bank pay beyond the cheapest arm's, plus its timed calls times the
+  calls the bank gets. Before, it weighed the timed calls alone, and on a cluster GPU it locked
+  `n=model`, which added 50 s of setup to a PyCBC job (per-bank block-size pricing, the
+  clustering of larger bands, the gate law at another block size) to save 1.5 s of filtering.
+  The setup is measured in thread time where the trial already builds each candidate layout,
+  as the median over the sampled banks per template. A search hands each leaf bank the calls
+  its run makes of it; a bank used on its own counts the calls it has had, so an arm that
+  costs more setup must pay for itself in those. An arm that moves no setup (the Q15 screen,
+  a plan used on its own) is judged on its calls as before. The record keeps the parts
+  (`setup`, `call`, `calls`) under a new key (`choice|joint|bank-cost|<device>|...`), which
+  names the device the bank runs on: a GPU by ordinal and name, the CPU with its SIMD target
+  (`gpu:0 AMD Radeon 8060S Graphics (RADV STRIX_HALO)`, `cpu:0 AVX3_DL`). The earlier key
+  named the device as given, `None` where it came from `MF_DEVICE`, so a CPU job and a GPU job
+  sharing a cost file shared one lock. A lock under the earlier `choice|joint|bank|...` key is
+  not read, so a machine runs the trial once more, and `tools/migrate_cost_file.py` removes
+  those records. The single-template side's choice (`choice|single-device|<device>|...`)
+  names its device the same way, and is measured once more too.
 - A search reads each root's profile once per channel: the first leaf bank it calibrates
   with a profile array is handed the search's own read-only copy, and so is every later bank
   of the root and channel. The reference cache keeps no snapshot of such a copy

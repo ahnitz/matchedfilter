@@ -232,6 +232,9 @@ class Choice:
         self.tie = tie
         self.budget = budget
         self.confirm, self.confirming = bool(confirm), None
+        #: fields() -> dict: what the record keeps besides the lock and the medians (a joint
+        #: trial's parts of each arm's cost), read when the lock is written
+        self.fields: Optional[Callable[[], dict]] = None
         self.winner = None
         self.median: Optional[dict] = None
         self._replace = False
@@ -360,7 +363,8 @@ class Choice:
     def play(self, run: Callable[[Hashable], Any], ran: Optional[set] = None,
              config: Optional[Callable[[Hashable], Hashable]] = None,
              warm: Optional[Callable[[Hashable], Any]] = None,
-             keep: Optional[Callable[[Any], Any]] = None):
+             keep: Optional[Callable[[Any], Any]] = None,
+             cost: Optional[Callable[[Hashable, float], float]] = None):
         """One call of a paired choice, on its real input: the result of run(candidate).
 
         Locked, the winner runs once. Open, every live candidate runs the same call back to
@@ -375,7 +379,9 @@ class Choice:
         `ran` holds configurations. warm(candidate) is the untimed run (default run: a GPU
         batch settles by replaying until it builds no more recordings); keep(result) takes the
         preference's result as soon as it is run, before another candidate's run can reuse
-        its buffers."""
+        its buffers. cost(candidate, seconds) is what the round holds for a candidate whose
+        timed run took `seconds` (default: the seconds): a joint trial's full cost of an arm
+        (_trial.run_round)."""
         if self.winner is not None or playing():
             return run(self.winner if self.winner is not None else self.preference)
         ran = set() if ran is None else ran
@@ -399,6 +405,8 @@ class Choice:
                         out = keep(res) if keep is not None else res
                 times[c] = by_config[k]
         if all(t > 0 for t in times.values()):     # a clock that did not move times nothing
+            if cost is not None:
+                times = {c: cost(c, t) for c, t in times.items()}
             with _AUTOTUNE_LOCK:
                 self.round(times)
         return out
@@ -411,7 +419,7 @@ class Choice:
         med = {c: float(np.median(v)) for c, v in self.samples.items() if len(v)}
         if med:
             self.median = med
-        rec = {"value": self.label(winner), **extra}
+        rec = {"value": self.label(winner), **(self.fields() if self.fields else {}), **extra}
         if med:
             rec["median"] = {str(self.label(c)): v for c, v in med.items()}
         on_file = self._write(rec, replace=self._replace)

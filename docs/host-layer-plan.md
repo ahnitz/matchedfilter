@@ -483,3 +483,20 @@ library chooses the execution.
   made once per (block length, band bins). PyCBC CPU job: chain records of 1,994 plans and
   triggers identical, goldens 0 differ, setup 18.70 -> 17.58 s (three pairs). The retention's
   BLAS product stays in NumPy.
+- 2026-11-28: a bank's joint trial weighs each arm's full cost. On an RTX 6000 node the trial,
+  which timed the leaf calls alone, locked `n=model`: the PyCBC job's setup rose from 70.7 to
+  120.6 s (per-bank block-size pricing, clustering of larger bands, gate-law draws at other
+  block sizes) for 1.5 s less leaf time. A round now holds, per arm, the setup its lock makes
+  a bank pay beyond the cheapest arm's (thread time where the trial builds each candidate
+  layout, the median over the sampled banks per template; a layout shared with another rank
+  is charged that rank's build) plus the timed calls times the calls the bank gets (one a
+  chunk and channel, handed over by the search; a bank on its own counts the calls it has
+  had). The record keeps the parts under a new key, which names the device the bank runs on
+  (the earlier key named the device as given, None for `MF_DEVICE`'s, so a CPU job and a GPU
+  job sharing a cost file shared one lock); earlier locks are measured again. dev2 jobs:
+  every cold run locks the
+  default (CPU 5 of 5, Radeon 6 of 6, two of them from a forced old-key `n=model` lock); warm
+  runs against the base tree (three pairs a device or more): setup, steady time, wall and RSS
+  within the pairs' scatter, chain records of 1,994 plans and triggers identical; goldens
+  0 differ on both devices. The trial's two-bank replays on a GPU scatter: n=model read 0.87-0.98 of
+  the default where the whole-batch replay read 1.01-1.03 and the job 1.00; not changed.

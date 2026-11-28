@@ -28,7 +28,7 @@ def _single_contest(monkeypatch, tmp_path, cost, calls=40):
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     monkeypatch.setenv("MF_AUTOTUNE", "1")
     monkeypatch.delenv("MF_SINGLE_DEVICE", raising=False)
-    monkeypatch.setattr(_device, "parse", lambda spec: SimpleNamespace(kind="gpu"))
+    monkeypatch.setattr(_device, "parse", lambda spec: _device.Device("gpu", 0, "Some GPU", "vulkan"))
     from matchedfilter import _choice
     monkeypatch.setattr(_choice, "_CHOICES", {})
     bank, g = SimpleNamespace(device="gpu:0"), SimpleNamespace(n=2048)
@@ -85,7 +85,7 @@ def test_single_template_play_times_each_sides_first_run(monkeypatch, tmp_path):
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     monkeypatch.setenv("MF_AUTOTUNE", "1")
     monkeypatch.delenv("MF_SINGLE_DEVICE", raising=False)
-    monkeypatch.setattr(_device, "parse", lambda spec: SimpleNamespace(kind="gpu"))
+    monkeypatch.setattr(_device, "parse", lambda spec: _device.Device("gpu", 0, "Some GPU", "vulkan"))
     monkeypatch.setattr(_choice, "_CHOICES", {})
     clock = [0.0]
     monkeypatch.setattr(time, "perf_counter", lambda: clock[0])

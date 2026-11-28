@@ -549,6 +549,37 @@ key:
   layout `price_block_sizes` prices cheapest; `q15=1` and `q15=0` turn the Q15 screen on or
   off where the first band has one. Each plan runs its model chain under every arm: the
   gate chain is never an arm.
+- **What a round holds** for an arm is its full cost over the work its instances will do,
+  not its timed call alone (`_trial.run_round`'s `cost`; `time_domain._arm_cost`): the setup
+  the arm's lock makes a bank pay beyond the cheapest arm's, plus the timed replay times the
+  calls each bank gets. A bank's arms differ in setup: a block size's layout and build, the
+  model's per-bank pricing, the clustering of the plans' bands at that size and the gate law's
+  draws there. On a cluster GPU a trial that weighed the calls alone locked `n=model`, which
+  added 50 s of setup to a PyCBC job to save 1.5 s of filtering (2026-11-28).
+  - *Setup* is measured where the trial already builds it, in thread time: the default's
+    layout at the bank's first reference (`set_reference`), each candidate layout and its
+    plans' chains as `_prepare_arms` builds them on the sampled banks (`_arm_setup`). A layout
+    the trial found already built for another rank (the model pricing every batch at a size a
+    single-size arm offers) is charged that rank's build too, since a lock on it builds it in
+    every bank. The trial takes, per layout, the median over its sampled banks of each one's
+    excess over its cheapest layout per template (`_note_setup`, `_setup_estimate`): a bank
+    that paid for what the job shares (the gate law's first draws at a size) does not set it.
+  - *Calls* (`time_domain._life`): a search's leaf bank gets one call per chunk and channel of
+    the run, which `HierarchicalSearch.run` hands it (`_life_calls`) where every chunk is
+    searched. A bank used on its own, or under a `windows` callable, counts the calls it has
+    had: the trial decides on a bank's first calls and what will follow is not known, so an
+    arm that costs more setup must pay for itself in the calls seen, and the default (the
+    preference) stands otherwise.
+  - An arm that moves no setup (the Q15 screen; a plan used on its own) costs its timed calls
+    alone, so the rule for it is the one it had. The same paired rule, tie and confirmation
+    judge the full costs, so a job near the break-even keeps the default.
+  - The record keeps the parts beside the lock: `setup` (seconds per template, per arm),
+    `call` (seconds per call, per arm) and `calls`. A bank's trial key starts `bank-cost|`
+    and names the device the bank runs on as the neighbouring records do
+    (`time_domain._device_name`: a GPU by ordinal and name, the CPU with its SIMD target),
+    so banks on different devices sharing a cost file keep different locks. A lock stored
+    under the earlier `bank|` key was judged on the calls alone and is not read,
+    so a machine runs the trial once more (`tools/migrate_cost_file.py` removes those records).
 - **Coordinate passes** (`_trial.current_pass`). A first pass offers `default` and the arms
   that move one dimension. A pass that locks an arm other than its base opens the next pass
   around that arm, with each dimension it has not moved moved too (`_settings.around`). The
@@ -594,7 +625,8 @@ prefix:
   the defaults (`_calibration.calibrate_costs`, `calibrate_costs_gpu`);
 - prices: `cpu-fft`, `corr4`, `corr-pfft`, `choice` + `direct-lagtap` and `direct-pair`
   (`_prices`, `_layout`);
-- joint-trial passes: `choice` + `joint` + `bank` or `plan` (`_trial.Trial`);
+- joint-trial passes: `choice` + `joint` + `bank-cost` or `plan` (`_trial.Trial`), a bank's
+  with the parts of each arm's cost;
 - GPU device trials and the single-template side: `choice` + `gpu-single`,
   `gpu-kernels` and `single-device` (`time_domain`);
 - kernel shortlists and the Vulkan subgroup size: `choice` + `coarse`, `gateway` and

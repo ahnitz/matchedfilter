@@ -20,8 +20,15 @@ sampled on a search's first banks picked one faster there and 5-10% slower over 
     instance resolves alike are one configuration, timed once, so they can only tie.
   * a sample is a paired round: every distinct configuration of the live arms run on the same
     work back to back, each after an untimed settling run, the order reversed every round.
-    Rounds pool as ratios to DEFAULT (_choice.paired_choice), never as raw times, so instances
-    of different cost -- banks of other profiles, plans of other shapes -- pool into one trial.
+    What a round holds for an arm is its cost over the work its instances will do (run_round's
+    `cost`): the setup the arm makes an instance pay beyond the cheapest arm's, plus the timed
+    call times the calls the instance will get. A bank's arms differ in setup (a block size's
+    layout, its pricing, its plans' clustering and gate law), and a lock makes every later bank
+    pay it: on a cluster GPU a trial that timed calls alone locked a layout that added 50 s of
+    setup to a PyCBC job to save 1.5 s of filtering (2026-11-28). Where no arm moves setup (a
+    plan's screen) the cost is the timed call. Rounds pool as ratios to DEFAULT
+    (_choice.paired_choice), never as raw costs, so instances of different cost -- banks of
+    other profiles, plans of other shapes -- pool into one trial.
   * an arm that can no longer win is dropped from later rounds (_choice.Choice.round). An arm
     the rule picks over DEFAULT must then win again, alone against DEFAULT in fresh rounds,
     before it locks (Choice confirm): with seven challengers on a loaded node one passes the
@@ -100,6 +107,10 @@ class Trial:
         self.key = key
         self.proposals = [a for a in dict.fromkeys(arms) if a != DEFAULT]
         self._passes: Dict[str, _choice.Choice] = {}
+        #: parts() -> dict: the parts of each arm's cost the instances measured, kept in each
+        #: pass's record beside its lock (time_domain._joint_round: setup per template, the
+        #: timed call, the calls an instance gets)
+        self.parts: Optional[Callable[[], dict]] = None
 
     def _make(self, base, arms):
         ch = self._passes.get(base)
@@ -111,6 +122,7 @@ class Trial:
                 tuple(arms), store_key=pass_key("joint|" + self.key, base), what=what,
                 budget=(0, UNROUNDED_BUDGET), label=str, parse=_settings.valid, confirm=True,
                 kind="joint")
+            ch.fields = lambda: (self.parts() if self.parts is not None else {})
         return ch
 
     @property
@@ -187,7 +199,8 @@ def winner(key: str) -> Optional[str]:
 
 def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work: float,
               settle: Optional[Callable[[], None]] = None,
-              keep: Optional[Callable[[object], object]] = None):
+              keep: Optional[Callable[[object], object]] = None,
+              cost: Optional[Callable[[str, float], float]] = None):
     """One paired round of tr over subjects, all on the same work (Choice.play: the one round
     engine): each distinct configuration of the live arms is put on every subject (use_arm),
     run untimed (settle(), else replay(): a GPU batch settles by replaying until it builds no
@@ -197,7 +210,9 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
     arm's replay can reuse its buffers). When the search ends, every subject locks its winner
     (lock_arm); otherwise they are left on the base of the pass now open. `work` (the round's
     pairs) only scales the log (MF_AUTOTUNE_LOG): rounds are judged as
-    ratios to DEFAULT."""
+    ratios to DEFAULT. cost(label, seconds) is the arm's cost the round holds, its timed
+    replay taking `seconds` (the module docstring; default: the seconds, for subjects whose
+    arms do not move setup)."""
     def use(label):
         for s in subjects:
             s.use_arm(label)
@@ -213,7 +228,7 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
     ch = tr.choice
     try:
         res = ch.play(run, set(), config=lambda a: tuple(s.arm_config(a) for s in subjects),
-                      warm=warm, keep=keep)
+                      warm=warm, keep=keep, cost=cost)
     except BaseException:
         use(ch.preference)
         raise

@@ -7,21 +7,24 @@ Block sizes, chains and the Q15 screen are decided by one joint trial (_trial), 
 "choice|joint|<key>". The separate trials before it -- "block-trial|...", "chain-trial|...",
 "q15-trial|..." and their measured-choice records "choice|block-trial|...",
 "choice|chain-trial|...", "choice|q15-trial|..." -- are not read: a machine runs the joint
-trial once more and stores its record. This removes them so the file holds what the library
-reads. Every other record is copied unchanged. Writes in place unless --out is given, under
-the library's writer lock and atomically.
+trial once more and stores its record. A bank's joint trial judged its arms on timed calls
+alone until 2026-11-28 ("choice|joint|bank|...", and its later passes' "choice|joint|bank|...|<arm>");
+it now weighs each arm's setup too and keeps its record under "choice|joint|bank-cost|...", so
+the earlier records are not read either. This removes them all so the file holds what the
+library reads. Every other record is copied unchanged. Writes in place unless --out is given,
+under the library's writer lock and atomically.
 """
 import argparse
 import os
 import sys
 
-OLD = ("block-trial|", "chain-trial|", "q15-trial|")
+OLD = ("block-trial|", "chain-trial|", "q15-trial|", "joint|bank|")
 
 
 def migrate(records):
     """(records kept, keys removed): every superseded trial record removed."""
     gone = sorted(k for k in records
-                  if k.startswith(OLD) or (k.startswith("choice|") and k[len("choice|"):].startswith(OLD)))
+                  if k.startswith(OLD[:3]) or (k.startswith("choice|") and k[len("choice|"):].startswith(OLD)))
     return {k: v for k, v in records.items() if k not in set(gone)}, gone
 
 

@@ -174,9 +174,86 @@ def _gpu_small_blocks(device, engine, binsize):
 def _trial_key(bank):
     """The joint trial a bank joins: its device, its block-size candidates (smallest single
     sizes, then "model"), its statistics. An arm means the same for every bank of the key, so
-    the banks of a search pool their rounds into one trial and one lock."""
-    return "bank|%s|%s|%g|%g" % (bank.device, ",".join(str(n) for n in bank._trial_cands),
-                                 float(bank.threshold), float(bank.false_dismissal))
+    the banks of a search pool their rounds into one trial and one lock. "bank-cost": the
+    rounds hold each arm's full cost (_joint_round); a lock stored under the earlier "bank"
+    key was judged on timed calls alone, and named the device as given (None for MF_DEVICE's,
+    so a CPU job and a GPU job shared it): it is not read. The device is the one the bank
+    runs on (_device_name)."""
+    return "bank-cost|%s|%s|%g|%g" % (_device_name(bank.device),
+                                      ",".join(str(n) for n in bank._trial_cands),
+                                      float(bank.threshold), float(bank.false_dismissal))
+
+
+def _device_name(device):
+    """The device a call runs on as the cost file's records name it: a GPU as its device
+    trials' records do (_gpu_devs: ordinal and name), the CPU with its SIMD target
+    (_core.backend, as its price records). A device given as None is MF_DEVICE's."""
+    d = _device.parse(device)
+    if d.kind == "gpu":
+        return _gpu_devs([d])[0]
+    return "%s %s" % (d, _core.backend())
+
+
+def _rank_in(sig, label) -> int:
+    """The candidate layout (its index in sig, a bank's _candidate_sig) an arm runs: its own
+    for "n=" (a size, or the model's priced layout), else the default -- the first."""
+    sig = list(sig or ("model",))
+    want = _settings.moves(label).get("n", sig[0])
+    return sig.index(want) if want in sig else 0
+
+
+def _median(values):
+    return float(np.median(values)) if len(values) else 0.0
+
+
+def _bank_parts(tr):
+    """What a bank trial's record keeps beside its lock (_trial.Trial.parts): per arm, the
+    setup it makes a bank pay beyond the cheapest arm's per template (seconds, median over
+    the sampled banks) and its timed call (seconds per job, median over its rounds), and the
+    calls a bank gets (median over the rounds)."""
+    sig = getattr(tr, "_sig", ())
+    calls = getattr(tr, "_calls", {})
+    return {"setup": {str(a): _setup_estimate(tr, _rank_in(sig, a)) for a in calls},
+            "call": {str(a): _median(v) for a, v in calls.items()},
+            "calls": _median(getattr(tr, "_lives", []))}
+
+
+def _setup_estimate(tr, rank):
+    """The setup a lock on the rank-th layout makes a bank pay beyond its cheapest layout's,
+    per template: the median over the trial's sampled banks (_note_setup) of each one's own,
+    which leaves out a bank that paid for what the job shares (the first draws of the gate law
+    at a block size, a cost calibration)."""
+    return _median([row[rank] for row in getattr(tr, "_setup_rows", ()) if rank in row])
+
+
+def _arm_cost(tr, label, seconds, calls, life, templates):
+    """An arm's cost a bank trial's round holds (_joint_round): the setup its lock makes the
+    round's banks pay beyond the cheapest arm's (_setup_estimate per template, times their
+    templates) plus its timed replay of `calls` jobs, `seconds`, times `life`, the calls the
+    banks get per job replayed. Keeps the timed call for the record (_bank_parts)."""
+    tr._calls.setdefault(label, []).append(seconds / max(calls, 1))
+    return _setup_estimate(tr, _rank_in(tr._sig, label)) * templates + life * seconds
+
+
+def _note_setup(tr, bank):
+    """Keep a sampled bank's setup per layout for the trial, once it has built every candidate
+    layout (_prepare_arms): per rank, the thread time its layout and its plans' chains took
+    (_arm_setup) beyond its cheapest rank's, per template."""
+    if getattr(bank, "_setup_noted", False):
+        return
+    bank._setup_noted = True
+    got = getattr(bank, "_arm_setup", None) or {}
+    ranks = range(len(getattr(bank, "_candidate_sig", ()) or ()))
+    if not got or any(r not in got for r in ranks):
+        return
+    # A layout the trial found already built for another rank (the model pricing a bank at a
+    # single size it offers) cost its own pricing here; a lock on it pays that rank's build,
+    # references and chains as well, in every bank.
+    shares = getattr(bank, "_arm_shares", {})
+    full = {r: got[r] + (got[shares[r]] if r in shares else 0.0) for r in ranks}
+    low = min(full.values())
+    nt = max(len(bank.tap_counts), 1)
+    tr._setup_rows.append({r: (full[r] - low) / nt for r in ranks})
 
 
 def _built(banks):
@@ -241,6 +318,7 @@ def _joint_round(jobs):
     for bank, _, kw in jobs:
         if (kw or {}).get("template_index") is not None or not getattr(bank, '_in_trial', False):
             continue
+        bank._calls_seen = getattr(bank, "_calls_seen", 0) + 1      # its life so far (_life)
         key = _trial_key(bank)
         w = _trial.winner(key)
         if w is not None:
@@ -262,6 +340,11 @@ def _joint_round(jobs):
     for key, byid in groups.items():
         banks = list(byid.values())
         tr = _trial.trial(key, banks[0]._joint_arms)
+        if tr.parts is None:
+            # what the rounds weigh beside the timed calls, kept in the record (_bank_parts)
+            tr._sig = tuple(banks[0]._candidate_sig)
+            tr._setup_rows, tr._calls, tr._lives = [], {}, []
+            tr.parts = lambda tr=tr: _bank_parts(tr)
         if len(tr.live()) < 2:
             ch = tr.choice
             with _AUTOTUNE_LOCK:
@@ -300,6 +383,7 @@ def _joint_round(jobs):
         # yet built priced it then (Nightly arm64, 2026-11-11: 8 priced calls where 6).
         for b in chosen:
             b._prepare_arms()
+            _note_setup(tr, b)
         pick = {id(b) for b in chosen}
         idx = [j for j, (b, _, kw) in enumerate(jobs) if id(b) in pick
                and (kw or {}).get("template_index") is None and j not in timed]
@@ -313,8 +397,20 @@ def _joint_round(jobs):
         def replay(sub=sub):
             return TimeDomainFilterBank.filter_series_many(sub)
 
+        # An arm's cost over the round's banks' lives: the setup its lock makes them pay beyond
+        # the cheapest arm's (the sampled banks' median per template, _setup_estimate), plus
+        # the timed replay times the calls each bank gets per call replayed (_life). An arm
+        # that moves no layout (the screen) costs its timed calls alone.
+        round_banks = list({id(jobs[j][0]): jobs[j][0] for j in idx}.values())
+        life = sum(_life(b) for b in round_banks) / len(sub)
+        templates = sum(len(b.tap_counts) for b in round_banks)
+        tr._lives.append(life)
+
+        def cost(label, seconds, tr=tr, life=life, templates=templates, calls=len(sub)):
+            return _arm_cost(tr, label, seconds, calls, life, templates)
+
         res = _trial.run_round(tr, _BankArms.of([jobs[j][0] for j in idx]), replay, sub_work,
-                               settle=settle_for(sub) if gpu else None)
+                               settle=settle_for(sub) if gpu else None, cost=cost)
         if tr.winner is not None:
             for b in banks:
                 if b._in_trial:
@@ -332,6 +428,17 @@ def _joint_round(jobs):
     if not gpu:
         _record_cpu_trial(begin)
     return out
+
+
+def _life(bank) -> int:
+    """The calls a bank in a trial gets, for the weight of its timed calls against its setup
+    (_joint_round): the calls its search will make of it in the run (_life_calls, set by
+    HierarchicalSearch.run where every chunk of the run is searched); else the calls it has had
+    so far, a lower bound -- the trial decides on a bank's first calls, and what a bank used on
+    its own will be asked later is not known, so the arm that costs more setup must pay for
+    itself in the calls seen (the default, the preference, stands otherwise)."""
+    life = getattr(bank, "_life_calls", None)
+    return int(life) if life else max(int(getattr(bank, "_calls_seen", 0)), 1)
 
 
 class _BankArms:
@@ -472,7 +579,7 @@ def _gpu_devs(gpus):
 def _single_choice(device, n, nblocks):
     """Where single-template calls of this shape (device, block size, block count's power of
     two) run (_settings "side"): paired, played on the calls (TimeDomainFilterBank._single_play)."""
-    key = (str(device), int(n), 1 << max(0, int(nblocks) - 1).bit_length())
+    key = (_device_name(device), int(n), 1 << max(0, int(nblocks) - 1).bit_length())
     return _choice.choice("single-device", key, (_settings.DEFAULT, _settings.arm("side", "cpu")),
                           confirm=True, parse=_settings.valid,
                           store_key="single-device|%s|%d|%d" % key,
@@ -1579,6 +1686,8 @@ class TimeDomainFilterBank:
                 else:
                     sig = list(singles) + ["model"]
                     n0 = None if sig[0] == "model" else sig[0]
+                    # the default layout's setup, as the trial weighs each arm's (_arm_setup)
+                    began = time.thread_time()
                     alt0 = self._choose_layout(fine_ref, df, single_n=n0)
                 self._candidate_sig = tuple(sig)
                 # Build DEFAULT's layout (rank 0) up front; any further trial candidate layouts
@@ -1587,6 +1696,8 @@ class TimeDomainFilterBank:
                 # and duplicate plans across unsampled leaf banks while freeing raw taps now.
                 if self._built is None or alt0[0] != self._built_layout:
                     self._build(*alt0)
+                if w is None:
+                    self._arm_setup = {0: time.thread_time() - began}
                 self._layout_rank = 0
                 self.chosen_layout = [(int(e - b), int(n)) for b, e, n, _ in self._built_layout]
                 self._layout_ref = (reference, delta_f)
@@ -1742,6 +1853,8 @@ class TimeDomainFilterBank:
                      if s is not None and s.get('_built_layout') == alt[0]), None)
         if same is not None:
             layouts[rank] = layouts[same]
+            # built once for both here, but a lock on this rank builds it for every bank
+            self.__dict__.setdefault("_arm_shares", {})[rank] = same
         else:
             prev_ref_key = getattr(self, '_current_ref_key', None)
             self._tap_donor = layouts[0]['_template_map']
@@ -1842,9 +1955,12 @@ class TimeDomainFilterBank:
     def _arm_rank(self, label) -> int:
         """The candidate layout an arm runs: its own for "n=" (a size, or the model's priced
         layout), else the default -- the first candidate, the smallest size."""
-        sig = list(getattr(self, '_candidate_sig', ()) or ("model",))
-        want = _settings.moves(label).get("n", sig[0])
-        return sig.index(want) if want in sig else 0
+        return _rank_in(getattr(self, '_candidate_sig', ()), label)
+
+    def _setup_of(self, rank, began) -> None:
+        """Add the thread time since `began` to the rank-th layout's setup (_arm_setup)."""
+        d = self.__dict__.setdefault("_arm_setup", {})
+        d[rank] = d.get(rank, 0.0) + time.thread_time() - began
 
     def _layout_plans(self, rank):
         """The hierarchical plans of the rank-th candidate layout."""
@@ -1862,18 +1978,27 @@ class TimeDomainFilterBank:
             return
         home = self._layout_rank
         for r in dict.fromkeys(range(len(self._layouts or [None]))):
+            # what a lock on this layout makes every bank pay: its partition (the model's
+            # pricing), its build, its plans' references and chains (their clustering and gate
+            # law) -- the trial weighs it (_joint_round); thread time, so load on other cores
+            # does not count
+            began = time.thread_time()
             self._use_layout(r)
             for p in self._layout_plans(r):
                 p.arm_configs(_trial.DEFAULT)
+            self._setup_of(r, began)
         self._use_layout(home)
         self._arms_ready = True
 
     def _joint_arms(self):
         """The arms this bank proposes for its trial (_BLOCK_TRIAL_RANKS block sizes, the screen)."""
         arms = [_trial.DEFAULT] + [_settings.arm("n", n) for n in self._trial_cands[1:]]
-        plans = self._layout_plans(self._arm_rank(_trial.DEFAULT))
+        rank = self._arm_rank(_trial.DEFAULT)
+        plans = self._layout_plans(rank)
+        began = time.thread_time()
         for p in plans:
             p.arm_configs(_trial.DEFAULT)
+        self._setup_of(rank, began)
         if any(p._q15_ok(tuple(p._chain)) for p in plans if p._chain is not None):
             arms += [_settings.arm("q15", True), _settings.arm("q15", False)]
         return arms
