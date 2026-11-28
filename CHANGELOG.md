@@ -203,6 +203,15 @@ Alpha releases may change the API. Pin a version for reproducible work.
   stored is still seen at once. A leaf bank reads its joint trial's lock once per bank; with
   the cost file on a network file system that was 4 ms a bank, 10.6 s of a PyCBC GPU job's
   setup and 2.8 s of the CPU job's on a cluster node.
+- The shared-screener clustering prepares a band's templates in C (`_core.tier0_band`,
+  `_core.tier0_units`, `src/tier0_prep.cc`): the weights, the variances, the unit vectors and
+  the order of the templates by mean in-band frequency, at the start of the clustering and of
+  each merging pass, are computed as the NumPy code they replace computed them, operation for
+  operation, and are the same to the bit. A band's lag tables, which depend only on the block
+  length and the band's bins, are made once and shared read-only. In the PyCBC CPU job
+  (1,994 plans) every plan's chain, thresholds and screener banks are unchanged; setup is
+  about 1.1 s shorter (18.70 to 17.58 s, three pairs). The retention's product stays in NumPy:
+  its BLAS rounding cannot be reproduced.
 - A GPU leaf call's peaks are assembled in C, by the assembly the CPU step table uses, and a
   `filter_series_many` batch's jobs in one call: the device's readback buffers (the counts,
   the survivor rows' bins or the compacted list) are read where the device wrote them on

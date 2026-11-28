@@ -477,3 +477,9 @@ library chooses the execution.
   its identity (`os.stat`: device, inode, size, times) and opens it only when that has changed;
   the same rule as before for what a reader sees (another process's record at once), since
   every write replaces the file. Not a per-search memo, for the reason above.
+- 2026-11-28: the shared-screener clustering's preparation of a band (weights, variances, unit
+  vectors, the frequency order of the templates, at the start and at every merging pass) runs
+  in C, as the NumPy code it replaces computed it, bit for bit; the band's lag tables are
+  made once per (block length, band bins). PyCBC CPU job: chain records of 1,994 plans and
+  triggers identical, goldens 0 differ, setup 18.70 -> 17.58 s (three pairs). The retention's
+  BLAS product stays in NumPy.

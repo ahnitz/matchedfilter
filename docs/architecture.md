@@ -87,7 +87,7 @@ Highway's `foreach_target.h`, so one build holds a copy per SIMD target and
 | `gauss.cc` | Counter-based normal draws for the gate model's simulation, identical on every ISA. |
 | `simulate.c`, `records.cc` | The gate model's simulation: the rows' transforms (`simulate.c`, behind `simulate.h`) and the power and running-maximum kernels (`records.cc`). |
 | `followup.c` | The single-template steps of the time-domain banks (follow-up calls), many at once: the plan and scratch pools, the block layout, the per-length kernel and the compaction of peaks (behind `followup.h`). |
-| `tier0.cc`, `tier0_mwu.cc`, `tier0_pass.cc`, `tier0_match.cc` | Shared-screener clustering: pairing a band's vectors, merging groups and synthesising each group's screener. The last three reproduce NumPy's arithmetic operation for operation and are built without floating-point contraction. |
+| `tier0.cc`, `tier0_mwu.cc`, `tier0_pass.cc`, `tier0_match.cc`, `tier0_prep.cc` | Shared-screener clustering: preparing a band's templates, pairing a band's vectors, merging groups and synthesising each group's screener. The last four reproduce NumPy's arithmetic operation for operation and are built without floating-point contraction. |
 
 CI checks that the generated codelet headers match their generators (`generated-files` job
 in `.github/workflows/ci.yml`).

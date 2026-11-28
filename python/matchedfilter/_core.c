@@ -5348,6 +5348,91 @@ static PyObject *M_tier0_mwu(PyObject *self,PyObject *args){
   Py_RETURN_NONE;
 }
 
+int ap_tier0_band(const double *H, long long nt, long long K, const double *p, double scale,
+                  double *C, double *w, double *v, uint8_t *valid, double *inv, double *sqrt_w,
+                  float *wc);                                            /* src/tier0_prep.cc */
+/* tier0_band(H, p, scale, C, w, v, valid, inv, sqrt_w, wc) -> 0, or -1 where no bin holds
+   template power: a bank's templates over a band prepared for the shared screeners
+   (src/tier0_prep.cc, _screeners._band_setup). Inputs: H (nt, K) complex128, the templates'
+   bins of the band; p (K) float64, the profile there; scale, 1 / sqrt of its sum. Written:
+   C (nt, K) complex128 = scale H; w (K) float64 weights; v (nt) float64 variances; valid (nt)
+   uint8, v > 0; inv (nt) float64, 1 / sqrt(v) or 0; sqrt_w (K) float64; wc (nt, K) complex64
+   = w C inv. */
+static PyObject *M_tier0_band(PyObject *self,PyObject *args){
+  (void)self;
+  enum { iH,iP, oC,oW,oV,oVA,oIV,oSW,oWC, NUSED };
+  static const char *const fmt[NUSED]={"Zd","d","Zd","d","d","B","d","d","Zf"};
+  static const int ndim[NUSED]={2,1,2,1,1,1,1,1,2};
+  PyObject *o[NUSED];
+  Py_buffer b[NUSED];
+  double scale=0.0;
+  if(!PyArg_ParseTuple(args,"OOdOOOOOOO",&o[iH],&o[iP],&scale,&o[oC],&o[oW],&o[oV],&o[oVA],
+       &o[oIV],&o[oSW],&o[oWC])) return NULL;
+  if(!tier0_buffers(o,b,NUSED,fmt,ndim,oC)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_band: invalid buffer dtypes or dimensions");
+    return NULL;
+  }
+  const Py_ssize_t nt=b[iH].shape[0], K=b[iH].shape[1];
+  const int ok = nt>=1 && K>=1 && b[iP].shape[0]==K && b[oC].shape[0]==nt && b[oC].shape[1]==K
+       && b[oW].shape[0]==K && b[oV].shape[0]==nt && b[oVA].shape[0]==nt
+       && b[oIV].shape[0]==nt && b[oSW].shape[0]==K && b[oWC].shape[0]==nt && b[oWC].shape[1]==K;
+  int status=0;
+  if(ok){
+    Py_BEGIN_ALLOW_THREADS
+    status=ap_tier0_band((const double*)b[iH].buf,(long long)nt,(long long)K,(const double*)b[iP].buf,
+        scale,(double*)b[oC].buf,(double*)b[oW].buf,(double*)b[oV].buf,(uint8_t*)b[oVA].buf,
+        (double*)b[oIV].buf,(double*)b[oSW].buf,(float*)b[oWC].buf);
+    Py_END_ALLOW_THREADS
+  }
+  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  if(!ok){
+    PyErr_SetString(PyExc_ValueError,"tier0_band: invalid buffer shapes");
+    return NULL;
+  }
+  return PyLong_FromLong(status);
+}
+
+long long ap_tier0_units(const double *x, const double *var, const uint8_t *take,
+                         const double *sqrt_w, long long m, long long K, long long k_lo,
+                         double *inv, float *u, int64_t *order);         /* src/tier0_prep.cc */
+/* tier0_units(x, var, take, sqrt_w, k_lo, inv, u, order) -> count: the unit vectors of rows
+   x (m, K) complex128 with variances var (m) float64, for the rows take (m) uint8 marks
+   (src/tier0_prep.cc). Written: inv (m) float64, 1 / sqrt(var) or 0; u (m, K) complex64,
+   x sqrt_w inv; order (m) int64, its first count entries the marked rows by mean in-band
+   frequency (bins from k_lo), a stable order. */
+static PyObject *M_tier0_units(PyObject *self,PyObject *args){
+  (void)self;
+  enum { iX,iVR,iTK,iSW, oIV,oU,oOR, NUSED };
+  static const char *const fmt[NUSED]={"Zd","d","B","d","d","Zf","q"};
+  static const int ndim[NUSED]={2,1,1,1,1,2,1};
+  PyObject *o[NUSED];
+  Py_buffer b[NUSED];
+  long long k_lo=0;
+  if(!PyArg_ParseTuple(args,"OOOOLOOO",&o[iX],&o[iVR],&o[iTK],&o[iSW],&k_lo,&o[oIV],&o[oU],&o[oOR]))
+    return NULL;
+  if(!tier0_buffers(o,b,NUSED,fmt,ndim,oIV)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_units: invalid buffer dtypes or dimensions");
+    return NULL;
+  }
+  const Py_ssize_t m=b[iX].shape[0], K=b[iX].shape[1];
+  const int ok = K>=1 && k_lo>=0 && b[iVR].shape[0]==m && b[iTK].shape[0]==m && b[iSW].shape[0]==K
+       && b[oIV].shape[0]==m && b[oU].shape[0]==m && b[oU].shape[1]==K && b[oOR].shape[0]==m;
+  long long count=0;
+  if(ok){
+    Py_BEGIN_ALLOW_THREADS
+    count=ap_tier0_units((const double*)b[iX].buf,(const double*)b[iVR].buf,(const uint8_t*)b[iTK].buf,
+        (const double*)b[iSW].buf,(long long)m,(long long)K,k_lo,(double*)b[oIV].buf,
+        (float*)b[oU].buf,(int64_t*)b[oOR].buf);
+    Py_END_ALLOW_THREADS
+  }
+  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  if(!ok){
+    PyErr_SetString(PyExc_ValueError,"tier0_units: invalid buffer shapes");
+    return NULL;
+  }
+  return PyLong_FromLongLong(count);
+}
+
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
   {"chain_candidates",M_chain_candidates,METH_VARARGS,"chain_candidates(S, Nc, low, lowv, last_order, last_val, splits, K, Nn, prune, useless, dsets) -> [(earlier thresholds, earlier reach, lasts)]: gatechain._chain_candidates's search"},
@@ -5358,6 +5443,8 @@ static PyMethodDef methods[]={
   {"tier0_pairs_within",M_tier0_pairs_within,METH_VARARGS,"tier0_pairs_within(offsets, members, valid, U, v, Sr, Si, lags, floor, out_a, out_b, out_dl) -> count: the coherent pairs inside each cluster, best first"},
   {"tier0_match",M_tier0_match,METH_VARARGS,"tier0_match(...) -> count: the matching of a level's vectors into pairs, chunk by chunk"},
   {"tier0_pass",M_tier0_pass,METH_VARARGS,"tier0_pass(...) -> (count, reach): one pass of the shared-screener merging, a level's clusters and candidate merges in, the next level out"},
+  {"tier0_band",M_tier0_band,METH_VARARGS,"tier0_band(H, p, scale, C, w, v, valid, inv, sqrt_w, wc) -> 0 or -1: a bank's templates over a band prepared for the shared screeners"},
+  {"tier0_units",M_tier0_units,METH_VARARGS,"tier0_units(x, var, take, sqrt_w, k_lo, inv, u, order) -> count: rows' unit vectors and the marked rows by mean in-band frequency"},
   {"tier0_pair_level",M_tier0_pair_level,METH_VARARGS,"tier0_pair_level(...) -> (nc, reach): the first level of the shared-screener merging, the templates' coherent pairs made clusters of two"},
   {"tier0_mwu",M_tier0_mwu,METH_VARARGS,"tier0_mwu(U, counts, ref, w, steps, c_out, ov_out, plain=0): each group's shared screener (mean or minimax) and its members' overlaps"},
   {"running_records",M_running_records,METH_VARARGS,"running_records(a, e0, dir, L, d0, pos, val) -> count or -1: the running maximum's records of a[e0], a[e0 + dir], ... (L values) as (distance i + d0, sqrt value), simulate's (src/records.cc)"},

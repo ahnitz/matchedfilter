@@ -8,6 +8,7 @@ routines do the work (_core.tier0_match, tier0_pair_level, tier0_pass, tier0_pai
 src/tier0_*.cc); this module prepares the band's vectors for them and packs what they
 return. The planner prices a chain with the screeners' retentions (gatechain.choose_chain)."""
 import math
+from collections import OrderedDict
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -52,6 +53,46 @@ class _BandSetup(NamedTuple):
     dls_ord: np.ndarray        # the same from 0 outwards, the order they are tried in
     Sr: np.ndarray             # (shifts, length) float32, the coarse shifts' real parts ...
     Si: np.ndarray             # ... and imaginary parts, in that order
+    sqrt_W: np.ndarray         # (length,) float64 sqrt(W)
+    order: np.ndarray          # the valid templates by mean in-band frequency, a stable order
+    shifts64: np.ndarray       # (shifts, length) complex64, the coarse shifts by lag
+
+
+#: A band's lag tables (_lag_tables), by (n, first bin, end bin): they depend on nothing else,
+#: and every bank's clustering at the band reads the same. Read-only; the most recent kept.
+_LAG_TABLES = OrderedDict()
+_LAG_TABLES_MAX = 64
+
+
+def _lag_tables(n, k_lo, k_hi, band):
+    """The lag tables of the band of bins k_lo .. k_hi - 1 of n, coarse sample n / band:
+    (R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64), read-only and shared."""
+    key = (int(n), int(k_lo), int(k_hi), int(band))
+    hit = _LAG_TABLES.get(key)
+    if hit is not None:
+        _LAG_TABLES.move_to_end(key)
+        return hit
+    # Lags -R .. R, and the coarse shifts among them from lag 0 outwards (of two as far from
+    # 0, the negative first)
+    R = n // band
+    s_step = max(1, R // 8)
+    all_dls = np.arange(-R, R + 1, dtype=np.int64)
+    k_idx = np.arange(k_lo, k_hi, dtype=np.float64)
+    exp_all = np.exp((-2j * np.pi / n) * (all_dls[:, None] * k_idx[None, :]))
+    exp_all64 = exp_all.astype(np.complex64)
+    dls = all_dls[::s_step]
+    order = np.argsort(np.abs(dls), kind="stable")
+    shifts_ord = exp_all64[::s_step][order]
+    hit = (R, s_step, exp_all, exp_all64, dls, dls[order],
+           np.ascontiguousarray(shifts_ord.real, dtype=np.float32),
+           np.ascontiguousarray(shifts_ord.imag, dtype=np.float32),
+           np.ascontiguousarray(exp_all64[::s_step]))
+    for a in hit[2:]:
+        a.flags.writeable = False
+    _LAG_TABLES[key] = hit
+    while len(_LAG_TABLES) > _LAG_TABLES_MAX:
+        _LAG_TABLES.popitem(last=False)
+    return hit
 
 
 def _band_setup(spectra, power, n, band, k0):
@@ -86,35 +127,28 @@ def _band_setup(spectra, power, n, band, k0):
     total = float(p_band.sum())
     if total <= 0.0:
         return None
-    # Scale-free inverse-PSD weights W_k from the profile over the templates' mean |H[k]|^2
-    H_band = np.asarray(H[:, k_lo:k_hi], dtype=np.complex128)
-    C = H_band * (1.0 / math.sqrt(total))
-    m_bin = (H_band.real * H_band.real + H_band.imag * H_band.imag).mean(axis=0)
-    m_max = float(m_bin.max())
-    if m_max <= 0.0:
+    # Scale-free inverse-PSD weights W_k from the profile over the templates' mean |H[k]|^2,
+    # the templates' variances under them and their unit vectors (_core.tier0_band and
+    # tier0_units, src/tier0_prep.cc: the numpy code they replaced, operation for operation)
+    H_band = np.ascontiguousarray(H[:, k_lo:k_hi], dtype=np.complex128)
+    C = np.empty((nt, length), dtype=np.complex128)
+    W = np.empty(length, dtype=np.float64)
+    v = np.empty(nt, dtype=np.float64)
+    valid = np.empty(nt, dtype=np.bool_)
+    inv_sqrt_v = np.empty(nt, dtype=np.float64)
+    sqrt_W = np.empty(length, dtype=np.float64)
+    WC64 = np.empty((nt, length), dtype=np.complex64)
+    if _core.tier0_band(H_band, np.ascontiguousarray(p_band, dtype=np.float64),
+                        1.0 / math.sqrt(total), C, W, v, valid.view(np.uint8), inv_sqrt_v,
+                        sqrt_W, WC64) != 0:
         return None
-    W = p_band / np.maximum(m_bin, 1e-6 * m_max)
-    v = np.sum((C.real * C.real + C.imag * C.imag) * W[None, :], axis=1)
-    valid = v > 0.0
-    inv_sqrt_v = np.zeros(nt, dtype=np.float64)
-    inv_sqrt_v[valid] = 1.0 / np.sqrt(v[valid])
-    U64 = (C * (inv_sqrt_v[:, None] * np.sqrt(W)[None, :])).astype(np.complex64)
-    WC64 = (W[None, :] * C * inv_sqrt_v[:, None]).astype(np.complex64)
-    # Lags -R .. R, and the coarse shifts among them from lag 0 outwards (of two as far from
-    # 0, the negative first)
-    R = n // band
-    s_step = max(1, R // 8)
-    all_dls = np.arange(-R, R + 1, dtype=np.int64)
-    k_idx = np.arange(k_lo, k_hi, dtype=np.float64)
-    exp_all = np.exp((-2j * np.pi / n) * (all_dls[:, None] * k_idx[None, :]))
-    exp_all64 = exp_all.astype(np.complex64)
-    dls = all_dls[::s_step]
-    order = np.argsort(np.abs(dls), kind="stable")
-    shifts_ord = exp_all64[::s_step][order]
+    U64 = np.empty((nt, length), dtype=np.complex64)
+    order = np.empty(nt, dtype=np.int64)
+    count = _core.tier0_units(C, v, valid.view(np.uint8), sqrt_W, k_lo, inv_sqrt_v, U64, order)
+    R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64 = _lag_tables(n, k_lo, k_hi, band)
     return _BandSetup(nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W.astype(np.float32),
-                      R, s_step, exp_all, exp_all64, dls, dls[order],
-                      np.ascontiguousarray(shifts_ord.real, dtype=np.float32),
-                      np.ascontiguousarray(shifts_ord.imag, dtype=np.float32))
+                      R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, sqrt_W, order[:count],
+                      shifts64)
 
 
 def _band_slots(vectors, band, k0, k_lo):
@@ -176,16 +210,9 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     if setup is None or np.count_nonzero(setup.valid) < 2:
         return empty_ret
     (nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W32, R, s_step, exp_all, exp_all64,
-     dls, dls_ord, Sr, Si) = setup
-    sqrt_W = np.sqrt(W)
-    shifts64 = np.ascontiguousarray(exp_all64[::s_step])
-
-    # Order valid templates by mean in-band frequency so neighbors fall in one L1/L2 chunk
-    valid_idx = np.flatnonzero(valid)
-    u_pow = U64.real * U64.real + U64.imag * U64.imag
-    k_f32 = np.arange(k_lo, k_lo + length, dtype=np.float64).astype(np.float32)
-    f_mean = np.sum(u_pow[valid_idx] * k_f32[None, :], axis=1)
-    perm = valid_idx[np.argsort(f_mean, kind="stable")]
+     dls, dls_ord, Sr, Si, sqrt_W, perm, shifts64) = setup
+    # the valid templates are taken in order of mean in-band frequency (setup.order), so that
+    # neighbours fall in one L1/L2 chunk
     coarse_rho_floor = float(rho_min) * (0.90 if s_step > 1 else 1.0)
     floor2 = coarse_rho_floor * coarse_rho_floor
 
@@ -265,12 +292,12 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
         if valid_cur_idx.size < 2:
             break
 
-        inv_sqrt_vc = np.zeros(cur_nc, dtype=np.float64)
-        inv_sqrt_vc[valid_cur] = 1.0 / np.sqrt(cur_v[valid_cur])
-        Uc_64 = (cur_vecs_128 * (inv_sqrt_vc[:, None] * sqrt_W[None, :])).astype(np.complex64)
-        uc_pow = Uc_64.real * Uc_64.real + Uc_64.imag * Uc_64.imag
-        f_meanc = np.sum(uc_pow[valid_cur_idx] * k_f32[None, :], axis=1)
-        permc = valid_cur_idx[np.argsort(f_meanc, kind="stable")]
+        # the clusters' unit vectors, and those that may merge by mean in-band frequency
+        inv_sqrt_vc = np.empty(cur_nc, dtype=np.float64)
+        Uc_64 = np.empty((cur_nc, length), dtype=np.complex64)
+        permc = np.empty(cur_nc, dtype=np.int64)
+        permc = permc[:_core.tier0_units(cur_vecs_128, cur_v, valid_cur.view(np.uint8), sqrt_W,
+                                         k_lo, inv_sqrt_vc, Uc_64, permc)]
 
         ca_arr, cb_arr, cdl_arr = _run_chunked_matching(
             permc, Uc_64, cur_v, f2_hi, sizes=sz_cur, size_cap=pass_cap
@@ -450,7 +477,7 @@ def cluster_tier1_from_tier0(spectra, power, n, tier0_cluster, band1, k0=0, rho_
     if setup is None:
         return None
     (nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W32, R1, s_step, exp_all, exp_all64,
-     dls, dls_ord, Sr, Si) = setup
+     dls, dls_ord, Sr, Si, _, _, _) = setup
     off0 = np.asarray(tier0_cluster.offsets, dtype=np.int32)
     mem0 = np.asarray(tier0_cluster.members, dtype=np.int32)
     if off0.size < 2 or int(mem0.size) != nt or not np.any(np.diff(off0) >= 2):

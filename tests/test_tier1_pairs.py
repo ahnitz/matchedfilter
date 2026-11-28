@@ -43,7 +43,7 @@ def _reference_tier1(spectra, power, n, tier0_cluster, band1, k0=0, rho_min=0.98
     n, b1, k0 = int(n), int(band1), int(k0)
     setup = _screeners._band_setup(spectra, power, n, b1, k0)
     (nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W32, R1, s_step, exp_all, exp_all64,
-     dls, dls_ord, Sr, Si) = setup
+     dls, dls_ord, Sr, Si, _, _, _) = setup
     off0 = np.asarray(tier0_cluster.offsets, dtype=np.int32)
     mem0 = np.asarray(tier0_cluster.members, dtype=np.int32)
     coarse_floor = float(rho_min) * (0.90 if s_step > 1 else 1.0)
