@@ -29,7 +29,7 @@ from ._windows import _normalize_windows, _window_bin_phases
 from .time_domain import (
     TimeDomainFilterBank, _SAME_PROFILE, _aligned_zeros, _bin_phases, _blocks_by_bin_count,
     _host_copy, _intersect_runs, _interval_runs, _settle_device_writes, _stored_bins,
-    _trial_key,
+    _trial_key, _bank_lock,
 )
 from . import _gpuhost
 from ._gpuexec import fused
@@ -137,7 +137,7 @@ def _trials_decided(leaf_jobs):
         if (l_kw or {}).get("template_index") is not None or not getattr(l_bank, "_in_trial", False):
             continue
         t_key = _trial_key(l_bank)
-        win = _trial.winner(t_key)
+        win = _bank_lock(l_bank)
         if win is not None:
             l_bank._lock_arm(win)
             continue

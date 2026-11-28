@@ -514,3 +514,23 @@ library chooses the execution.
   host time per call where a production call costs 1.1-1.2 ms, all host, with the device 0.08-
   0.10 ms; a production leaf call is host-bound at both block sizes, and the replay times mostly
   the device. Not changed here; a node measurement is ready (followups/node_fidelity.sh).
+- 2026-11-28: a trial may not cost more than all the work its decision can change over the life
+  the library knows (`_choice.Choice.afford`); otherwise the preference runs for now, nothing is
+  stored, and the next decision point asks again. The study before it (notes/host-layer/cold-job-study.md) found that a
+  cold PyCBC job paid 5.1-5.7 s on the Radeon 8060S and about 30 s on the RTX 6000 for a bank
+  trial that locked the default, almost all of it in the first round's preparation of the
+  candidate layouts (cost calibrations, kernel screens and gate-law draws at sizes the default
+  does not run), and that the rounds themselves were 1-2% of it. The bank trial is the one
+  choice that knows a life: its stake is the wall time per bank call (the trial's own waited
+  call first, production's measured wall per call at later decision points when larger; the
+  waited call read 1.5-1.6x below production on an RTX 6000) times the calls each bank still
+  gets, summed over the banks, against a lower bound of the trial's cost in thread time; each
+  candidate layout must be afforded before the first round, with the next step predicted from
+  the process's own measurements; the trial is asked again at each search until it runs. In
+  10-segment dev2 jobs the Radeon builds no candidate layout in any search and the CPU builds
+  one in one search; both run the default, as the trial locked before. A stored bank lock is now read at the reading bank's own
+  life: the record's parts are scored with the trial's own score and rule, so a lock written by
+  a short job does not decide a long one. Cold Radeon jobs ran 51.9-53.6 s against 55.4-62.0 s,
+  with 125 MiB less RSS and about 600 MiB less device memory at the peak; cold CPU jobs ran
+  66.0-69.6 s against 68.1-73.5 s; warm runs, and runs from a seed complete but for the bank
+  record, gave triggers identical to the base's warm runs.

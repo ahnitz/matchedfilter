@@ -43,7 +43,9 @@ sampled on a search's first banks picked one faster there and 5-10% slower over 
   * the search's end is applied by each instance resolving the winning label (lock_arm), now
     and in instances made later; every pass's lock is kept in MF_COST_FILE (store key
     "joint|" + key, then pass_key's) when one is set. A later process takes the locked passes
-    and runs the first open one afresh: rounds are not kept between processes.
+    and runs the first open one afresh: rounds are not kept between processes. A bank reads its
+    trial's stored passes at its own life (stored_search's judge, time_domain._bank_judge), and
+    a trial that cannot be afforded (_choice.Choice.afford) stores no pass.
 
 Instances are TimeDomainFilterBanks (their block sizes and their plans' screens;
 time_domain._joint_round) and HierarchicalFilters used on their own (their screen;
@@ -88,12 +90,40 @@ def current_pass(make: Callable[[object, list], "_choice.Choice"], proposals: Se
         base = ch.winner
 
 
-def stored_search(key: str):
+#: What a judge (stored_search) returns for a pass whose record does not decide for the
+#: caller: the pass runs afresh in this process (reopened), and its lock replaces the record.
+REOPEN = object()
+
+#: store key -> the pass bases this process reopened (stored_search; Trial._make).
+_REOPENED: Dict[str, set] = {}
+
+
+def stored_search(key: str, judge: Optional[Callable[[dict, str], object]] = None):
     """The end of a coordinate search kept in MF_COST_FILE under key (pass_key), or None
-    while a pass is open."""
+    while a pass is open. judge(record, base), when given, answers each pass from its record
+    instead of the record's "value": a label, None to take the value (a record it cannot read
+    otherwise), or REOPEN (the record does not decide for the caller: the pass is open in this
+    process, Trial runs it afresh)."""
     base = DEFAULT
     while True:
-        w = _choice.stored_lock(pass_key(key, base), _settings.valid)
+        pk = pass_key(key, base)
+        rec = _choice.stored_record(pk)
+        if rec is None:
+            return None
+        w = judge(rec, base) if judge is not None else None
+        if w is REOPEN:
+            with _AUTOTUNE_LOCK:
+                _REOPENED.setdefault(key, set()).add(base)
+            return None
+        value = _settings.valid(str(rec["value"]))
+        if w is None:
+            w = value
+        elif w != value and w != base and _choice.stored_record(pass_key(key, w)) is None:
+            # the judge moved off the stored lock to an arm whose pass was never run: what
+            # follows it is not known, so this pass runs afresh
+            with _AUTOTUNE_LOCK:
+                _REOPENED.setdefault(key, set()).add(base)
+            return None
         if w is None or w == base:
             return w
         base = w
@@ -118,11 +148,15 @@ class Trial:
             what = "TRIAL %s" % self.key + ("" if base == DEFAULT else " around %s" % base)
             if base != DEFAULT:
                 _log_autotune("%s: arms %s", what, list(arms))
+            with _AUTOTUNE_LOCK:
+                fresh = base in _REOPENED.get("joint|" + self.key, ())
             ch = self._passes[base] = _choice.Choice(
                 tuple(arms), store_key=pass_key("joint|" + self.key, base), what=what,
                 budget=(0, UNROUNDED_BUDGET), label=str, parse=_settings.valid, confirm=True,
-                kind="joint")
+                kind="joint", fresh=fresh)
             ch.fields = lambda: (self.parts() if self.parts is not None else {})
+            # what the trial has spent counts against every later pass too (Choice.afford)
+            ch.spent = sum(p.spent for b, p in self._passes.items() if b != base)
         return ch
 
     @property
@@ -188,13 +222,14 @@ def trial(key: str, arms: Callable[[], Sequence[str]]) -> Trial:
     return tr
 
 
-def winner(key: str) -> Optional[str]:
-    """The key's lock: reached in this process or kept in MF_COST_FILE (None if neither)."""
+def winner(key: str, judge: Optional[Callable[[dict, str], object]] = None) -> Optional[str]:
+    """The key's lock: reached in this process or kept in MF_COST_FILE (None if neither);
+    judge answers the stored passes (stored_search)."""
     with _AUTOTUNE_LOCK:
         tr = _TRIALS.get(key)
     if tr is not None:
         return tr.winner
-    return stored_search("joint|" + key)
+    return stored_search("joint|" + key, judge)
 
 
 def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work: float,
@@ -249,3 +284,4 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
 def clear() -> None:
     with _AUTOTUNE_LOCK:
         _TRIALS.clear()
+        _REOPENED.clear()

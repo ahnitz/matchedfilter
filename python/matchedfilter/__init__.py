@@ -214,6 +214,7 @@ def clear_autotune_cache():
     _settings.clear()
     time_domain._GPU_RAN.clear()
     time_domain._SEEN_BY_BATCH.clear()
+    time_domain._PRODUCTION.clear()
 
 
 def __getattr__(name):

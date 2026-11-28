@@ -16,6 +16,7 @@ import time
 import numpy as np
 
 from . import _batches, _core, _gpuroot, _hierarchical
+from . import time_domain as _td
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -976,8 +977,13 @@ class HierarchicalSearch:
         device = _parse_device(self.leaf_options.get("device"))
         arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
         lease = arena.begin(self) if arena is not None else None
+        leaf0, self._leaf_calls = self.timings["leaf"], 0
         try:
             self._run(inputs, windows, on_series, on_peaks, on_chunk)
+            # production's wall per leaf call, for a later joint trial's stake (time_domain._PRODUCTION)
+            if self._leaf_calls:
+                _td._note_production(self.leaf_options.get("device"),
+                                     self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
             try:
                 self._give_root_outputs()
@@ -1388,6 +1394,7 @@ class HierarchicalSearch:
         wall = time.perf_counter() - t0
         self.timings["inner"] += corr_seconds
         self.timings["leaf"] += max(0.0, wall - corr_seconds)
+        self._leaf_calls = getattr(self, "_leaf_calls", 0) + len(lengths)
         self.timings["inner_compute"] += _batches.CORR_COMPUTE_SECONDS - corr0
         self.timings["leaf_compute"] += _batches.STEP_COMPUTE_SECONDS - compute0
         return leaves, lengths, where, False, results
@@ -1419,6 +1426,7 @@ class HierarchicalSearch:
         t0 = time.perf_counter()
         compute0 = _batches.STEP_COMPUTE_SECONDS
         setup0 = _hierarchical.PLAN_SETUP_SECONDS
+        self._leaf_calls = getattr(self, "_leaf_calls", 0) + len(jobs)
         # A bank's device None is MF_DEVICE's (device.parse), as everywhere in the library.
         deferred = any(_parse_device(b.device).kind == "gpu" for b, _, _ in jobs)
         if step.corr_jobs and not deferred:

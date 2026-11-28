@@ -20,6 +20,11 @@ _ORIG_CHOOSE_CHAIN = _gc.choose_chain
 #: every later one used.
 _CAL_BLOCKS, _CAL_REPS, _CAL_SEED = 32, 5, 11
 
+#: Thread seconds of every cost calibration this process measured (not read from the process
+#: cache or MF_COST_FILE): what a calibration costs here, which a trial that will need one
+#: predicts its preparation from (time_domain._prepare_step).
+MEASURED = []
+
 
 def _pass_threshold(rate, density, lags, start=None):
     """A first-tier threshold passing about `density` of pairs, rate(t) the pass fraction at
@@ -95,6 +100,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
         if cm is not None:
             _gc._COSTS[key] = cm
             return cm
+    began = time.thread_time()
     rng = np.random.default_rng(seed)
     run_blocks = max(int(blocks), group) if int(blocks) == _CAL_BLOCKS else int(blocks)
     bands = _gd.candidate_bands(n)
@@ -287,6 +293,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     if path is not None:          # another process's model, stored first, is the one used
         cm = _gc.CostModel.from_dict(_gc._store_first(path, skey, cm.to_dict(), _gc._cost_model_ok))
     _gc._COSTS[key] = cm
+    MEASURED.append(time.thread_time() - began)
     return cm
 
 
@@ -470,6 +477,7 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
         if cm is not None:
             _gc._COSTS[key] = cm
             return cm
+    began = time.thread_time()
     bands = _gd.candidate_bands(n)
     spec, ser, starts, ws, we = _gpu_cal_inputs(n, blocks, nt, seed)
     big = float(np.finfo(np.float32).max)
@@ -618,6 +626,7 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
     if path is not None:          # another process's model, stored first, is the one used
         cm = _gc.CostModel.from_dict(_gc._store_first(path, skey, cm.to_dict(), _gc._cost_model_ok))
     _gc._COSTS[key] = cm
+    MEASURED.append(time.thread_time() - began)
     return cm
 
 

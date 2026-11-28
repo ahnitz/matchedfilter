@@ -32,6 +32,26 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Changed
 
+- A measured choice's trial may not cost more than all the work its decision can change over
+  the life the library knows (`_choice.Choice.afford`). Otherwise the preference runs for now,
+  nothing is stored, and the next decision point asks again. The bank's joint trial is the one
+  choice that knows a life: its stake is the wall time per bank call (first the trial's own
+  waited call of the batch, later production's measured wall per call when larger) times the
+  calls each bank still gets in the run, summed over the banks, and each candidate layout it
+  would build must be afforded before its first round, with the next step predicted from the
+  process's own measurements. A trial that has played a round runs to its lock. In a PyCBC job
+  of 10 segments on dev2 the Radeon 8060S builds no candidate layout in any of its 64 searches,
+  and the CPU builds one in one search; both run the default, as the trial locked before. A
+  bank first sampled after an arm
+  was dropped builds only the live arms' layouts. A bank whose life is not known runs the trial
+  as before; the GPU kernel slots, the single-template side, root placement, the Vulkan
+  subgroup size, calibrations and prices are unchanged.
+- A stored bank-trial lock is read at the reading bank's own life: the record's parts (each
+  arm's setup per template and time per call) are scored with the bank's templates and calls
+  by the trial's own score and paired rule, so a lock written by a short job does not decide a
+  long one, or the other way round. A record without parts keeps its value; parts that cannot
+  rank every block size the trial offers make the trial run again, and its lock replaces the
+  record.
 - A bank's joint trial frees an arm's candidate layouts when it drops the arm (one that can
   no longer win, or every other one when a challenger goes to confirmation), not at the lock:
   their plans and what the device holds for them go at once (`_release_layouts`). At the lock

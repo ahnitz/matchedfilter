@@ -523,6 +523,29 @@ measures them on the job's own calls. One lifecycle serves every such choice:
   (`Choice.lock`, `Choice._write`). Samples of an open contest are not stored.
 - **Scope.** `_choice.SCOPES` declares each kind of choice as `workload` (forgotten by
   `clear_autotune_cache`) or `machine` (a hardware property that outlives it).
+- **What a trial may cost** (`Choice.afford`, `Choice.charge`). A trial may not cost more than
+  all the work its decision can change over the life the library knows; otherwise the
+  preference runs for now, nothing is stored, and the contest stays open: the caller asks again
+  at its next decision point, with what the process has measured by then. The most any
+  candidate can save is that work (it would have to make every call of it free), so a trial
+  that costs more could not be repaid within that life.
+  - The *stake* is the best measurement the process has of that work: the preference's wall
+    time per call (host and device time, either of which an arm could save) times the calls
+    still to come. It is not an unconditional upper bound: a first decision can only use the
+    trial's own waited call, which on a device with many jobs in flight reads below what
+    production pays (1.5-1.6x on an RTX 6000); later decisions take production's own measured
+    wall per call where it is larger. The *cost* is a lower bound of what the trial spends: the
+    thread time it has spent beyond what the preference alone would have run (its
+    preparations, every run beyond one of the preference's), plus the caller's prediction of
+    its next step from this process's own measurements. The trial waits while the cost
+    reaches the stake (at equality the preference runs).
+  - Once a trial has played a round it runs to its lock, as before the rule: a later decision
+    point does not take back what it has begun, and a lock is never reverted.
+  - Without a prediction (nothing measured yet) the step is taken and measured, so a wrong
+    prediction costs at most one step.
+  - Only the bank's joint trial knows a life (below). The GPU kernel slots, the
+    single-template side, root placement, the Vulkan subgroup size, the cost calibrations and
+    the prices know none: they pass no stake and run as before.
 
 Two kinds of choice are first decided offline, because a real call cannot carry their
 candidates. The GPU coarse kernel layouts and gate ways per band are ranked on synthetic
@@ -580,6 +603,47 @@ key:
     so banks on different devices sharing a cost file keep different locks. A lock stored
     under the earlier `bank|` key was judged on the calls alone and is not read,
     so a machine runs the trial once more (`tools/migrate_cost_file.py` removes those records).
+- **The stake of a bank's trial** (`time_domain._bank_stake`) is the wall time per bank call
+  times the calls each of the trial's banks in the batch still gets in the run, summed over the
+  banks; a bank's jobs in a batch are that many of its calls (one per chunk and channel). The
+  wall per call (`time_domain._call_wall`) is the larger of two measurements: one settled,
+  waited call of the default on every job of the trial's banks in the first batch the trial
+  meets (the batch's own call: its results are kept), and production's wall per leaf call in
+  this process so far (`time_domain._PRODUCTION`: each search adds its leaf time and calls
+  after its run, less the batches a trial took). The first search has only the first; the
+  next search's first batch, where the trial is asked again, has both. The stake does not
+  count the single-template follow-ups a caller runs on a bank (how many is not known when the
+  trial decides), which a block size changes too. Each candidate layout is a step the trial
+  must afford before `_prepare_arms` builds it, and its first round one after them. A first build at a size is predicted
+  as the dearer of the default's measured setup over the batch's banks (the first bank's,
+  which paid the first-time work at the default's size: gate-law draws, a calibration when one
+  was measured) and the bank's own default setup plus the dearest cost calibration this
+  process measured (`_calibration.MEASURED`); a later build of a size as the bank's own
+  default setup (`time_domain._prepare_step`). A bank first sampled after an arm was dropped
+  builds only the layouts of the live arms. Banks whose life is not known (on their own, or
+  under a `windows` callable) have no stake, and their trial runs as before.
+  - Measured on dev2 (PyCBC job, 171,828 templates, 64 searches of 10 segments, under load
+    from neighbouring cores), the trial is asked once a search. On the Radeon 8060S the stake is
+    0.04-0.06 s at the first search and up to 0.2 s at later ones, once production's own wall per
+    call is known, against a first build predicted at 1.9-2.2 s (0.2 s when the file holds
+    everything but the bank's record): no candidate is built in any search. On its CPU the stake
+    is 0.19-0.77 s against 0.65-1.41 s: the first search waits, one later search whose banks get
+    more calls affords one candidate layout on one bank (0.5-1.2 s), and every search after it
+    waits again.
+- **A stored bank lock is read at the reader's life** (`time_domain._bank_judge`, the judge of
+  `_trial.stored_search`). The record's value was judged at the life of the job that wrote it.
+  A bank whose life is known scores the record's parts (`setup`, `call`) with its own templates
+  and calls by the trial's own score (`time_domain._bank_score`, which the rounds use too) and
+  its paired rule over that one row: an arm other than the pass's base wins only when cheaper
+  by more than the tie.
+  - A record without parts, or with parts of fewer than two arms, keeps its value.
+  - Parts that miss the pass's base or a block size the trial key offers, or that do not give
+    a positive finite score, cannot decide. The pass then runs afresh in this process
+    (`_trial.REOPEN`; its `Choice` is `fresh`), and its lock replaces the record. So does a
+    pass whose re-scored arm leads to a pass that was never run.
+  - A bank whose life is not known reads the value, as before.
+  - The parts keep the trial's known bias: its sampled banks' setup estimate is 3-14x the
+    job's real difference, toward the default. It is read as stored.
 - **Dropped arms** (an arm that can no longer win, or the others when a challenger goes
   to confirmation) never run again: a bank frees their candidate layouts at once
   (`TimeDomainFilterBank._release_layouts`), keeping the default's layout (the others are
@@ -591,7 +655,8 @@ key:
 - **Passes** are `Choice` contests with confirmation and a budget of
   `_trial.UNROUNDED_BUDGET` calls that could not be rounds. Each pass's lock is stored under
   `_trial.pass_key("joint|" + key, base)`; `_trial.winner` and `_trial.stored_search`
-  read the end of a search from the file.
+  read the end of a search from the file. A pass whose trial could not be afforded is not
+  stored.
 
 With `MF_AUTOTUNE=0` no timed choice runs on real calls (the joint trials, the GPU device
 trials and single-template side below, and the Vulkan subgroup size): a bank builds the

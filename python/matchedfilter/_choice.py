@@ -12,7 +12,10 @@ follows the same lifecycle, written here once:
     the process only;
   * every choice ends: an unclear contest runs rounds up to `cap`, and one whose rounds do
     not come (calls that could not be rounds) ends at its `budget` of attempts. Either way,
-    without a clear win the preference stands.
+    without a clear win the preference stands;
+  * a trial may not cost more than all the work its decision can change over the life the
+    library knows (Choice.afford, the one statement of the rule); otherwise the preference
+    runs, nothing is stored, and the next decision point asks again.
 
 A choice is decided by paired rounds on real work: every live candidate timed on the same
 input, back to back, each run settled first, the order reversing every round (round; play
@@ -206,7 +209,9 @@ class Choice:
     that the rule picks is not locked at once: a fresh contest of the preference against it
     alone (every other candidate dropped) must pick it again, or the preference stands --
     with many candidates one passes the rule on noise more often than one does. `kind` is
-    the choice's kind in the registry (choice() passes it)."""
+    the choice's kind in the registry (choice() passes it). With `fresh`, a lock on file is
+    not taken as the answer (the caller found that the record does not decide for this
+    process: time_domain._bank_lock); the contest runs, and its lock replaces the record."""
 
     def __init__(self, candidates: Sequence[Hashable] = (), store_key: Optional[str] = None,
                  what: Optional[str] = None, minimum: Optional[int] = None,
@@ -215,7 +220,7 @@ class Choice:
                  label: Optional[Callable[[Any], Any]] = None,
                  parse: Optional[Callable[[str], Any]] = None,
                  budget: Optional[Tuple[int, int]] = None, confirm: bool = False,
-                 kind: Optional[str] = None):
+                 kind: Optional[str] = None, fresh: bool = False):
         if len(set(candidates)) != len(candidates):
             raise ValueError("a choice needs distinct candidates: %r" % (candidates,))
         self.candidates: tuple = ()
@@ -237,9 +242,14 @@ class Choice:
         self.fields: Optional[Callable[[], dict]] = None
         self.winner = None
         self.median: Optional[dict] = None
-        self._replace = False
+        self._replace = bool(fresh)
+        #: thread seconds the trial has spent beyond what the preference alone would have run
+        #: (charge; afford weighs it)
+        self.spent = 0.0
+        #: decision points at which the trial could not be afforded (afford)
+        self.waits = 0
         self.candidates = tuple(candidates)  # (parse falls back to matching these)
-        rec = self._record()
+        rec = None if fresh else self._record()
         self.held = None
         if isinstance(rec, dict) and "value" in rec:
             self.held = self.parse(rec["value"])
@@ -317,6 +327,56 @@ class Choice:
                               minimum=rounds, tie=self.tie)[0] or pref
         _log_autotune("%s budget of %d attempts spent", self.what, self.attempts)
         self.lock(w)
+
+    # ---- what a trial may cost -----------------------------------------------------------
+    def charge(self, seconds: float) -> None:
+        """Count `seconds` of thread time the trial ran beyond what the preference alone
+        would have run (a candidate's preparation, its runs, a settle) against it (afford)."""
+        self.spent += max(0.0, float(seconds))
+
+    def afford(self, upcoming: Optional[float], stake: Optional[float]) -> bool:
+        """Whether the trial may take its next step. If not, the preference runs for now and
+        nothing is stored; the contest stays open, and the caller asks again at its next
+        decision point with what the process has measured by then.
+
+        The rule, for every measured choice: a trial may not cost more than all the work its
+        decision can change over the life the library knows. The most any candidate can save
+        is that work -- it would have to make every call of it free -- so a trial that costs
+        more could not be repaid within that life, whatever it finds.
+
+          stake     the best measurement the process has of the seconds the preference will
+                    spend over the known life on the work the decision governs: its wall time
+                    per call (host and device time, whichever an arm could save) times the
+                    calls still to come (time_domain._bank_stake). Not an unconditional upper
+                    bound: a first decision can only use the trial's own waited call, which on
+                    a device with many jobs in flight reads below what production pays (1.5-1.6x
+                    on an RTX 6000); later decisions take production's own measured wall per
+                    call when it is larger. Load only adds to a wall time. None: the library
+                    knows no life for this choice (a kernel slot, the single-template side, the
+                    Vulkan subgroup, a calibration: their callers pass none), and the rule does
+                    not apply -- they run as they did, without inventing one.
+          cost      a lower bound of what the trial spends: what it has spent so far (charge:
+                    thread time of its preparations and of every run beyond one of the
+                    preference's, which leaves out its waits and the load) plus `upcoming`, the
+                    caller's prediction of its next step from this process's own
+                    measurements. None: nothing measured to predict from; the step is taken
+                    and measured, so a wrong prediction costs at most that one step.
+
+        The trial waits only while a lower bound of its cost reaches the stake (at equality
+        the preference runs): errors of the cost's measurement and load lean to running the
+        trial, as before this rule; an upward error of `upcoming`, or a stake read below
+        production's, leans to waiting, and the next decision point corrects the latter."""
+        if self.winner is not None:
+            return False
+        if stake is None:
+            return True
+        cost = self.spent + max(0.0, float(upcoming or 0.0))
+        if cost < float(stake):
+            return True
+        self.waits += 1
+        _log_autotune("%s: trial costs %.3g s against a stake of %.3g s over the known life; "
+                      "%s runs for now", self.what, cost, float(stake), self.label(self.preference))
+        return False
 
     def drop(self, cand) -> None:
         """`cand` leaves the contest (it cannot or will not run here)."""
@@ -467,15 +527,19 @@ class Choice:
         return _costfile._update_cost(path, "choice|" + self.store_key, merge)
 
 
-def stored_lock(store_key: str, parse: Callable[[str], Any]):
-    """The candidate (parse(label)) a lock on file names under store_key, or None."""
+def stored_record(store_key: str) -> Optional[dict]:
+    """The record a lock on file keeps under store_key (a dict with a "value"), or None."""
     path = _costfile._cost_file()
     if path is None:
         return None
     rec = _costfile._load_cost_file(path).get("choice|" + store_key)
-    if not isinstance(rec, dict) or "value" not in rec:
-        return None
-    return parse(str(rec["value"]))
+    return rec if isinstance(rec, dict) and "value" in rec else None
+
+
+def stored_lock(store_key: str, parse: Callable[[str], Any]):
+    """The candidate (parse(label)) a lock on file names under store_key, or None."""
+    rec = stored_record(store_key)
+    return None if rec is None else parse(str(rec["value"]))
 
 
 #: Every measured choice of this process: (kind, key) -> Choice.
