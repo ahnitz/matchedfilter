@@ -121,3 +121,84 @@ def test_the_chisq_bank_calls():
     m = int(counts.max())
     spec, _ = _mf.template_spectra(taps[:3, :m], counts[:3], int(n))          # :141
     np.testing.assert_array_equal(spec, spectra[:3])
+
+
+def _pycbc_leaf_search(rng):
+    """A search with the leaf options pycbc passes (matched_filter_ratio.py:167-172 at PR
+    5521: the two rates, the false dismissal and the bin size, nothing else), so its leaf
+    banks choose their block size and take part in the joint trial as they do in a job."""
+    b = bank_subset()
+    taps, counts = b["fine_taps"][:24].astype(np.complex64), b["fine_counts"][:24]
+    upper, upper_counts = b["upper_taps"][:2], b["upper_counts"][:2]
+    inner = []
+    for row in range(2):
+        leaf = mf_search.Leaf(taps, counts, lags=np.arange(len(counts)) % 7, node_id=row)
+        inner.append(mf_search.Inner(upper[row], count=int(upper_counts[row]), children=[leaf],
+                                     node_id=row))
+    top = _spec(rng)
+    delta_f = RATE / N
+    profile = reference_profile(top, np.ones(len(top)), 20.0, 900.0, delta_f)
+    root = mf_search.Root(top, BAND, children=inner, profile=(profile, delta_f), node_id=11)
+    search = mf_search.HierarchicalSearch(
+        [root], threshold=5.5,
+        leaf_options=dict(tap_sample_rate=RATE, data_sample_rate=RATE, false_dismissal=1e-3,
+                          binsize=512),
+        context=300, min_pad=4096)
+    return search, root
+
+
+def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(monkeypatch):
+    """What pycbc's hook does with a peak (matched_filter_ratio.py fine_correlation): it asks
+    the leaf's bank for the template's block length and filter and correlates the parent's
+    series block again. For every peak of every chunk, before, at and after the joint trial
+    moves the leaf banks to another block size, the bank's block length is the peak's and
+    the correlation reproduces the peak's SNR.
+
+    A search lost loud signals without this (reported 2026-12-01): the chunk whose round
+    decided the trial handed the hook peaks found in 1024-sample blocks from a bank that
+    already answered 2048."""
+    from matchedfilter import _choice, _trial
+    from matchedfilter import time_domain as td
+    monkeypatch.setenv("MF_AUTOTUNE", "1")
+    monkeypatch.delenv("MF_COST_FILE", raising=False)
+    _mf.clear_autotune_cache()
+    rng = np.random.default_rng(3)
+    search, root = _pycbc_leaf_search(rng)
+    real_cost = td._arm_cost
+    other = []
+
+    def cost(tr, label, seconds, calls, life, templates):
+        # the first other block size always wins, whatever the clock says
+        real_cost(tr, label, seconds, calls, life, templates)
+        if not other and label.startswith("n="):
+            other.append(label)
+        return 0.4 if other and label == other[0] else 1.0
+
+    monkeypatch.setattr(td, "_arm_cost", cost)
+    # a search this short cannot repay a trial, so the rule that weighs one is set aside
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+    sizes, checked = [], [0]
+
+    def on_peaks(ctx):
+        for ifo, res in ctx.peaks.items():
+            bank = search.leaf_bank(root, ctx.leaf, ifo)
+            parent = ctx.series(ifo)
+            for i, t, start, n, snr in zip(res.template_indices, res.sample_indices,
+                                           res.block_starts, res.block_lengths, res.snr):
+                assert bank.get_block_length(int(i)) == n
+                again = np.fft.ifft(bank.get_filter_f(int(i)) * np.fft.fft(parent[start:start + n]))
+                assert abs(again[t - start] - snr) < 1e-5 * abs(snr)
+                checked[0] += 1
+            sizes.extend(set(res.block_lengths.tolist()))
+
+    leaf = root.children[0].children[0]
+    after = 0
+    for _ in range(30):
+        search.run(_inputs(rng), on_peaks=on_peaks)
+        if _trial.winner(td._trial_key(search.leaf_bank(root, leaf, "H1"))) is not None:
+            after += 1
+            if after == 2:                               # two more runs on the locked size
+                break
+    _mf.clear_autotune_cache()
+    assert after == 2 and len(set(sizes)) == 2 and sizes[0] != sizes[-1]   # the size changed
+    assert checked[0] > 1000
