@@ -109,3 +109,38 @@ def test_peaks_of_two_jobs_of_one_bank_and_of_a_single_template_call(monkeypatch
     single = bank.filter_series(first, windows=[(29000, 31000)], template_index=3)
     assert set(single.template_indices.tolist()) == {3}
     _assert_peaks_describe_their_blocks(bank, first, single, [(29000, 31000)])
+
+
+CHAINS = ["64", "128", "256", "512", "64,128", "64,256", "128,256", "128,512", "256,512",
+          "64,128,256", "64,256,512"]
+
+
+@pytest.mark.parametrize("complex_taps", [False, True], ids=["real-taps", "complex-taps"])
+@pytest.mark.parametrize("chain", CHAINS)
+def test_every_gate_chain_gives_the_loud_peaks_of_the_flat_engine(monkeypatch, chain, complex_taps):
+    """Which chain of screening tiers a hierarchical bank runs is chosen by cost, from
+    timings, so it differs between machines and runs. Whatever the chain, the peaks well
+    above threshold -- where no gate may dismiss -- are those of the flat engine, which
+    computes everything: the same samples, the same SNR. Each chain is forced in turn, so
+    every one is exercised on every machine the suite runs on."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    flat, rng = _bank("flat", complex_taps)
+    series = _series(rng, complex_series=not complex_taps)
+    want = flat.filter_series(series, windows=WHOLE)
+    monkeypatch.setenv("MF_CHAIN_FORCE", chain)
+    bank, _ = _bank("hier", complex_taps)
+    got = bank.filter_series(series, windows=WHOLE)
+    forced = tuple(int(b) for b in chain.split(","))
+    assert all(tuple(g.plan._resolve().chain) == forced for g in bank._groups if g.is_hier)
+
+    def loud(results):
+        keep = np.abs(results.snr) >= 8.0
+        order = np.lexsort((results.sample_indices[keep], results.template_indices[keep]))
+        return (list(zip(results.template_indices[keep][order].tolist(),
+                         results.sample_indices[keep][order].tolist())), results.snr[keep][order])
+
+    (want_at, want_snr), (got_at, got_snr) = loud(want), loud(got)
+    assert len(want_at) > 20
+    assert got_at == want_at
+    np.testing.assert_allclose(got_snr, want_snr, rtol=1e-4)
+    _assert_peaks_describe_their_blocks(bank, series, got, WHOLE)
