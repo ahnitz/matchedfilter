@@ -9,7 +9,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import _calibration
-from matchedfilter import _costfile, _costmodel
+from matchedfilter import _costmodel
 
 
 class _Resident(np.ndarray):
@@ -69,9 +69,7 @@ def _probe_calibration(monkeypatch, step=0.0, host=1.0, spell=None, reps=2, lost
 
     monkeypatch.setattr(mf, "HierarchicalFilter", Plan)
     monkeypatch.setattr(_costmodel, "_COSTS", {})
-    monkeypatch.setattr(_costfile, "_cost_file", lambda: None)
     monkeypatch.setattr(_calibration, "_gpu_cal_inputs", lambda *args: inputs)
-    monkeypatch.setattr(_costmodel, "_is_gpu", lambda device: True)
     monkeypatch.setattr(_calibration, "_clock_ref", lambda device: SimpleNamespace(anchor=2.0, time=lambda: 4.0))
     # Skip the wall-clock warm-up wait; this probe has no physical device to warm.
     with monkeypatch.context() as clock_patch:
