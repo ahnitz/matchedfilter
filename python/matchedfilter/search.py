@@ -333,7 +333,10 @@ class PeaksContext:
         Raises
         ------
         ValueError
-            If the windows fall outside the parent series' computed support.
+            If the windows, widened by the samples a template reads around them (half the
+            longest template filtered, to each side), fall outside the parent series'
+            computed support (:meth:`support`): the series holds zeros there, and peaks
+            computed from them would be wrong.
         """
         ser = self.series(channel)
         # The bank's parser (time_domain._normalize_windows): the windows filter_series takes,
@@ -350,11 +353,18 @@ class PeaksContext:
         if not req and windows is not None:
             return _EMPTY_FILTER_RESULTS
         sup = self.support(channel)
-        if not _spans_cover(sup, req):
-            raise ValueError("refilter windows %r in channel %r lie outside computed "
-                             "series support %r" % (windows, channel, sup))
         search = self._search
         bank = search.leaf_bank(self.root, self.leaf, channel)
+        # A template reads the parent series half its length to each side of a sample, and
+        # the series holds zeros where it was not computed: the windows and that reach must
+        # lie in the support (the series' own ends are zeros for the bank too).
+        counts = bank.effective_data_counts
+        longest = int(counts[template_index] if template_index is not None else counts.max())
+        reach = [(max(a - (longest - 1) // 2, 0), min(b + longest // 2, len(ser))) for a, b in req]
+        if not _spans_cover(sup, reach):
+            raise ValueError("refilter windows %r in channel %r, with the %d samples a template "
+                             "reads around them, lie outside computed series support %r"
+                             % (windows, channel, longest, sup))
         return bank.filter_series(ser, windows=windows, binsize=binsize,
                                   threshold=threshold, template_index=template_index,
                                   profile=search._call_profile(self.root, channel))

@@ -373,6 +373,15 @@ def test_min_pad_and_support_bounds_checked_in_hooks():
             ctx.series("B", span=(1000, 2000))
         with pytest.raises(ValueError, match="outside computed series support"):
             ctx.refilter("B", windows=slice(1000, 2000), binsize=64, threshold=0.0)
+        # A window inside the support but within a template's reach of its edge raises too:
+        # the leaf would read the zeros beyond the edge and return wrong SNRs (it did)
+        edge = sup_b[0][1]
+        with pytest.raises(ValueError, match="outside computed series support"):
+            ctx.refilter("B", windows=slice(edge - 50, edge), binsize=64, threshold=0.0)
+        longest = int(search.leaf_bank(ctx.root, ctx.leaf, "B").effective_data_counts.max())
+        inside = ctx.refilter("B", windows=slice(edge - longest - 50, edge - longest),
+                              binsize=64, threshold=0.0)
+        assert len(inside.snr) > 0
         # Channel A had empty windows -> empty support -> refilter on A raises ValueError
         assert ctx.support("A") == []
         with pytest.raises(ValueError, match="outside computed series support"):
