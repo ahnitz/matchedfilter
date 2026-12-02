@@ -8,7 +8,7 @@ import hashlib
 import numpy as np
 import pytest
 
-from matchedfilter import TimeDomainFilterBank, _batches, _core
+from matchedfilter import TimeDomainFilterBank, _core, _followup_cpu
 
 
 @pytest.fixture(autouse=True)
@@ -130,7 +130,7 @@ def test_the_spectrum_store_does_not_change_the_peaks():
     rows = range(min(6, len(g.template_indices)))
     assert len(rows) > 2, "the group must have more templates than the small store has slots"
     calls = [(0, x, r, (20000 + 3000 * r, 45000 + 3000 * r), 205, True, 0.0) for r in rows]
-    step = _batches._single_step(bank, g)
+    step = _followup_cpu._single_step(bank, g)
 
     def stored(slots):
         """The group's step with an empty store of its own, of this many slots."""

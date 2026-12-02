@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import _banktrial, _batches, _core, _gpuroot, _hierarchical
+from . import _banktrial, _batches, _core, _gpuroot, _hierarchical, _steps
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -636,7 +636,7 @@ class _ChunkPlan(NamedTuple):
     """A CPU chunk's inner correlations and leaf searches compiled into the steps of one table
     (_batches._chunk_steps), kept by the search under the chunk's key
     (HierarchicalSearch._cpu_chunk): what a run binds and what it leaves for the hooks."""
-    steps: object       # _batches._Steps
+    steps: object       # _steps._Steps
     sources: list       # per series slot: the position of the channel whose root output it
     #                     is, or the array it is (a view of an inner node's slots)
     outs: list          # the correlation steps' outputs (inner nodes' slots)
@@ -1121,7 +1121,7 @@ class HierarchicalSearch:
         if not wanted:
             return
         t0 = time.perf_counter()
-        corr0 = _batches.CORR_COMPUTE_SECONDS
+        corr0 = _steps.CORR_COMPUTE_SECONDS
         rows = sorted({batch.row_of[pos][0] for pos in wanted})
         slot_of = {}
         regions_by_chan = {}
@@ -1149,7 +1149,7 @@ class HierarchicalSearch:
                 if defer:
                     step.sources[(id(child), c)] = (batch, slot_of[c][row], lane)
         self.timings["inner"] += time.perf_counter() - t0
-        self.timings["inner_compute"] += _batches.CORR_COMPUTE_SECONDS - corr0
+        self.timings["inner_compute"] += _steps.CORR_COMPUTE_SECONDS - corr0
         for pos in members:
             self._walk(batch.children[pos], step, defer)
 
@@ -1295,7 +1295,7 @@ class HierarchicalSearch:
 
     def _cpu_chunk(self, step, key):
         """Run a CPU chunk's inner correlations, at every level, and its leaf searches as the
-        steps of one table, in one C call (_batches._run_steps): compiled from the chunk's walk
+        steps of one table, in one C call (_steps._run_steps): compiled from the chunk's walk
         (every correlation deferred) the first time its key is seen (_batches._chunk_steps)
         and kept, the eight most recent, by the search. An inner node's correlation reads its
         parent's row in place where it is complex, and a real lane of it through its lane
@@ -1311,7 +1311,7 @@ class HierarchicalSearch:
         if plan is _DECLINED:
             self._walk(step.root, step)
             return self._submit_leaves(step)
-        if plan is not None and not _batches._steps_valid(plan.steps):
+        if plan is not None and not _steps._steps_valid(plan.steps):
             plan = None
         compiled = None
         if plan is None:
@@ -1350,8 +1350,8 @@ class HierarchicalSearch:
                 return self._submit_leaves(step, built)
             self.timings["setup"] += time.perf_counter() - t1
             t0 = time.perf_counter()
-        corr0 = _batches.CORR_COMPUTE_SECONDS
-        compute0 = _batches.STEP_COMPUTE_SECONDS
+        corr0 = _steps.CORR_COMPUTE_SECONDS
+        compute0 = _steps.STEP_COMPUTE_SECONDS
         if plan is not None:
             # the kept plan's banks in the profiles of its calls, as the calls left them
             for _, bank_ref, profile in plan.steps.calls:
@@ -1362,7 +1362,7 @@ class HierarchicalSearch:
                 step.support[c].update(plan.support[c])
             series = [step.held[step.active[src]][id(step.root)] if type(src) is int else src
                       for src in plan.sources]
-            results, corr_seconds = _batches._run_steps(plan.steps, series, plan.outs)
+            results, corr_seconds = _steps._run_steps(plan.steps, series, plan.outs)
             for state, k, regions, lane_support, after in plan.commits:
                 state["support"][:k] = [regions] * k
                 if lane_support is not None:
@@ -1371,7 +1371,7 @@ class HierarchicalSearch:
             leaves, lengths, where = plan.leaves, plan.lengths, plan.where
         else:
             steps, series, outs = compiled
-            results, corr_seconds = _batches._run_steps(steps, series, outs)
+            results, corr_seconds = _steps._run_steps(steps, series, outs)
             # the slots now hold what the correlations wrote
             commits = []
             for _, batch, c, k in step.corr_jobs:
@@ -1415,8 +1415,8 @@ class HierarchicalSearch:
         self.timings["inner"] += corr_seconds
         self.timings["leaf"] += max(0.0, wall - corr_seconds)
         self._leaf_calls = getattr(self, "_leaf_calls", 0) + len(lengths)
-        self.timings["inner_compute"] += _batches.CORR_COMPUTE_SECONDS - corr0
-        self.timings["leaf_compute"] += _batches.STEP_COMPUTE_SECONDS - compute0
+        self.timings["inner_compute"] += _steps.CORR_COMPUTE_SECONDS - corr0
+        self.timings["leaf_compute"] += _steps.STEP_COMPUTE_SECONDS - compute0
         return leaves, lengths, where, False, results
 
     def _submit_leaves(self, step, built=None):
@@ -1432,7 +1432,7 @@ class HierarchicalSearch:
         leaves, jobs, where = built if built is not None else self._leaf_jobs(step)
         # the inner correlations made here (deferred into correlate_and_filter_many) run as
         # correlation steps; their extension seconds are the inner stage's compute
-        corr0 = _batches.CORR_COMPUTE_SECONDS
+        corr0 = _steps.CORR_COMPUTE_SECONDS
         if not leaves:
             if step.corr_jobs:
                 cjobs = [cj[0] for cj in step.corr_jobs]
@@ -1441,10 +1441,10 @@ class HierarchicalSearch:
                 for _, batch, c, k in step.corr_jobs:
                     batch.commit(c, k)
                 self.timings["inner"] += t_info["correlate"]
-                self.timings["inner_compute"] += _batches.CORR_COMPUTE_SECONDS - corr0
+                self.timings["inner_compute"] += _steps.CORR_COMPUTE_SECONDS - corr0
             return None
         t0 = time.perf_counter()
-        compute0 = _batches.STEP_COMPUTE_SECONDS
+        compute0 = _steps.STEP_COMPUTE_SECONDS
         setup0 = _hierarchical.PLAN_SETUP_SECONDS
         self._leaf_calls = getattr(self, "_leaf_calls", 0) + len(jobs)
         # A bank's device None is MF_DEVICE's (device.parse), as everywhere in the library.
@@ -1472,8 +1472,8 @@ class HierarchicalSearch:
             # joint trial takes its rounds on real calls (_banktrial._joint_round).
             results = TimeDomainFilterBank.filter_series_many(jobs, wait=not deferred)
             self.timings["leaf"] += time.perf_counter() - t0
-        self.timings["leaf_compute"] += _batches.STEP_COMPUTE_SECONDS - compute0
-        self.timings["inner_compute"] += _batches.CORR_COMPUTE_SECONDS - corr0
+        self.timings["leaf_compute"] += _steps.STEP_COMPUTE_SECONDS - compute0
+        self.timings["inner_compute"] += _steps.CORR_COMPUTE_SECONDS - corr0
         # A GPU plan's first call resolves the plan (per-plan setup): setup, not leaf time.
         planned = _hierarchical.PLAN_SETUP_SECONDS - setup0
         self.timings["leaf"] -= planned
@@ -1510,12 +1510,12 @@ class HierarchicalSearch:
         self.timings["setup"] += planned
         if step.on_peaks is not None:
             t0 = time.perf_counter()
-            compute0 = _batches.STEP_COMPUTE_SECONDS
+            compute0 = _steps.STEP_COMPUTE_SECONDS
             for lf, peaks, scales in found:
                 step.on_peaks(PeaksContext(self, step.root, lf, step.chunk, step.active,
                                            step.tags, peaks, step.held, scales, step.support))
             self.timings["hooks"] += time.perf_counter() - t0
-            self.timings["hooks_compute"] += _batches.STEP_COMPUTE_SECONDS - compute0
+            self.timings["hooks_compute"] += _steps.STEP_COMPUTE_SECONDS - compute0
 
     def _span(self, node, channel, need, pads, out):
         """Append to out where node's output must be valid in channel: each leaf's windows

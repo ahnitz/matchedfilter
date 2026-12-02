@@ -14,7 +14,7 @@ this tool is how to find out.
 It builds the search of a capture (tools/search_bench.py's format), runs one pass with no-op
 hooks while recording every chunk's correlation and leaf jobs (the walk's jobs, as
 HierarchicalSearch hands them to the table), and compiles each chunk once per arm: untiled
-(``_batches._chunk_steps``) and tiled at each tile budget (``_batches._cascade_steps``, the
+(``_batches._chunk_steps``) and tiled at each tile budget (``_steps._cascade_steps``, the
 middle output written whole, as in a search with hooks). It then runs the arms on the
 chunks in alternating order, repeat by repeat, checks that every arm gives the untiled
 arm's peaks and middle output bit for bit, and prints per arm the median seconds of a pass
@@ -106,7 +106,7 @@ def _size(text):
 def _compile(chunks, tile_bytes):
     """Per chunk the arm's (steps, series, output slots, tiles, the correlation jobs'
     outputs); the compile seconds."""
-    from matchedfilter import _batches
+    from matchedfilter import _batches, _steps
     t0 = time.perf_counter()
     compiled = []
     for corr_jobs, leaf_jobs in chunks:
@@ -115,10 +115,10 @@ def _compile(chunks, tile_bytes):
             steps, series, outs = _batches._chunk_steps(corr_jobs, leaf_jobs)
             compiled.append((steps, series, outs, None, middle))
             continue
-        screened_out, cohorts = _batches._tiling_cohorts(
-            corr_jobs, _batches._leaves_by_producer(corr_jobs, leaf_jobs)[0])
-        cascade = _batches._cascade_steps(corr_jobs, leaf_jobs, screened_out, cohorts,
-                                          tile_bytes, None, 0.0)
+        screened_out, cohorts = _steps._tiling_cohorts(
+            corr_jobs, _steps._leaves_by_producer(corr_jobs, leaf_jobs)[0])
+        cascade = _steps._cascade_steps(corr_jobs, leaf_jobs, screened_out, cohorts,
+                                        tile_bytes, None, 0.0)
         if (cascade is None or cascade.before or cascade.leftover or cascade.empty
                 or len(cascade.steps.calls) != len(leaf_jobs)):
             raise SystemExit("a chunk does not run tiled whole at %d bytes" % tile_bytes)
@@ -129,11 +129,11 @@ def _compile(chunks, tile_bytes):
 def _run(compiled):
     """One pass of an arm over every chunk: its seconds, and per chunk the peaks and the
     middle outputs (the arrays themselves: read them before the next pass)."""
-    from matchedfilter import _batches
+    from matchedfilter import _steps
     t0 = time.perf_counter()
     got = []
     for steps, series, outs, tiles, middle in compiled:
-        res, _ = _batches._run_steps(steps, series, outs, None, tiles)
+        res, _ = _steps._run_steps(steps, series, outs, None, tiles)
         got.append((res, middle))
     return time.perf_counter() - t0, got
 

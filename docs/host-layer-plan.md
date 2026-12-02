@@ -247,7 +247,7 @@ library chooses the execution.
   reuse, which moves which profile a plan's choice is drawn from: a behaviour change, for a
   decision (notes/host-layer/phase2-design-study.md, Step 1 results).
 - 2026-11-27: conversion step 6, part A: one table per CPU search chunk. One compiler
-  (`_batches._compile_steps`) makes every CPU table: correlation calls first (series slots and
+  (`_steps._compile_steps`) makes every CPU table: correlation calls first (series slots and
   output slots), then leaf calls; `HMFTable.run` runs the correlation steps, then the leaf
   steps, in one C call. `correlate_and_filter_many` runs its correlations and the leaf calls
   that read them as one table wherever it tiles no cohort (`_untiled_batch`). A CPU search
@@ -266,7 +266,7 @@ library chooses the execution.
   block ranges as one batch, stale-scratch and margin zeroing, scaling, copies to the output,
   collars to a carry slot, copies around the last leaf batch's peaks for `retain_radius > 0`)
   run by `hmf_run_schedule` in the table's one C call; the leaf steps it runs (phase -1)
-  gather their slices' peaks and are assembled with the others. `_batches._cascade_steps` and
+  gather their slices' peaks and are assembled with the others. `_steps._cascade_steps` and
   `_cohort_schedule` compile it from the same steps (`_compile_steps(scheduled=...,
   schedule=...)`); the Python run loop and its helpers, `_assemble_leaf_results` and
   `HMFTable.run_slices` are deleted. A CPU search keeps tiled chunks as it keeps untiled ones.

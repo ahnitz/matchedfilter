@@ -54,7 +54,7 @@ import; its allowlist (`UPWARD`) has been empty since 2026-10-22. From the botto
 | models | `gatemodel` (the two-tier gate), `_gatedraws` (the draws a plan rests on), `_costmodel` (the cost model), `gatechain` (chain planning), `_screeners` (shared screeners), `_signal_law`, `_chains`, `_prices`, `_trial` |
 | gpu host | `_gpuhost`, `_gpuhier`, `_gpuexec` |
 | backends | `_vkcompute`, `_cudacompute`, `_mtlcompute` |
-| workloads | `_filter`, `_hierarchical`, `time_domain` (the bank), `_batches` (several banks' calls as one), `_layout`, `_calibration`, `search`, `_roofline`, `__init__` |
+| workloads | `_filter`, `_hierarchical`, `time_domain` (the bank), `_batches` (several banks' calls as one), `_steps` (the step tables they run), `_followup_cpu` (single-template CPU calls), `_layout`, `_calibration`, `search`, `_roofline`, `__init__` |
 | applications | `benchmark`, `tutorial`, `demo`, `precision` |
 
 The cost calibrations run hierarchical plans, so they live in `_calibration` (workloads),
@@ -211,7 +211,7 @@ and whether a trial has locked its arm.
 (`_batches._run_batch`): follow-up windows, single-template calls and sparse CPU jobs each
 go to a path that takes many at once, and the rest run in turn. On a GPU every call is
 submitted before any is collected. The gated CPU calls run as compiled leaf steps
-(`_batches._compile_steps`, `_core.HMFTable`): each template group's blocks of one bin
+(`_steps._compile_steps`, `_core.HMFTable`): each template group's blocks of one bin
 count are a step on the plan of the call's profile, compiled once per call shape (the
 calls' banks, layouts, profiles, series lengths and kinds, windows, bin sizes and
 thresholds) and kept by the first call's bank; a run is one C call that sets each plan's
@@ -223,7 +223,7 @@ data row), run with `ap_mf_run_series` (a real series widened to complex over th
 blocks read) and assembled in the same arena. Single-template CPU calls (`template_index`,
 a search's follow-ups) are single-template steps of the same table type: a template group's
 step (its block geometry, its templates' taps and bank indices, and the group's store of
-template spectra, `_batches._single_step`) is compiled once and kept by the group, or for a
+template spectra, `_followup_cpu._single_step`) is compiled once and kept by the group, or for a
 batch over several groups by the first call's bank; a call binds its template, series,
 windows, bin size and threshold and runs in the same C call, which lays its blocks out,
 correlates (time-domain for a narrow window, else by transforms), bins and merges in C. A
@@ -231,7 +231,7 @@ template's spectrum is made from its taps when a call first needs it and kept in
 the group's store (256 slots at most, the least recently used given up first).
 CPU correlation calls (`correlate_series`, and `correlate_series_channels` for all its
 channels) are correlation steps of the same table type, compiled by the same compiler
-(`_batches._cpu_correlate`, `_batches._compile_steps`): a step is one template group's templates adjacent in the
+(`_batches._cpu_correlate`, `_steps._compile_steps`): a step is one template group's templates adjacent in the
 group and in the output, over the group's blocks that a window reaches, written into rows of
 an output, with the samples it clears (outside the windows, and inside the output's support)
 and, for a scaled call, each row's scale vector entry and the samples it scales. A group whose
@@ -246,7 +246,7 @@ table, run by one C call (`_batches._untiled_batch`; correlations off the CPU, o
 series may lie in an earlier job's output, are made first, `_batches._correlate_jobs`). With
 a positive `tile_bytes`, as an explicit choice, jobs on one middle bank and window layout
 form a cohort (the detectors of one search) that runs tiled, as a schedule of the same step
-table (`_batches._cascade_steps`, `_cohort_schedule`; `HMFTable`'s ops, run by
+table (`_steps._cascade_steps`, `_cohort_schedule`; `HMFTable`'s ops, run by
 `hmf_run_schedule` in the same C call as the rest): per middle group the stale scratch cleared
 and the output's margins zeroed and scaled, then per time tile and template batch the carried
 collar restored, the batch's correlation steps (every detector) into a scratch slot (the

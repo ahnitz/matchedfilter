@@ -12,7 +12,7 @@ import weakref
 import numpy as np
 import pytest
 
-from matchedfilter import _batches
+from matchedfilter import _batches, _steps
 from matchedfilter.search import BlockInput, HierarchicalSearch, Inner, Leaf, Root
 from matchedfilter.time_domain import TimeDomainFilterBank
 
@@ -188,11 +188,11 @@ def test_a_lane_copy_fills_its_runs_from_the_row_written_before_it():
         lane = np.full(N, 7.0, np.float32)
         p_out = np.zeros((2, N), np.complex64)
         c_out = np.zeros((1, N), np.complex64)
-        p_call, _ = _batches._corr_call(parent, x, dict(windows=[(500, 15500)], out=p_out))
-        c_call, _ = _batches._corr_call(child, lane, dict(windows=[(2000, 14000)], out=c_out))
-        compiled = _batches._compile_steps([], [p_call, c_call], (False, False),
-                                           lanes=[(1, 0, 1, part, runs)])
-        _batches._run_steps(compiled, [x, lane], [p_out, c_out])
+        p_call, _ = _steps._corr_call(parent, x, dict(windows=[(500, 15500)], out=p_out))
+        c_call, _ = _steps._corr_call(child, lane, dict(windows=[(2000, 14000)], out=c_out))
+        compiled = _steps._compile_steps([], [p_call, c_call], (False, False),
+                                         lanes=[(1, 0, 1, part, runs)])
+        _steps._run_steps(compiled, [x, lane], [p_out, c_out])
         row = p_out[1].imag if part else p_out[1].real
         want = np.full(N, 7.0, np.float32)
         for a, b in runs:
@@ -203,15 +203,15 @@ def test_a_lane_copy_fills_its_runs_from_the_row_written_before_it():
     readonly = lane.copy()
     readonly.setflags(write=False)
     with pytest.raises(ValueError):
-        _batches._run_steps(compiled, [x, readonly], [p_out, c_out])
+        _steps._run_steps(compiled, [x, readonly], [p_out, c_out])
     long_runs = np.array([[0, N + 1]], np.int64)
-    compiled = _batches._compile_steps([], [p_call, c_call], (False, False),
-                                       lanes=[(1, 0, 1, 0, long_runs)])
+    compiled = _steps._compile_steps([], [p_call, c_call], (False, False),
+                                     lanes=[(1, 0, 1, 0, long_runs)])
     with pytest.raises(ValueError):
-        _batches._run_steps(compiled, [x, lane], [p_out, c_out])
+        _steps._run_steps(compiled, [x, lane], [p_out, c_out])
     with pytest.raises(ValueError):
-        _batches._compile_steps([], [p_call, c_call], (False, False),
-                                lanes=[(0, 1, 0, 0, runs)])
+        _steps._compile_steps([], [p_call, c_call], (False, False),
+                              lanes=[(0, 1, 0, 0, runs)])
 
 
 def _inputs(rng, nblocks, gain=1.0):
@@ -277,8 +277,8 @@ def test_correlate_and_filter_many_untiled_is_one_table(monkeypatch):
     x = [rng.standard_normal(N).astype(np.float32) for _ in range(2)]
     outs = [np.zeros((2, N), np.complex64) for _ in x]
     runs = []
-    run_steps = _batches._run_steps
-    monkeypatch.setattr(_batches, "_run_steps", lambda *a: runs.append(1) or run_steps(*a))
+    run_steps = _steps._run_steps
+    monkeypatch.setattr(_steps, "_run_steps", lambda *a: runs.append(1) or run_steps(*a))
     got = TimeDomainFilterBank.correlate_and_filter_many(
         [(mid, s, dict(windows=[(1000, 15000)], out=o)) for s, o in zip(x, outs)],
         [(leaf, o[r], dict(windows=[(1500, 14000)])) for o in outs for r in range(2)],

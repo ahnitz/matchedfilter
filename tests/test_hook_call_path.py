@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from conftest import usable_gpu, usable_gpu_reason
-from matchedfilter import TimeDomainFilterBank, _batches
+from matchedfilter import TimeDomainFilterBank, _followup_cpu
 from matchedfilter import search as S
 from matchedfilter.search import BlockInput, HierarchicalSearch, Inner, Leaf, Root
 from matchedfilter.time_domain import _TemplateGroup
@@ -83,12 +83,12 @@ def test_a_follow_up_call_runs_as_a_batch_of_one_without_building_a_batch(monkey
     want = []
     for kw in calls:
         out = [None]
-        assert _batches._cpu_single_td_batch([(bank, x, kw)], out) == {0}
+        assert _followup_cpu._cpu_single_td_batch([(bank, x, kw)], out) == {0}
         want.append(out[0])
 
     def no_batch(*a, **k):
         raise AssertionError("a single call built a batch")
-    monkeypatch.setattr(_batches, "_cpu_single_td_batch", no_batch)
+    monkeypatch.setattr(_followup_cpu, "_cpu_single_td_batch", no_batch)
     for kw, w in zip(calls, want):
         _same(bank.filter_series(x, **kw), w)
 
@@ -176,7 +176,7 @@ def test_a_gpu_banks_locked_cpu_follow_up_lays_out_no_window(monkeypatch, tmp_pa
     nblocks = TimeDomainFilterBank._window_layout(g, W, S_)[0].size
     _banktrial._single_choice(bank.device, g.n, nblocks).lock(_settings.arm("side", "cpu"))
     out = [None]
-    assert _batches._cpu_single_td_batch([(bank, x, kw)], out, force_cpu=True) == {0}
+    assert _followup_cpu._cpu_single_td_batch([(bank, x, kw)], out, force_cpu=True) == {0}
     laid = []
     layout = TimeDomainFilterBank._window_layout
     monkeypatch.setattr(TimeDomainFilterBank, "_window_layout",

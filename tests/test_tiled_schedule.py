@@ -1,5 +1,5 @@
 """The tiled cascade of correlate_and_filter_many is a schedule of the step table
-(_batches._cascade_steps, _core.HMFTable's ops): per time tile the middle correlation steps
+(_steps._cascade_steps, _core.HMFTable's ops): per time tile the middle correlation steps
 into a scratch slot, the leaf slices that are ready, the copies to the output and the collars
 carried. It runs only where a caller asks for it (tile_bytes). Its peaks are, to the bit and
 in order, the untiled schedule's in every retain mode (a machine whose two schedules diverge
@@ -9,7 +9,7 @@ data-dependent copy)."""
 import numpy as np
 import pytest
 
-from matchedfilter import _batches
+from matchedfilter import _steps
 from matchedfilter.time_domain import TimeDomainFilterBank
 
 S = 1 << 16
@@ -110,12 +110,12 @@ def test_no_call_tiles_unless_tile_bytes_is_given(monkeypatch):
     """Untiled is the default schedule: correlate_and_filter_many compiles a tiled schedule
     only for a positive tile_bytes, whatever the cohort's size."""
     compiled = []
-    cascade_steps = _batches._cascade_steps
+    cascade_steps = _steps._cascade_steps
 
     def counting(*args):
         compiled.append(args)
         return cascade_steps(*args)
-    monkeypatch.setattr(_batches, "_cascade_steps", counting)
+    monkeypatch.setattr(_steps, "_cascade_steps", counting)
     corr, leaf, pair = _banks()
     for kw in (dict(), dict(tile_bytes=None), dict(tile_bytes=0), dict(retain_radius=0)):
         _, res, t = _run(corr, leaf, pair, True, **kw)

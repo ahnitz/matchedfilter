@@ -8,7 +8,7 @@ outputs are bound per call."""
 import numpy as np
 import pytest
 
-from matchedfilter import TimeDomainFilterBank, _batches
+from matchedfilter import TimeDomainFilterBank, _batches, _steps
 
 S = 1 << 16
 
@@ -152,13 +152,13 @@ def test_a_call_shape_compiles_once_and_binds_its_values(monkeypatch):
     rng = np.random.default_rng(61)
     bank = _bank(INTERLEAVED, False, 8)
     compiled = []
-    original = _batches._compile_steps
+    original = _steps._compile_steps
 
     def counting(calls, corr_calls=(), scaled=(), split_modes=True):
         compiled.append(len(corr_calls))
         return original(calls, corr_calls, scaled, split_modes)
 
-    monkeypatch.setattr(_batches, "_compile_steps", counting)
+    monkeypatch.setattr(_steps, "_compile_steps", counting)
     chans = [_series(rng, False) for _ in range(2)]
     outs = [np.zeros((2, S), np.complex64) for _ in chans]
     for k in range(3):
@@ -253,16 +253,16 @@ def test_the_cascades_middle_calls_are_correlation_steps_with_the_untiled_result
         return outs, res
 
     schedules, runs = [], []
-    arrays = _batches._Ops.arrays
-    monkeypatch.setattr(_batches._Ops, "arrays",
+    arrays = _steps._Ops.arrays
+    monkeypatch.setattr(_steps._Ops, "arrays",
                         lambda self: schedules.append(arrays(self)) or schedules[-1])
-    run_steps = _batches._run_steps
-    monkeypatch.setattr(_batches, "_run_steps", lambda *a: runs.append(a) or run_steps(*a))
+    run_steps = _steps._run_steps
+    monkeypatch.setattr(_steps, "_run_steps", lambda *a: runs.append(a) or run_steps(*a))
     outs_t, res_t = results(tile_bytes=1 << 18)
     assert len(schedules) == 1 and len(runs) == 1          # one table, one run
     kinds = schedules[0][0].reshape(-1, 12)[:, 0]
-    assert (kinds == _batches._Ops.CORR).sum() >= 2         # more than one time chunk
-    assert (kinds == _batches._Ops.SCALE).sum() > 0 and (kinds == _batches._Ops.LEAF).sum() > 0
+    assert (kinds == _steps._Ops.CORR).sum() >= 2         # more than one time chunk
+    assert (kinds == _steps._Ops.SCALE).sum() > 0 and (kinds == _steps._Ops.LEAF).sum() > 0
     assert runs[0][0].table.corrs > 0
     outs_u, res_u = results(tile_bytes=0)
     for a, b in zip(outs_t, outs_u):

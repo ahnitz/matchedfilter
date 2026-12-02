@@ -758,7 +758,7 @@ def test_the_inner_stages_compute_is_every_correlation_step_it_ran(monkeypatch):
     the walk, which a chunk takes while a leaf bank's trial is open: an inner node with
     inner children is correlated by the walk itself, one with leaf children is deferred into
     correlate_and_filter_many. Either way the peaks and series are the same, to the bit."""
-    from matchedfilter import _batches
+    from matchedfilter import _steps
     rng = np.random.default_rng(23)
     deep = [Inner(_real_taps(rng, c), children=[Leaf(_complex_taps(rng, (101, 131)), (101, 131),
                                                      node_id=("deep", c))])
@@ -770,19 +770,19 @@ def test_the_inner_stages_compute_is_every_correlation_step_it_ran(monkeypatch):
     got = {}
     for as_table in (True, False):
         monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", lambda self, r: as_table)
-        before, inner0 = _batches.CORR_COMPUTE_SECONDS, search.timings["inner"]
+        before, inner0 = _steps.CORR_COMPUTE_SECONDS, search.timings["inner"]
         walked = []
         original = search._walk
 
         def walk(node, step, defer=False):
-            walked.append(_batches.CORR_COMPUTE_SECONDS)
+            walked.append(_steps.CORR_COMPUTE_SECONDS)
             return original(node, step, defer)
 
         search._walk = walk
         compute0 = search.timings["inner_compute"]
         got[as_table] = _collect(search, inputs)
         del search._walk
-        ran = _batches.CORR_COMPUTE_SECONDS - before
+        ran = _steps.CORR_COMPUTE_SECONDS - before
         assert ran > 0 and max(walked) > before           # the walk itself correlated
         assert search.timings["inner_compute"] - compute0 == pytest.approx(ran, rel=1e-12)
         assert ran < search.timings["inner"] - inner0

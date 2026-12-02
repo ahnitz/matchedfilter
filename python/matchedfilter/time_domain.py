@@ -1844,8 +1844,8 @@ class TimeDomainFilterBank:
         # tools/bench_refilter.py). It remains for what the batch declines (a resampled
         # bank, a GPU group, a wrapped plan).
         if template_index is not None and not getattr(self, '_defer', False):
-            res = _batches._cpu_single_td_one(self, series, windows, binsize, threshold,
-                                              template_index)
+            res = _followup_cpu._cpu_single_td_one(self, series, windows, binsize, threshold,
+                                                   template_index)
             if res is not None:
                 return res
             res = self._single_locked_cpu(series, windows, binsize, threshold, template_index)
@@ -1874,8 +1874,8 @@ class TimeDomainFilterBank:
                 # one: 0.2 ms a call where the one-template plan below took 0.5-0.7.
                 g, _ = self._template_map[template_index]
                 if self._single_device(g, self._group_blocks(g, W, S, cache_key, True)[0].size)[0]:
-                    res = _batches._cpu_single_td_one(self, series, windows, binsize, threshold,
-                                                      template_index, force_cpu=True)
+                    res = _followup_cpu._cpu_single_td_one(self, series, windows, binsize, threshold,
+                                                           template_index, force_cpu=True)
                     if res is not None:
                         return res
 
@@ -2132,8 +2132,8 @@ class TimeDomainFilterBank:
         w = _banktrial._single_choice(self.device, g.n, nblocks).winner
         if w is None or _banktrial._side_of(w) != "cpu":
             return None
-        return _batches._cpu_single_td_one(self, series, windows, binsize, threshold, ti,
-                                           force_cpu=True)
+        return _followup_cpu._cpu_single_td_one(self, series, windows, binsize, threshold, ti,
+                                                force_cpu=True)
 
     def _single_device(self, g, nblocks):
         """(on_cpu, timed) for a single-template call on group g: the side a play runs
@@ -3058,6 +3058,7 @@ def _bin_count_groups(bstarts, bws, bwe, bin_counts):
     return groups
 
 
-# The batch machinery reads this module's helpers, so it is imported last; the class's
-# batch methods reach it when they are called.
-from . import _batches
+# The batch machinery (_batches, and the _steps and _followup_cpu it calls) reads this
+# module's helpers, so it is imported last; the class's batch methods reach it when they are
+# called.
+from . import _batches, _followup_cpu

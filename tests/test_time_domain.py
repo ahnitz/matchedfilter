@@ -1047,11 +1047,11 @@ def test_gpu_workspace_growth_settles_calls_in_flight(monkeypatch):
 
 def test_a_gpu_banks_cpu_side_calls_take_the_batched_follow_up_path(monkeypatch):
     """A GPU bank's single-template call whose shape runs on the CPU (its lock, here forced)
-    takes the CPU banks' batched follow-up path (_batches._cpu_single_td_one, a batch of
+    takes the CPU banks' batched follow-up path (_followup_cpu._cpu_single_td_one, a batch of
     one), not a one-template plan: the same peaks, to the bit, as a CPU bank's call."""
     from types import SimpleNamespace
     from conftest import usable_gpu
-    from matchedfilter import _batches, _settings
+    from matchedfilter import _followup_cpu, _settings
     from matchedfilter import _banktrial
     dev = usable_gpu()
     if dev is None:
@@ -1072,8 +1072,8 @@ def test_a_gpu_banks_cpu_side_calls_take_the_batched_follow_up_path(monkeypatch)
     locked = SimpleNamespace(winner=_settings.arm("side", "cpu"))
     monkeypatch.setattr(_banktrial, "_single_choice", lambda *a: locked)
     forced = []
-    real = _batches._cpu_single_td_one
-    monkeypatch.setattr(_batches, "_cpu_single_td_one",
+    real = _followup_cpu._cpu_single_td_one
+    monkeypatch.setattr(_followup_cpu, "_cpu_single_td_one",
                         lambda bank, series, windows, binsize, threshold, ti, force_cpu=False:
                         forced.append(force_cpu)
                         or real(bank, series, windows, binsize, threshold, ti, force_cpu))
