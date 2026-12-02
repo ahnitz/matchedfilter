@@ -1262,6 +1262,15 @@ class HierarchicalSearch:
                 _parse_device(self.leaf_options.get("device")).kind == "cpu"
                 and all(self._inner[id(node)]._alloc is None
                         for node in self._inner_below(root)))
+        if ok and not playing():
+            # A bank of the round that decided its trial takes the winner at its next call,
+            # which a leaf with no window left never makes: take it here, before the chunk,
+            # when the last chunk's hooks have run.
+            for b in self._leaf_banks.values():
+                if getattr(b, "_in_trial", False):
+                    won = _td._bank_lock(b)
+                    if won is not None:
+                        b._lock_arm(won)
         return ok and not playing() and not any(
             getattr(b, "_in_trial", False) for b in self._leaf_banks.values())
 

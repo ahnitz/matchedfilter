@@ -650,7 +650,7 @@ def test_lazy_non_default_arm_lock_matches_direct_build():
 
 
 
-def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(monkeypatch):
+def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(monkeypatch, affordable):
     """The call whose round decides the trial returns the results of the arm it started on.
     A caller's hook reads the bank after the call (the block length and the filter of a
     template, to rebuild the correlation around a peak), so the bank must still describe
@@ -684,3 +684,105 @@ def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(mon
             break
     assert not bank._in_trial and _trial.winner(td._trial_key(bank)) == other
     assert len(sizes) > 1                                        # the block size did change
+
+
+@pytest.fixture
+def affordable(monkeypatch):
+    """Every trial step may be taken: the rule that weighs a trial's cost against the work
+    left (_choice.Choice.afford) reads this process's timings, which a test of what a trial
+    does to a bank must not depend on."""
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+
+
+def _peaks(results):
+    """A call's peaks as a sorted list of (template, sample, block length), and their SNRs in
+    that order."""
+    order = np.lexsort((results.sample_indices, results.template_indices))
+    return (list(zip(results.template_indices[order].tolist(), results.sample_indices[order].tolist(),
+                     results.block_lengths[order].tolist())), results.snr[order])
+
+
+def test_a_size_dropped_in_one_pass_is_built_again_when_a_later_pass_offers_it(monkeypatch, affordable):
+    """A round frees the layouts of the block sizes it drops. When the screen setting wins the
+    first pass, the pass around it offers those sizes again with that setting, and the bank
+    builds their layouts again and plays on to a lock. (It raised a TypeError on every later
+    call: the reference the layouts are built from had been let go once all were built.)"""
+    bank, rng = _inspiral_bank()
+    if not getattr(bank, "_layouts", None):
+        pytest.skip("the model offered one block size only")
+    screen = next((a for a in bank._joint_arms() if a.startswith("q15=")), None)
+    if screen is None:
+        pytest.skip("no screen arm on this device")
+    real = td._arm_cost
+
+    def cost(tr, label, seconds, calls, life, templates):
+        real(tr, label, seconds, calls, life, templates)
+        return 0.4 if label == screen else 1.0              # the screen arm wins; sizes lose
+
+    monkeypatch.setattr(td, "_arm_cost", cost)
+    data = _data(rng)
+    released = False
+    for _ in range(_calls_to_lock(bank) + 1):
+        TimeDomainFilterBank.filter_series_many([(bank, data, {})])
+        released = released or (bank._layouts is not None and None in bank._layouts)
+        if not bank._in_trial:
+            break
+    assert released                                          # a dropped size's layout was freed
+    assert not bank._in_trial and _trial.winner(td._trial_key(bank)) == screen
+
+
+def test_a_candidate_layout_that_fails_to_build_leaves_the_bank_filtering_as_before(monkeypatch, affordable):
+    """The first round builds every candidate layout over the one in use. A build that fails
+    part-way (out of memory) raises to the caller, and the bank then filters exactly as
+    before. (It was left on the half-built layout and returned no peaks, without an error.)"""
+    bank, rng = _inspiral_bank()
+    if not getattr(bank, "_layouts", None):
+        pytest.skip("the model offered one block size only")
+    data = _data(rng)
+    before = _peaks(bank.filter_series(data))
+    real, built = td._TemplateGroup, []
+
+    def failing(*args, **kwargs):
+        built.append(1)
+        if len(built) == 2:
+            raise MemoryError("simulated")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(td, "_TemplateGroup", failing)
+    with pytest.raises(MemoryError):
+        TimeDomainFilterBank.filter_series_many([(bank, data, {})])
+    monkeypatch.setattr(td, "_TemplateGroup", real)
+    after = _peaks(bank.filter_series(data))
+    assert after[0] == before[0] and len(before[0]) > 0
+    np.testing.assert_array_equal(after[1], before[1])
+
+
+def test_a_lock_whose_layout_fails_to_build_leaves_the_bank_filtering(monkeypatch, affordable):
+    """A bank the trial never sampled frees its layout before it builds the winner's (two
+    layouts never share memory). If that build fails, the error reaches the caller and the
+    bank is back on the default size, filtering as a bank that never left it does. (It was
+    left without groups and raised on every later call.)"""
+    bank, rng = _inspiral_bank()
+    if not getattr(bank, "_layouts", None):
+        pytest.skip("the model offered one block size only")
+    plain, _ = _inspiral_bank()
+    plain._in_trial = False
+    data = _data(rng)
+    want = _peaks(plain.filter_series(data))
+    real, calls = type(bank)._build, []
+
+    def failing(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise MemoryError("simulated")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(bank), "_build", failing)
+    with pytest.raises(MemoryError):
+        bank._lock_arm(_settings.arm("n", bank._trial_cands[1]))
+    monkeypatch.setattr(type(bank), "_build", real)
+    got_results = bank.filter_series(data)
+    got = _peaks(got_results)
+    assert got[0] == want[0] and len(want[0]) > 0
+    np.testing.assert_array_equal(got[1], want[1])
+    assert all(bank.get_block_length(t) == n for t, _, n in got[0])

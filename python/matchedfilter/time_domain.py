@@ -2109,15 +2109,17 @@ class TimeDomainFilterBank:
             self._tap_donor = layouts[0]['_template_map']
             try:
                 self._build(*alt)
+                self._reapply_references()
+                layouts[rank] = self._snapshot()
             finally:
+                # back on the layout in use, also when the candidate's build fails part-way:
+                # _build replaces the bank's groups at its first lines
                 self._tap_donor = None
-            self._reapply_references()
-            layouts[rank] = self._snapshot()
-            self._restore(layouts[cur])
-            self._current_ref_key = prev_ref_key
-            self.chosen_layout = [(int(e - b), int(n)) for b, e, n, _ in self._built_layout]
-        if all(s is not None for s in layouts):
-            self._lazy_trial_ref = None
+                self._restore(layouts[cur])
+                self._current_ref_key = prev_ref_key
+                self.chosen_layout = [(int(e - b), int(n)) for b, e, n, _ in self._built_layout]
+        # _lazy_trial_ref stays until the lock: a layout released when its arm was dropped
+        # (_release_layouts) is built again if a later pass of the trial offers that size
         return layouts[rank]
 
     def _use_layout(self, rank: int) -> None:
@@ -2173,6 +2175,18 @@ class TimeDomainFilterBank:
                 self._tap_donor = donor_map
                 try:
                     self._build(*alt)
+                except BaseException:
+                    # The layout in use was freed to make room for this one. Put the first
+                    # candidate's back, so the bank still filters after the failure (on the
+                    # default size), and let the error through.
+                    first = self._candidate_sig[0]
+                    self._build(*self._choose_layout(fine_ref, df,
+                                                     single_n=None if first == "model" else first))
+                    self._layout_rank = 0
+                    self.chosen_layout = [(int(e - b), int(n)) for b, e, n, _ in self._built_layout]
+                    self._reapply_references()
+                    self._state_version = getattr(self, '_state_version', 0) + 1
+                    raise
                 finally:
                     self._tap_donor = None
                 self._layout_rank = rank
@@ -2253,9 +2267,13 @@ class TimeDomainFilterBank:
             # law) -- the trial weighs it (_joint_round); thread time, so load on other cores
             # does not count
             began = time.thread_time()
-            self._use_layout(r)
-            for p in self._layout_plans(r):
-                p.arm_configs(_trial.DEFAULT)
+            try:
+                self._use_layout(r)
+                for p in self._layout_plans(r):
+                    p.arm_configs(_trial.DEFAULT)
+            except BaseException:
+                self._use_layout(home)               # the bank keeps running what it ran
+                raise
             self._setup_of(r, began)
         self._use_layout(home)
         self._arms_ready = True
