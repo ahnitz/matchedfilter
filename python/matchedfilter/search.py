@@ -1538,7 +1538,13 @@ class HierarchicalSearch:
         """Keep the peaks at or above T * envelope(sample - lag). Returns the kept peaks and
         the envelope's values at them (None without an envelope)."""
         if envelope is None:
-            return res, None
+            # No envelope is an envelope of 1. The banks' threshold is T * envelope_floor, so
+            # with a floor below 1 they return peaks below T, which a channel without an
+            # envelope must not report.
+            if self.envelope_floor >= 1.0 or res.snr.size == 0:
+                return res, None
+            keep = np.abs(res.snr) >= self.threshold
+            return (res if keep.all() else FilterResults(*(f[keep] for f in res))), None
         if res.snr.size == 0:
             return res, np.empty(0, dtype=np.float64)
         t = np.clip(res.sample_indices - leaf.lags[res.template_indices], 0, length - 1)

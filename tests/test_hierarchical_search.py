@@ -243,6 +243,28 @@ def test_threshold_envelope_keeps_exactly_the_peaks_above_it(floor):
         _assert_same_peaks(peaks, type(ref)(*(f[keep] for f in ref)), rtol=0)
 
 
+def test_a_channel_without_an_envelope_reports_peaks_above_the_threshold_only():
+    """With envelope_floor below 1 the leaf banks filter at T * envelope_floor, for the
+    channels whose envelope dips. A channel given no envelope has an envelope of 1: its
+    peaks are those at or above T. (It reported everything down to T * envelope_floor.)"""
+    rng = np.random.default_rng(5)
+    root = _tree(rng, inner_counts=(301, 401))
+    inputs = _inputs(rng, nblocks=1)
+    T = _median_peak(root, inputs)
+    search = HierarchicalSearch([root], threshold=T, envelope_floor=0.5, leaf_options=LEAF)
+    low = lambda t: np.full(np.shape(t), 0.5)
+    seen = {}
+
+    def on_peaks(ctx):
+        for ch in ctx.channels:
+            seen.setdefault(ch, []).append(np.abs(ctx.peaks[ch].snr))
+
+    search.run(inputs, on_series=lambda ctx: {ctx.channels[0]: low}, on_peaks=on_peaks)
+    with_envelope, without = (np.concatenate(seen[ch]) for ch in list(inputs)[:2])
+    assert without.size > 0 and without.min() >= T
+    assert with_envelope.min() < T <= with_envelope.max()        # the other channel's dip is honoured
+
+
 def test_an_envelope_below_its_floor_is_an_error():
     rng = np.random.default_rng(6)
     root = _tree(rng, inner_counts=(301,))
