@@ -267,16 +267,12 @@ class QGenClassic(QScheduleMixin, SRGen):
 
 
 def build_q(n, name, tw=False, prod=False, fused=True, maxout=False, max_interior=None, tile=False,
-            perm=False, stream_z32=False):
+            stream_z32=False):
     """maxout: instead of storing the n outputs, accumulate max(|z|^2) of those with index
     in [lo, hi) into mx[0] and mx[1] -- the screen's window maximum fused into its last pass,
     so the outputs never go back to memory.  Same Q_MUL squares as the separate maximum loop:
     bit-identical maxima.  max_interior=(a,b) additionally requires lo <= a and hi >= b,
-    removing the output tests inside that interval.
-    perm: each lane's product operands are looked up in vectors of the element across blocks and
-    across templates instead of broadcast from one block: data from dr/di ([element][block],
-    the templates' layout and stride) through Q_DLOAD, templates from two template groups
-    (the second TW further) through Q_TLOAD, with index vectors dix/tix (q15-inl.h)."""
+    removing the output tests inside that interval."""
     g = (QGen if fused else QGenClassic)(n, name, tw, False, prod)
     g.stream_z32 = stream_z32
     acc_toggle = [0]
@@ -306,17 +302,8 @@ def build_q(n, name, tw=False, prod=False, fused=True, maxout=False, max_interio
         body = re.sub(r"Q_LOADU\((t[ri]\+TS\*\d+)\)", r"q15_tile_template<T>(\1)", body)
         body = re.sub(r"Q_DUP32\(dr\[(DS\*\d+)\]\)", r"q15_tile_data32<T, B>(dr+\1)", body)
         body = re.sub(r"Q_SET1\(di\[(DS\*\d+)\]\)", r"q15_tile_data16<T, B>(di+\1)", body)
-    if perm:
-        body = re.sub(r"Q_DUP32\(dr\[DS\*(\d+)\]\)", r"Q_DLOAD(dr+TS*\1)", body)
-        body = re.sub(r"Q_SET1\(di\[DS\*(\d+)\]\)", r"Q_DLOAD(di+TS*\1)", body)
-        body = re.sub(r"Q_LOADU\((t[ri]\+TS\*\d+)\)", r"Q_TLOAD(\1)", body)
-        assert "dr[" not in body and "di[" not in body and "Q_LOADU(t" not in body
     cdefs = "\n".join("  const vq %s=Q_SET1(%s);" % (v, k) for k, v in g.consts.items())
-    if prod and perm:
-        args = ("const int16_t*restrict dr,const int16_t*restrict di,const int16_t*restrict tr,"
-                "const int16_t*restrict ti,vq*restrict ar,vq*restrict ai,const long S,const long TS,"
-                "const long TW,const qidx dix,const qidx tix")
-    elif prod:
+    if prod:
         args = ("const int32_t*restrict dr,const int16_t*restrict di,const int16_t*restrict tr,"
                 "const int16_t*restrict ti,vq*restrict ar,vq*restrict ai,const long S,const long DS,"
                 "const long TS")
@@ -340,7 +327,6 @@ def build_q(n, name, tw=False, prod=False, fused=True, maxout=False, max_interio
 def _emit_32(out, fused, stream_z32):
     out.append(build_q(32, "qsr32", fused=fused, stream_z32=stream_z32))
     out.append(build_q(32, "qsr32_prod", prod=True, fused=fused, stream_z32=stream_z32))
-    out.append(build_q(32, "qsr32_prod_perm", prod=True, fused=fused, perm=True, stream_z32=stream_z32))
     out.append(build_q(32, "qsr32_tw", tw=True, fused=fused, stream_z32=stream_z32))
     out.append(build_q(32, "qsr32_twmax", tw=True, fused=fused, maxout=True, stream_z32=stream_z32))
     out.append(build_q(32, "qsr32_twmax_middle", tw=True, fused=fused,
@@ -353,7 +339,6 @@ def _emit_family(out, fused):
     for nn in (8, 16):
         out.append(build_q(nn, "qsr%d" % nn, fused=fused))
         out.append(build_q(nn, "qsr%d_prod" % nn, prod=True, fused=fused))
-        out.append(build_q(nn, "qsr%d_prod_perm" % nn, prod=True, fused=fused, perm=True))
         out.append(build_q(nn, "qsr%d_tw" % nn, tw=True, fused=fused))
         out.append(build_q(nn, "qsr%d_twmax" % nn, tw=True, fused=fused, maxout=True))
         if nn == 8:

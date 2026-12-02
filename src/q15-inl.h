@@ -91,8 +91,6 @@ namespace HWY_NAMESPACE {
 #undef Q_MASK_OR
 #undef Q_MASK_AND
 #undef Q_SEL
-#undef Q_DLOAD
-#undef Q_TLOAD
 #undef AP_Q15_USE_TW32
 #undef AP_Q15_FUSED
 #undef Q_MLAH
@@ -144,41 +142,6 @@ static HWY_INLINE qmask q15_ge_avx1(vq a, vq b){
 static HWY_INLINE uint64_t q15_mask_bits(qmask m){
   return (uint64_t)(unsigned)_mm_movemask_epi8(_mm_packs_epi16(m.raw, _mm_setzero_si128()));
 }
-
-struct ap_qidx_avx1 { __m128i s0, s1; };
-typedef const ap_qidx_avx1 *qidx;
-static HWY_INLINE void q15_make_dix_avx1(ap_qidx_avx1 *out, const int16_t *dsel){
-  alignas(16) uint8_t b0[16];
-  for(int l = 0; l < 8; l++){
-    const uint8_t lo = (uint8_t)(2 * (dsel[l] & 7));
-    b0[2 * l] = lo; b0[2 * l + 1] = (uint8_t)(lo + 1);
-  }
-  out->s0 = _mm_load_si128((const __m128i *)b0);
-  out->s1 = _mm_setzero_si128();
-}
-static HWY_INLINE void q15_make_tix_avx1(ap_qidx_avx1 *out, const int16_t *tsel, long TW){
-  alignas(16) uint8_t b0[16], b1[16];
-  memset(b0, 0x80, 16); memset(b1, 0x80, 16);
-  for(int l = 0; l < 8; l++){
-    const int raw = tsel[l] & 15;
-    const int idx = TW ? raw : (raw & 7);
-    const uint8_t lo = (uint8_t)(2 * (idx & 7)), hi = (uint8_t)(lo + 1);
-    if((idx >> 3) == 0){ b0[2 * l] = lo; b0[2 * l + 1] = hi; }
-    else               { b1[2 * l] = lo; b1[2 * l + 1] = hi; }
-  }
-  out->s0 = _mm_load_si128((const __m128i *)b0);
-  out->s1 = _mm_load_si128((const __m128i *)b1);
-}
-static HWY_INLINE vq q15_dload_avx1(const int16_t *p, const ap_qidx_avx1 *ix){
-  return vq{_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), ix->s0)};
-}
-static HWY_INLINE vq q15_tload_avx1(const int16_t *p, long TW, const ap_qidx_avx1 *ix){
-  const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
-  const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + TW));
-  return vq{_mm_or_si128(_mm_shuffle_epi8(v0, ix->s0), _mm_shuffle_epi8(v1, ix->s1))};
-}
-#define Q_DLOAD(p) q15_dload_avx1((p), dix)
-#define Q_TLOAD(p) q15_tload_avx1((p), TW, tix)
 
 #define AP_Q15_TAIL 1
 template<int T> static HWY_INLINE vq q15_tile_template(const int16_t *p){
@@ -255,58 +218,6 @@ static HWY_INLINE uint64_t q15_mask_bits(qmask m){
 #define Q_MASK_AND(a, b) avx1_and_16((a), (b))
 #define Q_SEL(m, t, f)   avx1_sel_16((m), (t), (f))
 
-struct ap_qidx_avx1 { __m128i lo[4], hi[4]; };
-typedef const ap_qidx_avx1 *qidx;
-static HWY_INLINE void q15_make_dix_avx1(ap_qidx_avx1 *out, const int16_t *dsel){
-  for(int h = 0; h < 2; h++){
-    alignas(16) uint8_t b0[16], b1[16];
-    memset(b0, 0x80, 16); memset(b1, 0x80, 16);
-    for(int l = 0; l < 8; l++){
-      const int idx = dsel[8 * h + l] & 15;
-      const uint8_t lo = (uint8_t)(2 * (idx & 7)), hi = (uint8_t)(lo + 1);
-      if((idx >> 3) == 0){ b0[2 * l] = lo; b0[2 * l + 1] = hi; }
-      else               { b1[2 * l] = lo; b1[2 * l + 1] = hi; }
-    }
-    if(h == 0){ out->lo[0] = _mm_load_si128((const __m128i *)b0); out->lo[1] = _mm_load_si128((const __m128i *)b1); }
-    else      { out->hi[0] = _mm_load_si128((const __m128i *)b0); out->hi[1] = _mm_load_si128((const __m128i *)b1); }
-  }
-}
-static HWY_INLINE void q15_make_tix_avx1(ap_qidx_avx1 *out, const int16_t *tsel, long TW){
-  for(int h = 0; h < 2; h++){
-    alignas(16) uint8_t b[4][16];
-    memset(b, 0x80, sizeof b);
-    for(int l = 0; l < 8; l++){
-      const int raw = tsel[8 * h + l] & 31;
-      const int idx = TW ? raw : (raw & 15);
-      const uint8_t lo = (uint8_t)(2 * (idx & 7)), hi = (uint8_t)(lo + 1);
-      b[idx >> 3][2 * l] = lo; b[idx >> 3][2 * l + 1] = hi;
-    }
-    for(int c = 0; c < 4; c++){
-      const __m128i m = _mm_load_si128((const __m128i *)b[c]);
-      if(h == 0) out->lo[c] = m; else out->hi[c] = m;
-    }
-  }
-}
-static HWY_INLINE vq q15_dload_avx1(const int16_t *p, const ap_qidx_avx1 *ix){
-  const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
-  const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 8));
-  return vq{_mm_or_si128(_mm_shuffle_epi8(v0, ix->lo[0]), _mm_shuffle_epi8(v1, ix->lo[1])),
-            _mm_or_si128(_mm_shuffle_epi8(v0, ix->hi[0]), _mm_shuffle_epi8(v1, ix->hi[1]))};
-}
-static HWY_INLINE vq q15_tload_avx1(const int16_t *p, long TW, const ap_qidx_avx1 *ix){
-  const __m128i v0 = _mm_loadu_si128((const __m128i *)p);
-  const __m128i v1 = _mm_loadu_si128((const __m128i *)(p + 8));
-  const __m128i v2 = _mm_loadu_si128((const __m128i *)(p + TW));
-  const __m128i v3 = _mm_loadu_si128((const __m128i *)(p + TW + 8));
-  const __m128i lo = _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, ix->lo[0]), _mm_shuffle_epi8(v1, ix->lo[1])),
-                                  _mm_or_si128(_mm_shuffle_epi8(v2, ix->lo[2]), _mm_shuffle_epi8(v3, ix->lo[3])));
-  const __m128i hi = _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(v0, ix->hi[0]), _mm_shuffle_epi8(v1, ix->hi[1])),
-                                  _mm_or_si128(_mm_shuffle_epi8(v2, ix->hi[2]), _mm_shuffle_epi8(v3, ix->hi[3])));
-  return vq{lo, hi};
-}
-#define Q_DLOAD(p) q15_dload_avx1((p), dix)
-#define Q_TLOAD(p) q15_tload_avx1((p), TW, tix)
-
 #define AP_Q15_TAIL 1
 template<int T> static HWY_INLINE vq q15_tile_template(const int16_t *p){
   if(T == 8){
@@ -376,68 +287,6 @@ typedef q15_twiddles32 qtw_table;
 typedef int16_t qtw_elem;
 typedef ap_q15_twiddles qtw_table;
 #define Q_TWLOAD(x)      Q_SET1(x)
-#endif
-
-/* Listed pairs (q15_screen_perm): each lane's operands are looked up in a vector of one element
-   across QW data blocks (dix) and across two groups of QW templates (tix, the second group TW
-   further on). On AVX2, precomputed vpshufb byte masks replace Highway's multi-instruction
-   cross-lane int16 table lookup inside every codelet load. */
-#if HWY_TARGET == HWY_AVX2
-struct ap_qidx_avx2 { __m256i s0, s1, s2, s3; };
-typedef const ap_qidx_avx2 *qidx;
-static HWY_INLINE void q15_make_dix_avx2(ap_qidx_avx2 *out, const int16_t *dsel){
-  alignas(32) uint8_t b0[32], b1[32];
-  for(int l = 0; l < 16; l++){
-    const int h = l >> 3, idx = dsel[l] & 15, sh = idx >> 3;
-    const uint8_t lo = (uint8_t)(2 * (idx & 7)), hi = (uint8_t)(lo + 1);
-    if(sh == h){ b0[2 * l] = lo; b0[2 * l + 1] = hi; b1[2 * l] = 0x80; b1[2 * l + 1] = 0x80; }
-    else       { b0[2 * l] = 0x80; b0[2 * l + 1] = 0x80; b1[2 * l] = lo; b1[2 * l + 1] = hi; }
-  }
-  out->s0 = _mm256_load_si256((const __m256i *)b0);
-  out->s1 = _mm256_load_si256((const __m256i *)b1);
-}
-static HWY_INLINE void q15_make_tix_avx2(ap_qidx_avx2 *out, const int16_t *tsel, long TW){
-  alignas(32) uint8_t b0[32], b1[32], b2[32], b3[32];
-  memset(b0, 0x80, 32); memset(b1, 0x80, 32);
-  memset(b2, 0x80, 32); memset(b3, 0x80, 32);
-  for(int l = 0; l < 16; l++){
-    const int h = l >> 3, raw = tsel[l] & 31;
-    const int idx = TW ? raw : (raw & 15);
-    const int g = idx >> 4, sh = (idx >> 3) & 1;
-    const uint8_t lo = (uint8_t)(2 * (idx & 7)), hi = (uint8_t)(lo + 1);
-    if(g == 0){
-      if(sh == h){ b0[2 * l] = lo; b0[2 * l + 1] = hi; }
-      else       { b1[2 * l] = lo; b1[2 * l + 1] = hi; }
-    } else {
-      if(sh == h){ b2[2 * l] = lo; b2[2 * l + 1] = hi; }
-      else       { b3[2 * l] = lo; b3[2 * l + 1] = hi; }
-    }
-  }
-  out->s0 = _mm256_load_si256((const __m256i *)b0);
-  out->s1 = _mm256_load_si256((const __m256i *)b1);
-  out->s2 = _mm256_load_si256((const __m256i *)b2);
-  out->s3 = _mm256_load_si256((const __m256i *)b3);
-}
-static HWY_INLINE vq q15_dload_avx2(const int16_t *p, const ap_qidx_avx2 *ix){
-  const __m256i v = _mm256_loadu_si256((const __m256i *)p);
-  const __m256i vs = _mm256_permute4x64_epi64(v, 0x4E);
-  return vq{_mm256_or_si256(_mm256_shuffle_epi8(v, ix->s0), _mm256_shuffle_epi8(vs, ix->s1))};
-}
-static HWY_INLINE vq q15_tload_avx2(const int16_t *p, long TW, const ap_qidx_avx2 *ix){
-  const __m256i v0 = _mm256_loadu_si256((const __m256i *)p);
-  const __m256i v0s = _mm256_permute4x64_epi64(v0, 0x4E);
-  const __m256i v1 = _mm256_loadu_si256((const __m256i *)(p + TW));
-  const __m256i v1s = _mm256_permute4x64_epi64(v1, 0x4E);
-  const __m256i a = _mm256_or_si256(_mm256_shuffle_epi8(v0, ix->s0), _mm256_shuffle_epi8(v0s, ix->s1));
-  const __m256i b = _mm256_or_si256(_mm256_shuffle_epi8(v1, ix->s2), _mm256_shuffle_epi8(v1s, ix->s3));
-  return vq{_mm256_or_si256(a, b)};
-}
-#define Q_DLOAD(p) q15_dload_avx2((p), dix)
-#define Q_TLOAD(p) q15_tload_avx2((p), TW, tix)
-#else
-typedef hn::IndicesFromD<ap_qtag> qidx;
-#define Q_DLOAD(p) hn::TableLookupLanes(Q_LOADU(p), dix)
-#define Q_TLOAD(p) hn::TwoTablesLookupLanes(AP_DQ, Q_LOADU(p), Q_LOADU((p) + TW), tix)
 #endif
 
 /* acc +- round(a*b / 2^15): AArch64 SQRDMLAH/SQRDMLSH (FEAT_RDM, every Apple core) in one
@@ -537,17 +386,6 @@ static HWY_INLINE void qcodelet_prod(int m, const int32_t *restrict dr, const in
     case  8: qsr8_prod (dr,di,tr,ti,ar,ai,S,DS,TS); return;
     case 16: qsr16_prod(dr,di,tr,ti,ar,ai,S,DS,TS); return;
     default: qsr32_prod(dr,di,tr,ti,ar,ai,S,DS,TS); return;
-  }
-}
-static HWY_INLINE void qcodelet_prod_perm(int m, const int16_t *restrict dr,
-                                          const int16_t *restrict di, const int16_t *restrict tr,
-                                          const int16_t *restrict ti, vq *restrict ar,
-                                          vq *restrict ai, long S, long TS, long TW,
-                                          const qidx dix, const qidx tix){
-  switch(m){
-    case  8: qsr8_prod_perm (dr,di,tr,ti,ar,ai,S,TS,TW,dix,tix); return;
-    case 16: qsr16_prod_perm(dr,di,tr,ti,ar,ai,S,TS,TW,dix,tix); return;
-    default: qsr32_prod_perm(dr,di,tr,ti,ar,ai,S,TS,TW,dix,tix); return;
   }
 }
 static HWY_INLINE void qcodelet_tw(int m, vq *restrict ar, vq *restrict ai, long S,
@@ -670,7 +508,7 @@ static HWY_NOINLINE void q15_twmax_wide_n(const qtw_table *tw, const vq *X, cons
   }
 }
 
-/* Pass 2 and the fused window maximum are shared across ordinary, permuted, and tiled products.
+/* Pass 2 and the fused window maximum are shared across ordinary, gathered, and tiled products.
    Outlining the wide/edge fallbacks keeps q15_screen_n compact (Pass 1 + one middle loop, with
    branchless (ws + M2 - 1 - k2) / M2 row bounds so the compiler never unswitches the k2 loop);
    with the streaming codelet schedule and lazy M0, M1 initialisation, the fused pass stays within
@@ -767,60 +605,6 @@ static int q15_screen(size_t N, const int16_t *dq, const int16_t *tr, const int1
     case  256: return q15_screen_n<2, 16, 16>(dq, tr, ti, ws, we, lanethr, bits, lanemax, scratch);
     case  512: return q15_screen_n<3, 32, 16>(dq, tr, ti, ws, we, lanethr, bits, lanemax, scratch);
     case 1024: return q15_screen_n<4, 32, 32>(dq, tr, ti, ws, we, lanethr, bits, lanemax, scratch);
-    default: return -1;
-  }
-}
-
-/* QW listed pairs: as q15_screen, but lane l's data element is lane dsel[l] of dr/di (QW data
-   blocks laid out [N][QW], as the templates are) and its template is lane tsel[l] of the two
-   template groups at tr/ti and tr/ti + TW (tsel < 2 QW; TW 0 repeats the first group). Same
-   arithmetic per lane as q15_screen: a lane's maximum is bit-identical to the one it gets
-   there. */
-template<int M1, int M2>
-static HWY_INLINE void q15_prod_perm_n(const int16_t *dr, const int16_t *di, const int16_t *tr,
-                                       const int16_t *ti, long TW, const qidx dix,
-                                       const qidx tix, vq *X, vq *Xi){
-  for(int e1 = 0; e1 < M1; e1++)
-    qcodelet_prod_perm(M2, dr + (size_t)e1 * AP_QW, di + (size_t)e1 * AP_QW,
-                       tr + (size_t)e1 * AP_QW, ti + (size_t)e1 * AP_QW,
-                       X + e1, Xi + e1, M1 + 1, (long)M1 * AP_QW, TW, dix, tix);
-}
-
-template<int IDX, int M1, int M2>
-static HWY_NOINLINE int q15_screen_perm_n(const int16_t *dr, const int16_t *di, const int16_t *tr,
-                                          const int16_t *ti, long TW, const int16_t *dsel,
-                                          const int16_t *tsel, size_t ws, size_t we,
-                                          const int16_t *lanethr, uint64_t *bits,
-                                          int16_t *lanemax, int16_t *laneidx, void *scratch){
-#if defined(AP_SIMD_AVX1)
-  ap_qidx_avx1 dix_s, tix_s;
-  q15_make_dix_avx1(&dix_s, dsel);
-  q15_make_tix_avx1(&tix_s, tsel, TW);
-  const qidx dix = &dix_s, tix = &tix_s;
-#elif HWY_TARGET == HWY_AVX2
-  ap_qidx_avx2 dix_s, tix_s;
-  q15_make_dix_avx2(&dix_s, dsel);
-  q15_make_tix_avx2(&tix_s, tsel, TW);
-  const qidx dix = &dix_s, tix = &tix_s;
-#else
-  const qidx dix = hn::SetTableIndices(AP_DQ, dsel), tix = hn::SetTableIndices(AP_DQ, tsel);
-#endif
-  vq *X = (vq *)scratch, *Xi = X + (size_t)(M1 + 1) * M2;
-  q15_prod_perm_n<M1, M2>(dr, di, tr, ti, TW, dix, tix, X, Xi);
-  const qtw_table *tw = q15_tw_fast<IDX>();
-  return q15_finish_n<M1, M2, true>(tw, X, Xi, ws, we, lanethr, bits, lanemax, laneidx);
-}
-
-static int q15_screen_perm(size_t N, const int16_t *dr, const int16_t *di, const int16_t *tr,
-                           const int16_t *ti, long TW, const int16_t *dsel, const int16_t *tsel,
-                           size_t ws, size_t we, const int16_t *lanethr, uint64_t *bits,
-                           int16_t *lanemax, int16_t *laneidx, void *scratch){
-  switch(N){
-    case   64: return q15_screen_perm_n<0,  8,  8>(dr, di, tr, ti, TW, dsel, tsel, ws, we, lanethr, bits, lanemax, laneidx, scratch);
-    case  128: return q15_screen_perm_n<1, 16,  8>(dr, di, tr, ti, TW, dsel, tsel, ws, we, lanethr, bits, lanemax, laneidx, scratch);
-    case  256: return q15_screen_perm_n<2, 16, 16>(dr, di, tr, ti, TW, dsel, tsel, ws, we, lanethr, bits, lanemax, laneidx, scratch);
-    case  512: return q15_screen_perm_n<3, 32, 16>(dr, di, tr, ti, TW, dsel, tsel, ws, we, lanethr, bits, lanemax, laneidx, scratch);
-    case 1024: return q15_screen_perm_n<4, 32, 32>(dr, di, tr, ti, TW, dsel, tsel, ws, we, lanethr, bits, lanemax, laneidx, scratch);
     default: return -1;
   }
 }
@@ -1446,69 +1230,6 @@ static int q15_screen_tile(size_t N, int T, const int16_t *dq, const int16_t *tr
   return -1;
 }
 #endif
-
-/* Eight data blocks' rows quantised into eight consecutive lanes of a slab (q15_screen_perm's
-   data layout, [N][QW]): x = nearest(row[k] * sc) for each of re and im, as matchfilt.c's
-   q15_data rounds them, then an 8 x 8 int16 transpose in 128-bit registers so each element's
-   eight lanes go out in one store. */
-static void q15_slab8(size_t N, const float *const *rr, const float *const *ri, const float *sc,
-                      int16_t *xr, int16_t *xi){
-#if defined(AP_SIMD_AVX1) || (HWY_ARCH_X86 && HWY_MAX_BYTES >= 32)
-  __m256 vs[8];
-  for(int b = 0; b < 8; b++) vs[b] = _mm256_set1_ps(sc[b]);
-  for(int part = 0; part < 2; part++){
-    const float *const *rows = part ? ri : rr;
-    int16_t *out = part ? xi : xr;
-    for(size_t k = 0; k < N; k += 8){
-      __m128i r[8];
-      for(int b = 0; b < 8; b++){
-        const __m256i vi8 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(rows[b] + k), vs[b]));
-        r[b] = _mm_packs_epi32(_mm256_castsi256_si128(vi8), _mm256_extractf128_si256(vi8, 1));
-      }
-      q15_transpose8_128(r);
-      for(int m = 0; m < 8; m++)
-        _mm_storeu_si128((__m128i *)(out + (k + (size_t)m) * (size_t)AP_QW), r[m]);
-    }
-  }
-#else
-  const hn::FixedTag<float, 4> df;
-  const hn::FixedTag<int32_t, 4> di;
-  const hn::FixedTag<int16_t, 8> dh;
-  const hn::FixedTag<int64_t, 2> dl;
-  using V16 = hn::Vec<decltype(dh)>;
-  using VF4 = hn::Vec<decltype(df)>;
-  VF4 vs[8];
-  for(int b = 0; b < 8; b++) vs[b] = hn::Set(df, sc[b]);
-  for(int part = 0; part < 2; part++){
-    const float *const *rows = part ? ri : rr;
-    int16_t *out = part ? xi : xr;
-    for(size_t k = 0; k < N; k += 8){
-      V16 r[8];
-      for(int b = 0; b < 8; b++){
-        const auto a = hn::NearestInt(hn::Mul(hn::LoadU(df, rows[b] + k), vs[b]));
-        const auto c = hn::NearestInt(hn::Mul(hn::LoadU(df, rows[b] + k + 4), vs[b]));
-        r[b] = hn::OrderedDemote2To(dh, a, c);
-      }
-      V16 t[8], u[8];
-      for(int j = 0; j < 4; j++){
-        t[2 * j] = hn::InterleaveLower(dh, r[2 * j], r[2 * j + 1]);
-        t[2 * j + 1] = hn::InterleaveUpper(dh, r[2 * j], r[2 * j + 1]);
-      }
-      for(int h = 0; h < 2; h++)
-        for(int j = 0; j < 2; j++){
-          const auto a = hn::BitCast(di, t[4 * h + j]), c = hn::BitCast(di, t[4 * h + j + 2]);
-          u[4 * h + 2 * j] = hn::BitCast(dh, hn::InterleaveLower(di, a, c));
-          u[4 * h + 2 * j + 1] = hn::BitCast(dh, hn::InterleaveUpper(di, a, c));
-        }
-      for(int j = 0; j < 4; j++){
-        const auto a = hn::BitCast(dl, u[j]), c = hn::BitCast(dl, u[4 + j]);
-        hn::StoreU(hn::BitCast(dh, hn::InterleaveLower(dl, a, c)), dh, out + (k + 2 * j) * AP_QW);
-        hn::StoreU(hn::BitCast(dh, hn::InterleaveUpper(dl, a, c)), dh, out + (k + 2 * j + 1) * AP_QW);
-      }
-    }
-  }
-#endif
-}
 
 static int q15_lanes(void){ return AP_QW; }
 

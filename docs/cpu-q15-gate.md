@@ -31,12 +31,11 @@ Survivors' peaks are still refined exactly. Like every tier, the screen answers 
 chain's false-dismissal budget against the flat filter.
 
 **The tiers between the first and the last gate the same way, on their survivor lists**
-(`ap_mf_q15_pairs`, `q15_screen_perm`). A batch takes its lanes from one slab of data
-blocks and two adjacent groups of templates. Inside the product codelets each lane's
-operands are looked up in vectors the screen already holds: the templates' prepacked
-groups, and each block's data laid out across its slab (`q15_slab8`). There is no gather
-pass, and a lane's maximum is bit-identical to the one the dense screen gives the same pair
-(`tests/test_q15_pairs.py`).
+(`ap_mf_q15_pairs`, `q15_screen_gather`). A batch fills its lanes with any listed
+(data, template) pairs, read from contiguous padded int16 rows of each block and template;
+each pair's product is brought into the screen's lane layout before the same split-radix
+passes run. A lane's maximum is bit-identical to the one the
+dense screen gives the same pair (`tests/test_q15_pairs.py`).
 
 The last tier stays FP32, because the direct refine reads its coarse lag.
 

@@ -104,10 +104,6 @@ struct ap_mf_plan {
   float *qds;                 /* [nd] data scale */
   unsigned char *qdok;        /* [nd] */
   void *qscr;                 /* kernel scratch */
-  int16_t *qdx;               /* [slab][2][n][qw] quantised data across each slab of qw blocks */
-  unsigned char *qdxok;       /* [nd] block's slab copy is current */
-  int *qord; int qordcap;     /* listed pairs' bucket order and keys (ap_mf_q15_pairs) */
-  float *qzero;               /* [n] zeros: a slab lane past the plan's blocks */
   int16_t *qdm, *qtm;         /* [nd][2*n+32], [nt][2*n+32] contiguous padded rows for gather */
   unsigned char *qdmok, *qtmok;
 };
@@ -243,7 +239,7 @@ void ap_mf_destroy(ap_mf_plan *p){
   free(p->sfwd_2n);free(p->sspec_2n);
   free(p->sfwd_n);free(p->sspec_n);
   free(p->qtr);free(p->qti);free(p->qts);free(p->qtok);
-  free(p->qd);free(p->qds);free(p->qdok);free(p->qscr);free(p->qdx);free(p->qdxok);free(p->qord);free(p->qzero);
+  free(p->qd);free(p->qds);free(p->qdok);free(p->qscr);
   free(p->qdm);free(p->qtm);free(p->qdmok);free(p->qtmok);
   free(p);
 }
@@ -272,7 +268,6 @@ static size_t ap_mf_nbins_phased(const ap_mf_plan *p, size_t binsize, size_t sta
 int ap_mf_set_data(ap_mf_plan *p, int d, const float *spec){
   if(!p||d<0||d>=p->nd) return -1;
   if(p->qdok) p->qdok[d]=0;
-  if(p->qdxok) p->qdxok[d]=0;
   if(p->qdmok) p->qdmok[d]=0;
   ap_split_store_on(p->fft, spec, p->dre+(size_t)d*p->n, p->dim+(size_t)d*p->n, p->n, 0,
                     p->gmajor?p->n1:0, p->n2, p->w);
@@ -850,7 +845,6 @@ static int series_spectra(ap_mf_plan *p,const float *series,size_t nseries,
     if(have>n) have=n;
     if(p->gmajor && !p->pair_alt){
       if(p->qdok) p->qdok[j]=0;
-      if(p->qdxok) p->qdxok[j]=0;
       ap_fft_forward_scaled_gm(p->fft,have ? series+2*start : series,2*have,1,inv,
                                p->dre+(size_t)j*n,p->dim+(size_t)j*n,p->scratch);
     }else{
@@ -1358,7 +1352,6 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         float *di_s=use_tile ? (tdi+(size_t)scnt*n) : p->dim;
         if(!use_tile){
           if(p->qdok) p->qdok[0]=0;
-          if(p->qdxok) p->qdxok[0]=0;
           if(p->alt_dready) p->alt_dready[0]=0;
         }
         if(use_fb){

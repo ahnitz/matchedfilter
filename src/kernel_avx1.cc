@@ -72,8 +72,6 @@ extern "C" const ap_backend *ap_avx1_backend(const ap_backend *base) {
     be.q15_lanes = k::q15_lanes;
     be.q15_screen = k::q15_screen;
     be.q15_screen_tile = k::q15_screen_tile;
-    be.q15_screen_perm = k::q15_screen_perm;
-    be.q15_slab8 = k::q15_slab8;
     be.q15_sumsq = k::q15_sumsq;
     be.q15_data = k::q15_data;
     be.q15_lanethr = k::q15_lanethr;

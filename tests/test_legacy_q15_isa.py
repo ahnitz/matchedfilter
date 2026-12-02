@@ -2,8 +2,8 @@
 
 Verifies that the VEX-encoded AVX1 Q15 screen, AVX2 Q15 screen, SSE4 Q15 screen,
 and AVX3_DL Q15 screen produce bit-identical dense screening decisions, maxima,
-tiled tail-group screening, slab8/perm screening, and arbitrary-pair gather
-screening + argmax lag election across N in {64, 128, 256, 512, 1024}.
+tiled tail-group screening, and arbitrary-pair gather screening + argmax lag
+election across N in {64, 128, 256, 512, 1024}.
 """
 import ctypes as C
 
@@ -28,10 +28,6 @@ def core_lib():
                            void_p, void_p, void_p, void_p], c_int),
         ("ap_q15_screen_tile", [void_p, c_int, void_p, void_p, void_p, c_size_t,
                                 c_size_t, void_p, void_p, void_p, void_p], c_int),
-        ("ap_q15_slab8", [void_p, void_p, void_p, void_p, void_p, void_p], c_int),
-        ("ap_q15_screen_perm", [void_p, void_p, void_p, void_p, void_p, C.c_long,
-                                void_p, void_p, c_size_t, c_size_t, void_p,
-                                void_p, void_p, void_p, void_p], c_int),
         ("ap_mf_create", [c_size_t, c_int, c_int], void_p),
         ("ap_mf_create_pairbatch", [c_size_t, c_int, c_int], void_p),
         ("ap_mf_destroy", [void_p], None),
@@ -277,81 +273,6 @@ def test_cross_isa_gather_and_lag_bit_exact(core_lib, transform_len):
                     np.testing.assert_array_equal(out_lag, ref[2], err_msg=f"gather lag {tgt}")
             finally:
                 core_lib.ap_mf_destroy(plan)
-    finally:
-        mf.set_target(prev)
-
-
-@pytest.mark.parametrize("transform_len", [64, 256, 512])
-def test_slab8_and_screen_perm_cross_isa(core_lib, transform_len):
-    """Direct test of ap_q15_slab8 + ap_q15_screen_perm across all Q15 targets."""
-    targets = _q15_targets()
-    if len(targets) < 1:
-        pytest.skip("no Q15 targets available")
-
-    rng = np.random.default_rng(transform_len + 505)
-    rows_re = [np.ascontiguousarray(rng.standard_normal(transform_len, dtype=np.float32)) for _ in range(8)]
-    rows_im = [np.ascontiguousarray(rng.standard_normal(transform_len, dtype=np.float32)) for _ in range(8)]
-    scales = np.ascontiguousarray(rng.uniform(20.0, 80.0, size=8).astype(np.float32))
-    tmpls_re = rng.integers(-600, 600, size=(64, transform_len), dtype=np.int16)
-    tmpls_im = rng.integers(-600, 600, size=(64, transform_len), dtype=np.int16)
-
-    ref_perm = None
-    prev = mf.backend()
-    try:
-        # Reference 8x8 int16 slab via round-to-nearest-even matching x86/NEON NearestInt
-        ref_slab_r = np.stack([np.clip(np.rint(rows_re[b] * scales[b]), -32768, 32767).astype(np.int16)
-                               for b in range(8)], axis=1)
-        ref_slab_i = np.stack([np.clip(np.rint(rows_im[b] * scales[b]), -32768, 32767).astype(np.int16)
-                               for b in range(8)], axis=1)
-
-        for tgt in targets:
-            mf.set_target(tgt)
-            plan = core_lib.ap_create(transform_len)
-            assert plan
-            try:
-                qw = core_lib.ap_q15_lanes(plan)
-                assert qw in (8, 16, 32)
-                xr = np.zeros((transform_len, qw), dtype=np.int16)
-                xi = np.zeros((transform_len, qw), dtype=np.int16)
-                rr_ptrs = (C.c_void_p * 8)(*[r.ctypes.data for r in rows_re])
-                ri_ptrs = (C.c_void_p * 8)(*[r.ctypes.data for r in rows_im])
-                assert core_lib.ap_q15_slab8(
-                    plan, rr_ptrs, ri_ptrs, scales.ctypes.data, xr.ctypes.data, xi.ctypes.data
-                ) == 0
-                np.testing.assert_array_equal(xr[:, :8], ref_slab_r, err_msg=f"slab8 re on {tgt}")
-                np.testing.assert_array_equal(xi[:, :8], ref_slab_i, err_msg=f"slab8 im on {tgt}")
-
-                # Pack 2 groups of qw templates [2][transform_len][qw]; first 8 templates match across ISAs
-                tr = np.ascontiguousarray(tmpls_re[:2 * qw].reshape(2, qw, transform_len).transpose(0, 2, 1))
-                ti = np.ascontiguousarray(tmpls_im[:2 * qw].reshape(2, qw, transform_len).transpose(0, 2, 1))
-                dsel = np.ascontiguousarray((np.arange(qw) * 3) % 8, dtype=np.int16)
-                tsel = np.ascontiguousarray((np.arange(qw) * 5 + 1) % 8, dtype=np.int16)
-                lanethr = np.full(qw, 50, dtype=np.int16)
-                bits = C.c_uint64(0)
-                lanemax = np.full(qw, -1, dtype=np.int16)
-                laneidx = np.full(qw, -1, dtype=np.int16)
-                scratch_raw = np.zeros(transform_len * qw * 16 + 64, dtype=np.uint8)
-                scratch_off = (-scratch_raw.ctypes.data) % 64
-                scratch_ptr = scratch_raw.ctypes.data + scratch_off
-                tw = transform_len * qw
-                assert core_lib.ap_q15_screen_perm(
-                    plan, xr.ctypes.data, xi.ctypes.data,
-                    tr[0].ctypes.data, ti[0].ctypes.data, tw,
-                    dsel.ctypes.data, tsel.ctypes.data,
-                    4, transform_len - 4, lanethr.ctypes.data,
-                    C.byref(bits), lanemax.ctypes.data, laneidx.ctypes.data,
-                    scratch_ptr
-                ) == 0
-                for l in range(qw):
-                    assert (lanemax[l] >= 50) == bool((bits.value >> l) & 1)
-                    assert 4 <= laneidx[l] < transform_len - 4
-                if ref_perm is None:
-                    ref_perm = (lanemax[:8].copy(), laneidx[:8].copy())
-                else:
-                    np.testing.assert_array_equal(lanemax[:8], ref_perm[0], err_msg=f"perm lanemax {tgt}")
-                    np.testing.assert_array_equal(laneidx[:8], ref_perm[1], err_msg=f"perm laneidx {tgt}")
-            finally:
-                core_lib.ap_destroy(plan)
     finally:
         mf.set_target(prev)
 
