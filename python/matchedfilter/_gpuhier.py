@@ -686,9 +686,14 @@ class HierOps:
                 table[key] = rec
             self._cache_touch(key)
             self._claim(rec.buffers["idx"])          # an earlier result still reading these outputs
-            # every way's record takes the call's inputs (a play runs each on this call)
-            up = (True, True, *uploads[2:]) if fresh else uploads
-            self._hier_upload(rec, shape, storage_key, up, data, tmpl, slot)
+            # Every way's record takes the call's inputs (a play runs each on this call), and
+            # a record's copies are current only if this record took the last write: the
+            # records of one storage key (another way, feed, gate or layout of the same call)
+            # each own their buffers, so a write to one leaves the others' as they were.
+            up = (fresh or uploads[0] or self._uploaded["data"].get(key) != uploads[2],
+                  fresh or uploads[1] or self._uploaded["tmpl"].get(key) != uploads[3],
+                  *uploads[2:])
+            self._hier_upload(rec, shape, (storage_key, key), up, data, tmpl, slot)
             if row_tables is not None:
                 # Every row-window table in one upload, each at its section (_hier_record).
                 span = (self._section_offset(rec.buffers, "rw0")
@@ -708,8 +713,8 @@ class HierOps:
                 slots = self._call_slots(bands, tier0_fp16, sparse, use_direct=use_direct,
                                          tier1_fp16=tier1_fp16)
                 handles[way] = (HierHandle(
-                    key=key, rec=rec, binds=binds, dsig=self._uploaded["data"].get(storage_key),
-                    tsig=self._uploaded["tmpl"].get(storage_key), storage=storage_key,
+                    key=key, rec=rec, binds=binds, dsig=self._uploaded["data"].get(key),
+                    tsig=self._uploaded["tmpl"].get(key), storage=key,
                     shape=out_shape,
                     sparse=sparse, way=way, claim=claim is not None,
                     slots=slots, values=self._slot_values(slots)))
@@ -724,14 +729,18 @@ class HierOps:
             handle_out.append(handles[way])
         return res
 
-    def _hier_upload(self, rec, shape, storage_key, uploads, data, tmpl, slot):
-        """Inputs found stale (_input_uploads): the spectra and templates where the record owns
-        them, and the tiers' templates -- each fp16 tier's packed at its 2^tmpl_exp -- always."""
+    def _hier_upload(self, rec, shape, keys, uploads, data, tmpl, slot):
+        """Inputs found stale (_input_uploads, and this record's own copies): the spectra and
+        templates where the record owns them, and the tiers' templates -- each fp16 tier's
+        packed at its 2^tmpl_exp -- always. keys: the call's storage key and the record's,
+        under both of which the signatures written are kept (the storage key says the inputs
+        have not changed since some record took them; the record's, that this one did)."""
         cl_meta = shape.cluster
         if uploads[0] and "data" in rec.owned:
             self._x_upload(rec.buffers["data"], np.ascontiguousarray(data, np.complex64), slot)
         if uploads[0]:
-            self._uploaded["data"][storage_key] = uploads[2]
+            for key in keys:
+                self._uploaded["data"][key] = uploads[2]
         if uploads[1]:
             if "tmpl" in rec.owned:
                 self._x_upload(rec.buffers["tmpl"], np.ascontiguousarray(tmpl, np.complex64),
@@ -745,7 +754,8 @@ class HierOps:
             if cl_meta is not None:
                 self._x_upload(rec.buffers["cloff"], cl_meta[1], slot)
                 self._x_upload(rec.buffers["clmem"], cl_meta[2], slot)
-            self._uploaded["tmpl"][storage_key] = uploads[3]
+            for key in keys:
+                self._uploaded["tmpl"][key] = uploads[3]
 
     def _hier_record(self, shape, feed, way, data_view, tmpl_view, data, tmpl):
         """Buffers and the recording of one call shape (see the module docstring).
@@ -1171,7 +1181,7 @@ class HierOps:
     # ---- replay --------------------------------------------------------------------------
     def hier_valid(self, h):
         """Whether hier_replay(h) would submit: the record is the one the handle saw, both
-        inputs are still resident under the signatures it saw, and its kernel slots still say
+        inputs are still resident in that record under the signatures it saw, and its kernel slots still say
         what it ran (a device trial's arm that moves one makes the call record afresh; the
         slots are consulted, so a replayed call counts as using them). (The band/full feed
         is a function of the call, so a replay of the same call takes the same one.)"""
