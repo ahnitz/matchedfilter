@@ -153,3 +153,38 @@ def test_a_shorter_series_then_more_detectors_reads_no_stale_scratch():
             np.testing.assert_array_equal(a.template_indices, b.template_indices)
             np.testing.assert_array_equal(a.sample_indices, b.sample_indices)
             np.testing.assert_array_equal(a.snr, b.snr)
+
+
+def test_more_detectors_than_the_scratch_state_was_made_for(monkeypatch):
+    """The scratch pool's state has room for the detectors of the call that made the pool
+    (at least 64). A later call with more detectors and a series short enough to fit the
+    same pool must still run tiled and give the untiled schedule's results. (Its state was
+    too small for the detectors: the schedule refused it with an error.)"""
+    corr, leaf, _ = _banks()
+
+    def run(length, detectors, seed, tile_bytes):
+        rng = np.random.default_rng(seed)
+        series = [rng.standard_normal(length).astype(np.float32) * 3 for _ in range(detectors)]
+        outs = [np.zeros((4, length), np.complex64) for _ in series]
+        margin = min(500, length // 8)
+        corr_jobs = [(corr, s, dict(windows=[(margin, length - margin)], out=o))
+                     for s, o in zip(series, outs)]
+        leaf_jobs = [(leaf, o[k], dict(windows=[(margin // 2, length - margin // 2)]))
+                     for o in outs for k in range(4)]
+        return TimeDomainFilterBank.correlate_and_filter_many(corr_jobs, leaf_jobs,
+                                                              tile_bytes=tile_bytes)
+
+    long = 1 << 16
+    run(long, 4, 0, 1 << 18)
+    pool, state = corr.__dict__["_l3_tile_pool"], corr.__dict__["_l3_tile_state"]
+    rows = int(state[1]) // long                         # scratch rows per detector
+    # the longest series 65 detectors can have in this pool (its stride is rows * length + 256)
+    short = ((pool.size // 65 - 256) // rows) // 64 * 64
+    assert short >= 2048
+    tiled = run(short, 65, 1, 1 << 18)
+    assert corr.__dict__["_l3_tile_pool"] is pool        # the same pool: the case in question
+    untiled = run(short, 65, 1, 0)
+    assert sum(r.snr.size for r in untiled) > 0
+    for a, b in zip(tiled, untiled):
+        np.testing.assert_array_equal(a.sample_indices, b.sample_indices)
+        np.testing.assert_array_equal(a.snr, b.snr)

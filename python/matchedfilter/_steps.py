@@ -336,6 +336,13 @@ def _tile_scratch(corr_bank, D, S, max_kr):
         state[:2] = (S, stride_det)
         corr_bank.__dict__["_l3_tile_state"] = state
     state = corr_bank.__dict__["_l3_tile_state"]
+    if state.size < 2 + 2 * 8 * D:
+        # More detectors than the state has rows for (a pool made for fewer detectors of a
+        # longer series). A new state that names no layout: the schedule's OP_POOL then
+        # zeroes the pool and starts every row's written span afresh.
+        state = np.zeros(2 + 2 * 8 * D, np.int64)
+        state[:2] = -1
+        corr_bank.__dict__["_l3_tile_state"] = state
     tbuf_det = [
         raw_pool[d * stride_det : d * stride_det + det_span].reshape(max_kr, S)
         for d in range(D)
