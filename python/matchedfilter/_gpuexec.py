@@ -1276,8 +1276,6 @@ class Executor(HierOps):
         wait = self._x_submit(rec.native, binds, None,
                               pre=list(self._take(None, reads))
                               + [(r.native, b) for r, b, _ in first], pending=True)
-        done = []
-
         def read(gw):
             m, nbins = gw["rows"].size, gw["nbins"]
             r = gw["_rec"]
@@ -1285,18 +1283,24 @@ class Executor(HierOps):
                     np.array(self._x_view(r.buffers["val"], np.complex64, m * nbins))
                     .reshape(m, nbins))
 
+        def finish():
+            wait()
+            for r, _, gw in runs:
+                gw["_rec"] = r
+            return assemble_followups(layout, read)
+
+        # In flight on this context like any other result: whatever frees or reuses the
+        # records' buffers first (an eviction, a cleared cache, an arena lease ending)
+        # collects it before it does (_drain), and the results are kept for the caller.
+        pending = self._track(finish)
+
         def collect():
             """Wait for the submission and assemble every job's results (once)."""
-            if not done:
-                try:
-                    wait()
-                finally:
-                    if holder.__dict__.get("followups_inflight") is collect:
-                        holder.followups_inflight = None
-                for r, _, gw in runs:
-                    gw["_rec"] = r
-                done.append(assemble_followups(layout, read))
-            return done[0]
+            try:
+                return pending()
+            finally:
+                if holder.__dict__.get("followups_inflight") is collect:
+                    holder.followups_inflight = None
         holder.followups_inflight = collect
         return collect
 

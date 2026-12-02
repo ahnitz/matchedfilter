@@ -11,7 +11,7 @@ class Pending:
     cached buffers can finish them first -- a result is read from those
     buffers, and reading one after its release reads freed memory.
     """
-    __slots__ = ("ctx", "fn", "result", "done", "stats", "owner", "live")
+    __slots__ = ("ctx", "fn", "result", "done", "stats", "owner", "live", "error")
 
     #: Per-dispatch statistics a finish leaves on the context (last_refinements, ...). A
     #: result can be materialised early -- _drain from timings(), a cache eviction, a slot
@@ -26,6 +26,7 @@ class Pending:
         self.stats = None
         self.owner = owner
         self.live = live
+        self.error = None
 
     def _forget(self):
         """No longer in flight: off the context's lists."""
@@ -38,8 +39,17 @@ class Pending:
         if not self.done:
             self._forget()
             fn, self.fn, self.live = self.fn, None, None
-            self.result = fn()
+            try:
+                self.result = fn()
+            except BaseException as error:
+                # Whoever collected it (its caller, or a later call draining the context)
+                # gets the error now; its caller must not be answered None afterwards.
+                self.error = error
+                raise
             self.stats = {k: getattr(self.ctx, k) for k in self.STATS if hasattr(self.ctx, k)}
+        elif self.error is not None:
+            raise RuntimeError("this result is lost: its run failed when it was collected (%r)"
+                               % (self.error,)) from self.error
         else:
             for k, v in (self.stats or {}).items():
                 setattr(self.ctx, k, v)
@@ -73,8 +83,7 @@ class InputUploads:
     def _claim(self, owner):
         """Collect the in-flight result reading `owner` (output buffers) before a call reuses
         them: writes its inputs, or submits over its outputs. Without this an async result
-        read after a same-shaped call returned that call's peaks (CUDA has its own rule,
-        _cudacompute._dispatch_result)."""
+        read after a same-shaped call returned that call's peaks."""
         pending = self.__dict__.get("_owned", {}).get(id(owner))
         if pending is not None:
             pending()
