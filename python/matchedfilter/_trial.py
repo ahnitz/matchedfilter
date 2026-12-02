@@ -44,11 +44,11 @@ sampled on a search's first banks picked one faster there and 5-10% slower over 
     and in instances made later; every pass's lock is kept in MF_COST_FILE (store key
     "joint|" + key, then pass_key's) when one is set. A later process takes the locked passes
     and runs the first open one afresh: rounds are not kept between processes. A bank reads its
-    trial's stored passes at its own life (stored_search's judge, time_domain._bank_judge), and
+    trial's stored passes at its own life (stored_search's judge, _banktrial._bank_judge), and
     a trial that cannot be afforded (_choice.Choice.afford) stores no pass.
 
 Instances are TimeDomainFilterBanks (their block sizes and their plans' screens;
-time_domain._joint_round) and HierarchicalFilters used on their own (their screen;
+_banktrial._joint_round) and HierarchicalFilters used on their own (their screen;
 HierarchicalFilter.run_series). A plan inside a bank is governed by the bank's trial and runs
 none of its own.
 """
@@ -138,7 +138,7 @@ class Trial:
         self.proposals = [a for a in dict.fromkeys(arms) if a != DEFAULT]
         self._passes: Dict[str, _choice.Choice] = {}
         #: parts() -> dict: the parts of each arm's cost the instances measured, kept in each
-        #: pass's record beside its lock (time_domain._joint_round: setup per template, the
+        #: pass's record beside its lock (_banktrial._joint_round: setup per template, the
         #: timed call, the calls an instance gets)
         self.parts: Optional[Callable[[], dict]] = None
 

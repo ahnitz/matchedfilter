@@ -22,7 +22,7 @@ _CAL_BLOCKS, _CAL_REPS, _CAL_SEED = 32, 5, 11
 
 #: Thread seconds of every cost calibration this process measured (not read from the process
 #: cache or MF_COST_FILE): what a calibration costs here, which a trial that will need one
-#: predicts its preparation from (time_domain._prepare_step).
+#: predicts its preparation from (_banktrial._prepare_step).
 MEASURED = []
 
 

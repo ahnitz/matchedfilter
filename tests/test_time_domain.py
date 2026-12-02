@@ -1052,7 +1052,7 @@ def test_a_gpu_banks_cpu_side_calls_take_the_batched_follow_up_path(monkeypatch)
     from types import SimpleNamespace
     from conftest import usable_gpu
     from matchedfilter import _batches, _settings
-    from matchedfilter import time_domain as td
+    from matchedfilter import _banktrial
     dev = usable_gpu()
     if dev is None:
         pytest.skip(usable_gpu_reason())
@@ -1070,7 +1070,7 @@ def test_a_gpu_banks_cpu_side_calls_take_the_batched_follow_up_path(monkeypatch)
     for b in (gpu, cpu):
         b.set_reference(w, delta_f=df)
     locked = SimpleNamespace(winner=_settings.arm("side", "cpu"))
-    monkeypatch.setattr(td, "_single_choice", lambda *a: locked)
+    monkeypatch.setattr(_banktrial, "_single_choice", lambda *a: locked)
     forced = []
     real = _batches._cpu_single_td_one
     monkeypatch.setattr(_batches, "_cpu_single_td_one",

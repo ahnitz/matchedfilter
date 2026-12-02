@@ -36,7 +36,7 @@ does building a new CPU plan. The CPU plan applies it once per plan and resoluti
 | Q15 | the plan's joint-trial arm (`_arm_q15`): the arm's setting, else the cost model's (`_chains._Q15_MODEL`); off for a pinned chain |
 | direct refine | `_resolve`: the half-width of the thresholds' plan (`gatechain.plan_chain`, through `_thresholds`); none with explicit thresholds |
 | GPU kernels | the device's kernel choices: the coarse layout and gate way per band (`_gpuhier`) |
-| bank layout | the bank's joint trial (`TimeDomainFilterBank.set_reference`, `time_domain._joint_round`) |
+| bank layout | the bank's joint trial (`TimeDomainFilterBank.set_reference`, `_banktrial._joint_round`) |
 
 The Q15 setting and the bank layout are joint-trial arms: they are applied by each
 instance's `use_arm` and `lock_arm`, outside the `_Resolved` record.

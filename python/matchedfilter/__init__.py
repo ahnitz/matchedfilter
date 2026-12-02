@@ -27,7 +27,7 @@ import numpy as np
 from . import _config
 _config.check_environment()   # before _core reads any of it
 from . import _core
-from . import _chains, _choice, _prices, _trial, _settings, time_domain
+from . import _chains, _choice, _prices, _trial, _settings, _banktrial
 from ._choice import _AUTOTUNE_LOCK
 from ._results import PEAK_DTYPE
 
@@ -212,9 +212,9 @@ def clear_autotune_cache():
     _trial.clear()
     _choice.reset(scope="workload")
     _settings.clear()
-    time_domain._GPU_RAN.clear()
-    time_domain._SEEN_BY_BATCH.clear()
-    time_domain._PRODUCTION.clear()
+    _banktrial._GPU_RAN.clear()
+    _banktrial._SEEN_BY_BATCH.clear()
+    _banktrial._PRODUCTION.clear()
 
 
 def __getattr__(name):

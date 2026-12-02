@@ -1193,7 +1193,7 @@ class HierOps:
 
     def _call_slots(self, bands, tier0_fp16, sparse, use_direct=False, tier1_fp16=False):
         """The kernel slots a hier_peaks call over these bands consults: ((what, band,
-        (default, alternative)), ...) (time_domain's device trial plays them)."""
+        (default, alternative)), ...) (_banktrial's device trial plays them)."""
         from ._gpuexec import SPARSE_WAYS
         out = []
         if tier0_fp16:

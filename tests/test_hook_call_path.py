@@ -154,7 +154,7 @@ def test_a_gpu_banks_locked_cpu_follow_up_lays_out_no_window(monkeypatch, tmp_pa
     if dev is None:
         pytest.skip(usable_gpu_reason())
     from matchedfilter import _choice, _settings
-    from matchedfilter import time_domain as td
+    from matchedfilter import _banktrial
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     monkeypatch.delenv("MF_SINGLE_DEVICE", raising=False)
     monkeypatch.delenv("MF_AUTOTUNE", raising=False)
@@ -174,7 +174,7 @@ def test_a_gpu_banks_locked_cpu_follow_up_lays_out_no_window(monkeypatch, tmp_pa
     g, _ = bank._template_map[2]
     W = np.array([window], np.int64)
     nblocks = TimeDomainFilterBank._window_layout(g, W, S_)[0].size
-    td._single_choice(bank.device, g.n, nblocks).lock(_settings.arm("side", "cpu"))
+    _banktrial._single_choice(bank.device, g.n, nblocks).lock(_settings.arm("side", "cpu"))
     out = [None]
     assert _batches._cpu_single_td_batch([(bank, x, kw)], out, force_cpu=True) == {0}
     laid = []

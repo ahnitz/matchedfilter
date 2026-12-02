@@ -1,5 +1,5 @@
 """A bank's joint trial weighs each arm's full cost: the setup its lock makes a bank pay beyond
-the cheapest arm's, plus its timed calls times the calls a bank gets (time_domain._joint_round,
+the cheapest arm's, plus its timed calls times the calls a bank gets (_banktrial._joint_round,
 _arm_cost). Rounds are driven here by a fake clock and injected setups, so nothing depends on
 timing."""
 import json
@@ -10,7 +10,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import TimeDomainFilterBank, _costfile, _settings, _trial
-from matchedfilter import time_domain as td
+from matchedfilter import _banktrial
 from matchedfilter.search import HierarchicalSearch
 
 from test_joint_trials import _inspiral_bank, _data
@@ -63,7 +63,7 @@ def _trial_with_setup(key, setup_per_template):
     tr._sig = (1024, "model")
     tr._setup_rows = [dict(enumerate(row)) for row in setup_per_template]
     tr._calls, tr._lives = {}, []
-    tr.parts = lambda: td._bank_parts(tr)
+    tr.parts = lambda: _banktrial._bank_parts(tr)
     return tr
 
 
@@ -77,7 +77,7 @@ def _decide(monkeypatch, life, per_call, setup_rows, templates=100, key="t|cost"
             break
         tr._lives.append(life)
         _trial.run_round(tr, [bank], bank.replay, 1.0,
-                         cost=lambda a, t: td._arm_cost(tr, a, t, 1, life, templates))
+                         cost=lambda a, t: _banktrial._arm_cost(tr, a, t, 1, life, templates))
     return tr
 
 
@@ -116,8 +116,8 @@ def test_the_setup_estimate_is_the_median_over_sampled_banks():
     """A sampled bank that paid for what the job shares (the first draws at a size) does not
     set the estimate: the median of the banks' setups per template does."""
     tr = _trial_with_setup("t|median", [(0.0, 0.05), (0.0, 0.9), (0.0, 0.04)])
-    assert td._setup_estimate(tr, 1) == pytest.approx(0.05)
-    assert td._setup_estimate(tr, 0) == 0.0
+    assert _banktrial._setup_estimate(tr, 1) == pytest.approx(0.05)
+    assert _banktrial._setup_estimate(tr, 0) == 0.0
 
 
 def test_the_record_keeps_the_parts_of_each_arms_cost(monkeypatch, tmp_path):
@@ -139,7 +139,7 @@ def test_a_lock_judged_on_calls_alone_is_not_read(monkeypatch, tmp_path):
     monkeypatch.setenv("MF_COST_FILE", path)
     bank, _ = _inspiral_bank()
     assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
-    key = td._trial_key(bank)
+    key = _banktrial._trial_key(bank)
     assert key.startswith("bank-cost|")
     old = "choice|joint|bank|" + key[len("bank-cost|"):]
     for k in (old, old + "|" + MODEL):
@@ -147,7 +147,7 @@ def test_a_lock_judged_on_calls_alone_is_not_read(monkeypatch, tmp_path):
     mf.clear_autotune_cache()                                          # a new process
     again, _ = _inspiral_bank()
     assert again._in_trial and again._bank_arm == _trial.DEFAULT
-    assert _trial.winner(td._trial_key(again)) is None
+    assert _trial.winner(_banktrial._trial_key(again)) is None
     _costfile._store_cost(path, "choice|joint|" + key, {"value": _trial.DEFAULT})
     mf.clear_autotune_cache()
     third, _ = _inspiral_bank()
@@ -158,13 +158,13 @@ def test_a_bank_on_its_own_counts_the_calls_it_has_had(monkeypatch):
     """With no search to say how many calls it gets, a bank's life is the calls it has had."""
     bank, rng = _inspiral_bank()
     assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
-    assert td._life(bank) == 1                                         # before its first call
+    assert _banktrial._life(bank) == 1                                         # before its first call
     data = _data(rng, 1 << 15)
     for k in range(1, 4):
         if not bank._in_trial:
             break
         TimeDomainFilterBank.filter_series_many([(bank, data, {})])
-        assert bank._calls_seen == k and td._life(bank) == k
+        assert bank._calls_seen == k and _banktrial._life(bank) == k
 
 
 def test_a_search_gives_each_leaf_bank_the_calls_of_its_run():
@@ -195,8 +195,8 @@ def test_a_sampled_bank_measures_the_setup_of_every_layout(monkeypatch):
     bank._prepare_arms()
     assert set(bank._arm_setup) == set(ranks) and all(v > 0 for v in bank._arm_setup.values())
     tr = _trial_with_setup("t|note", [])
-    td._note_setup(tr, bank)
-    td._note_setup(tr, bank)                                           # once a bank
+    _banktrial._note_setup(tr, bank)
+    _banktrial._note_setup(tr, bank)                                           # once a bank
     assert len(tr._setup_rows) == 1
     row = tr._setup_rows[0]
     assert set(row) == set(ranks) and min(row.values()) == 0.0
@@ -212,7 +212,7 @@ def test_a_layout_shared_with_another_rank_is_charged_that_ranks_build():
         _arm_setup = {0: 1.0, 1: 3.0, 2: 0.2}
         _arm_shares = {2: 1}
     tr = _trial_with_setup("t|share", [])
-    td._note_setup(tr, _B())
+    _banktrial._note_setup(tr, _B())
     assert tr._setup_rows[0] == pytest.approx({0: 0.0, 1: 0.2, 2: 0.22})
 
 
@@ -233,14 +233,14 @@ def test_the_trial_key_names_the_device_the_bank_runs_on(monkeypatch):
     from matchedfilter.device import Device
     monkeypatch.setenv("MF_DEVICE", "cpu")
     gpu = Device("gpu", 0, "Some GPU", "vulkan")
-    cpu_key = td._trial_key(_KeyBank("cpu"))
-    assert td._trial_key(_KeyBank(None)) == cpu_key
-    assert td._trial_key(_KeyBank(gpu)) != cpu_key
+    cpu_key = _banktrial._trial_key(_KeyBank("cpu"))
+    assert _banktrial._trial_key(_KeyBank(None)) == cpu_key
+    assert _banktrial._trial_key(_KeyBank(gpu)) != cpu_key
     assert "|cpu:0 %s|" % _core.backend() in cpu_key
-    assert "|gpu:0 Some GPU|" in td._trial_key(_KeyBank(gpu))
+    assert "|gpu:0 Some GPU|" in _banktrial._trial_key(_KeyBank(gpu))
     # the single-template side's choice names it the same way
-    assert td._single_choice(None, 1024, 8).store_key == td._single_choice("cpu", 1024, 8).store_key
-    assert td._single_choice(gpu, 1024, 8).store_key == "single-device|gpu:0 Some GPU|1024|8"
+    assert _banktrial._single_choice(None, 1024, 8).store_key == _banktrial._single_choice("cpu", 1024, 8).store_key
+    assert _banktrial._single_choice(gpu, 1024, 8).store_key == "single-device|gpu:0 Some GPU|1024|8"
 
 
 def test_a_dropped_arms_layouts_are_released_with_the_collector_off():
@@ -289,7 +289,7 @@ def test_the_round_that_decides_is_the_last_one_run_and_is_logged_before_the_loc
     rounds = 0
     while tr.winner is None:
         _trial.run_round(tr, [bank], replay, 1.0,
-                         cost=lambda a, t: td._arm_cost(tr, a, t, 1, 2, 100))
+                         cost=lambda a, t: _banktrial._arm_cost(tr, a, t, 1, 2, 100))
         rounds += 1
     assert tr.winner == _trial.DEFAULT
     # every round played its two arms once untimed and once timed, and nothing after the lock

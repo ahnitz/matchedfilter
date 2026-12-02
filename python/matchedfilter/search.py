@@ -15,8 +15,7 @@ import time
 
 import numpy as np
 
-from . import _batches, _core, _gpuroot, _hierarchical
-from . import time_domain as _td
+from . import _banktrial, _batches, _core, _gpuroot, _hierarchical
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -992,9 +991,9 @@ class HierarchicalSearch:
         leaf0, self._leaf_calls = self.timings["leaf"], 0
         try:
             self._run(inputs, windows, on_series, on_peaks, on_chunk)
-            # production's wall per leaf call, for a later joint trial's stake (time_domain._PRODUCTION)
+            # production's wall per leaf call, for a later joint trial's stake (_banktrial._PRODUCTION)
             if self._leaf_calls:
-                _td._note_production(self.leaf_options.get("device"),
+                _banktrial._note_production(self.leaf_options.get("device"),
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
             try:
@@ -1009,7 +1008,7 @@ class HierarchicalSearch:
         for root in self.roots:
             leaves = list(self._leaves_below(root))
             # The calls the run makes of each leaf bank, one a chunk and channel, which its
-            # joint trial weighs its arms' setup against (time_domain._life): known where every
+            # joint trial weighs its arms' setup against (_banktrial._life): known where every
             # chunk is searched; with a windows callable a chunk may search nothing, and the
             # bank counts the calls it has had instead.
             self._life_calls = {}
@@ -1280,7 +1279,7 @@ class HierarchicalSearch:
             # when the last chunk's hooks have run.
             for b in self._leaf_banks.values():
                 if getattr(b, "_in_trial", False):
-                    won = _td._bank_lock(b)
+                    won = _banktrial._bank_lock(b)
                     if won is not None:
                         b._lock_arm(won)
         return ok and not playing() and not any(
@@ -1470,7 +1469,7 @@ class HierarchicalSearch:
                 self.timings["inner"] += t_info["correlate"]
                 t0 = time.perf_counter()
             # On the CPU too as one batch (filter_series_many runs it in order), where the leaves'
-            # joint trial takes its rounds on real calls (time_domain._joint_round).
+            # joint trial takes its rounds on real calls (_banktrial._joint_round).
             results = TimeDomainFilterBank.filter_series_many(jobs, wait=not deferred)
             self.timings["leaf"] += time.perf_counter() - t0
         self.timings["leaf_compute"] += _batches.STEP_COMPUTE_SECONDS - compute0

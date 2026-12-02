@@ -145,13 +145,13 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
     decided the trial handed the hook peaks found in 1024-sample blocks from a bank that
     already answered 2048."""
     from matchedfilter import _choice, _trial
-    from matchedfilter import time_domain as td
+    from matchedfilter import _banktrial
     monkeypatch.setenv("MF_AUTOTUNE", "1")
     monkeypatch.delenv("MF_COST_FILE", raising=False)
     _mf.clear_autotune_cache()
     rng = np.random.default_rng(3)
     search, root = _search("hier", rng)
-    real_cost = td._arm_cost
+    real_cost = _banktrial._arm_cost
     other = []
 
     def cost(tr, label, seconds, calls, life, templates):
@@ -161,7 +161,7 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
             other.append(label)
         return 0.4 if other and label == other[0] else 1.0
 
-    monkeypatch.setattr(td, "_arm_cost", cost)
+    monkeypatch.setattr(_banktrial, "_arm_cost", cost)
     # a search this short cannot repay a trial, so the rule that weighs one is set aside
     monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
     sizes, checked = [], [0]
@@ -182,7 +182,7 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
     after = 0
     for _ in range(30):
         search.run(_inputs(rng), on_peaks=on_peaks)
-        if _trial.winner(td._trial_key(search.leaf_bank(root, leaf, "H1"))) is not None:
+        if _trial.winner(_banktrial._trial_key(search.leaf_bank(root, leaf, "H1"))) is not None:
             after += 1
             if after == 2:                               # two more runs on the locked size
                 break

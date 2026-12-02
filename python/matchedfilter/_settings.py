@@ -16,7 +16,7 @@ keeps its base (_trial.current_pass). One grammar for every trial:
 
 The store (setting) answers for a batch dimension: the arm a running trial plays (running),
 else the lock of a device set holding the device, else the default. It sits below the GPU host
-layer and the backends, which read it; the trials that decide it are above (time_domain,
+layer and the backends, which read it; the trials that decide it are above (_banktrial,
 _trial).
 """
 from contextlib import contextmanager

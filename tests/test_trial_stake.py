@@ -1,5 +1,5 @@
 """What a trial may cost (_choice.Choice.afford) and how a stored bank record is read at a job's
-own life (time_domain._bank_judge). Thread time is a fake clock and measured setups are
+own life (_banktrial._bank_judge). Thread time is a fake clock and measured setups are
 injected, so nothing depends on timing."""
 import itertools
 import json
@@ -10,7 +10,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import TimeDomainFilterBank, _calibration, _choice, _costfile, _settings, _trial
-from matchedfilter import time_domain as td
+from matchedfilter import _banktrial
 
 from test_joint_trials import _inspiral_bank, _data
 
@@ -102,7 +102,7 @@ def test_a_short_life_builds_no_candidate_and_runs_the_default(monkeypatch, tmp_
     data = _data(rng, 1 << 15)
     _ticking(monkeypatch)
     got = TimeDomainFilterBank.filter_series_many([(bank, data, {})])
-    tr = _trial._TRIALS[td._trial_key(bank)]
+    tr = _trial._TRIALS[_banktrial._trial_key(bank)]
     assert tr.winner is None and tr.rounds == 0 and tr.choice.waits == 1
     assert set(bank._arm_setup) == {0}                  # no candidate layout was built
     assert not bank._in_trial and bank._layouts is None
@@ -123,7 +123,7 @@ def test_a_dear_calibration_counts_against_the_first_build(monkeypatch):
     _ticking(monkeypatch)
     TimeDomainFilterBank.filter_series_many([(bank, _data(rng, 1 << 15), {})])
     assert set(bank._arm_setup) == {0}
-    assert not bank._in_trial and _trial._TRIALS[td._trial_key(bank)].winner is None
+    assert not bank._in_trial and _trial._TRIALS[_banktrial._trial_key(bank)].winner is None
 
 
 def test_a_long_life_runs_the_trial_as_before(monkeypatch):
@@ -133,7 +133,7 @@ def test_a_long_life_runs_the_trial_as_before(monkeypatch):
     _ticking(monkeypatch)
     for _ in range(3):
         TimeDomainFilterBank.filter_series_many([(bank, data, {})])
-    tr = _trial._TRIALS[td._trial_key(bank)]
+    tr = _trial._TRIALS[_banktrial._trial_key(bank)]
     assert tr.rounds >= 1
     assert len(bank._arm_setup) == len(bank._candidate_sig)
 
@@ -143,7 +143,7 @@ def test_a_bank_with_no_known_life_runs_the_trial_as_before(monkeypatch):
     bank, rng = _bank_in_trial(None, 1e9)
     _calibration.MEASURED.append(1e9)
     TimeDomainFilterBank.filter_series_many([(bank, _data(rng, 1 << 15), {})])
-    tr = _trial._TRIALS[td._trial_key(bank)]
+    tr = _trial._TRIALS[_banktrial._trial_key(bank)]
     assert getattr(tr, "_call0", None) is None and tr.rounds == 1
     assert len(bank._arm_setup) == len(bank._candidate_sig)
 
@@ -168,11 +168,11 @@ def test_a_stored_record_is_scored_at_the_readers_life():
     """The record's value was judged at the writer's life: a short reader keeps the default,
     a long one takes the model (break-even 2,000 calls; the tie puts the switch at ~2,223)."""
     rec = dict(PARTS, value=_trial.DEFAULT)
-    assert td._bank_judge(_Reader(10))(rec, _trial.DEFAULT) == _trial.DEFAULT
-    assert td._bank_judge(_Reader(2100))(rec, _trial.DEFAULT) == _trial.DEFAULT
-    assert td._bank_judge(_Reader(3000))(rec, _trial.DEFAULT) == MODEL
+    assert _banktrial._bank_judge(_Reader(10))(rec, _trial.DEFAULT) == _trial.DEFAULT
+    assert _banktrial._bank_judge(_Reader(2100))(rec, _trial.DEFAULT) == _trial.DEFAULT
+    assert _banktrial._bank_judge(_Reader(3000))(rec, _trial.DEFAULT) == MODEL
     rec = dict(PARTS, value=MODEL)
-    assert td._bank_judge(_Reader(10))(rec, _trial.DEFAULT) == _trial.DEFAULT
+    assert _banktrial._bank_judge(_Reader(10))(rec, _trial.DEFAULT) == _trial.DEFAULT
 
 
 def test_the_reader_and_the_rounds_score_alike():
@@ -180,14 +180,14 @@ def test_the_reader_and_the_rounds_score_alike():
     tr = _trial.trial("t|score", lambda: [_trial.DEFAULT, MODEL])
     tr._sig, tr._setup_rows, tr._calls, tr._lives = (1024, "model"), [{0: 0.0, 1: 0.01}], {}, []
     # a round of 2 jobs on 100 templates whose banks get 10 calls each (life 10 per job)
-    round_cost = td._arm_cost(tr, MODEL, 2 * 0.5e-3, 2, 10.0, 100)
-    assert round_cost == pytest.approx(td._bank_score(0.01, 0.5e-3, 100, 20))
+    round_cost = _banktrial._arm_cost(tr, MODEL, 2 * 0.5e-3, 2, 10.0, 100)
+    assert round_cost == pytest.approx(_banktrial._bank_score(0.01, 0.5e-3, 100, 20))
 
 
 def test_a_record_without_parts_keeps_its_value():
     rec = {"value": MODEL, "median": {_trial.DEFAULT: 1.0, MODEL: 0.5}}
-    assert td._bank_judge(_Reader(10))(rec, _trial.DEFAULT) is None
-    assert td._bank_judge(_Reader(None)) is None                       # no life: values stand
+    assert _banktrial._bank_judge(_Reader(10))(rec, _trial.DEFAULT) is None
+    assert _banktrial._bank_judge(_Reader(None)) is None                       # no life: values stand
 
 
 def test_parts_that_miss_an_offered_arm_reopen_the_trial(monkeypatch, tmp_path):
@@ -195,11 +195,11 @@ def test_parts_that_miss_an_offered_arm_reopen_the_trial(monkeypatch, tmp_path):
     lock replaces the record."""
     rec = {"value": _trial.DEFAULT, "setup": {_trial.DEFAULT: 0.0, MODEL: 0.01},
            "call": {_trial.DEFAULT: 1e-3, MODEL: 0.5e-3}}
-    assert td._bank_judge(_Reader(10))(rec, _trial.DEFAULT) is _trial.REOPEN
+    assert _banktrial._bank_judge(_Reader(10))(rec, _trial.DEFAULT) is _trial.REOPEN
     path = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(path))
     _costfile._store_cost(str(path), "choice|joint|t|re", rec)
-    judge = td._bank_judge(_Reader(10))
+    judge = _banktrial._bank_judge(_Reader(10))
     assert _trial.winner("t|re", judge) is None
     tr = _trial.trial("t|re", lambda: [_trial.DEFAULT, MODEL])
     assert tr.winner is None                                            # not the record's lock
@@ -214,9 +214,9 @@ def test_a_rescored_move_to_an_unrun_pass_reopens_the_first(monkeypatch, tmp_pat
     path = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(path))
     _costfile._store_cost(str(path), "choice|joint|t|mv", dict(PARTS, value=_trial.DEFAULT))
-    assert _trial.winner("t|mv", td._bank_judge(_Reader(10))) == _trial.DEFAULT
+    assert _trial.winner("t|mv", _banktrial._bank_judge(_Reader(10))) == _trial.DEFAULT
     mf.clear_autotune_cache()
-    assert _trial.winner("t|mv", td._bank_judge(_Reader(3000))) is None
+    assert _trial.winner("t|mv", _banktrial._bank_judge(_Reader(3000))) is None
     assert _trial.trial("t|mv", lambda: [_trial.DEFAULT, MODEL]).winner is None
 
 
@@ -226,13 +226,13 @@ def test_a_bank_sampled_after_a_drop_builds_only_the_live_arms_layouts(monkeypat
     bank, rng = _bank_in_trial(10 ** 9, 5.0)
     if len(bank._candidate_sig) < 3:
         pytest.skip("the model offered fewer than three layouts")
-    tr = _trial.trial(td._trial_key(bank), bank._joint_arms)
-    gone = next(a for a in tr.live() if a != _trial.DEFAULT and td._rank_in(bank._candidate_sig, a))
+    tr = _trial.trial(_banktrial._trial_key(bank), bank._joint_arms)
+    gone = next(a for a in tr.live() if a != _trial.DEFAULT and _banktrial._rank_in(bank._candidate_sig, a))
     tr.choice.drop(gone)
     _ticking(monkeypatch)
     TimeDomainFilterBank.filter_series_many([(bank, _data(rng, 1 << 15), {})])
-    assert td._rank_in(bank._candidate_sig, gone) not in bank._arm_setup
-    assert {td._rank_in(bank._candidate_sig, a) for a in tr.live()} <= set(bank._arm_setup)
+    assert _banktrial._rank_in(bank._candidate_sig, gone) not in bank._arm_setup
+    assert {_banktrial._rank_in(bank._candidate_sig, a) for a in tr.live()} <= set(bank._arm_setup)
 
 
 def test_a_first_build_is_predicted_from_the_dearest_first_build_measured():
@@ -243,10 +243,10 @@ def test_a_first_build_is_predicted_from_the_dearest_first_build_measured():
         _first_builds = [0.6]
     class _B:
         _arm_setup = {0: 0.01}
-    assert td._prepare_step(_T(), _B(), 1, [_B()]) == pytest.approx(0.01)
-    assert td._prepare_step(_T(), _B(), 2, [_B()]) == pytest.approx(0.6)
+    assert _banktrial._prepare_step(_T(), _B(), 1, [_B()]) == pytest.approx(0.01)
+    assert _banktrial._prepare_step(_T(), _B(), 2, [_B()]) == pytest.approx(0.6)
     _calibration.MEASURED.append(2.0)
-    assert td._prepare_step(_T(), _B(), 2, [_B()]) == pytest.approx(2.01)
+    assert _banktrial._prepare_step(_T(), _B(), 2, [_B()]) == pytest.approx(2.01)
 
 
 def test_the_stake_is_the_wall_time_of_the_batchs_call(monkeypatch):
@@ -257,9 +257,9 @@ def test_the_stake_is_the_wall_time_of_the_batchs_call(monkeypatch):
     monkeypatch.setattr(time, "perf_counter", _clock(1e-3))
     monkeypatch.setattr(time, "thread_time", lambda: 0.0)
     TimeDomainFilterBank.filter_series_many([(bank, _data(rng, 1 << 15), {})])
-    tr = _trial._TRIALS[td._trial_key(bank)]
+    tr = _trial._TRIALS[_banktrial._trial_key(bank)]
     assert tr._job0_wall > 0
-    assert td._bank_stake(tr, [bank], {id(bank): 1}) == pytest.approx(tr._job0_wall * 10 ** 6)
+    assert _banktrial._bank_stake(tr, [bank], {id(bank): 1}) == pytest.approx(tr._job0_wall * 10 ** 6)
     assert tr.rounds >= 1
 
 
@@ -276,22 +276,22 @@ def test_the_stake_counts_each_banks_calls_two_jobs_a_bank():
     # two banks of 20 calls (10 chunks x 2 channels), each with its 2 jobs of this batch
     # counted in _calls_seen already: 20 calls each still to come, this batch's included
     banks = [_Stub(20, 2), _Stub(20, 2)]
-    assert td._bank_stake(_T(), banks, {id(b): 2 for b in banks}) == pytest.approx(2.0 * 40)
+    assert _banktrial._bank_stake(_T(), banks, {id(b): 2 for b in banks}) == pytest.approx(2.0 * 40)
     # later in the run: 6 calls had before this batch, 14 to come
     banks = [_Stub(20, 8), _Stub(20, 8)]
-    assert td._bank_stake(_T(), banks, {id(b): 2 for b in banks}) == pytest.approx(2.0 * 28)
-    assert td._bank_stake(_T(), [_Stub(20, 2), _Stub(None, 0)], {}) is None
+    assert _banktrial._bank_stake(_T(), banks, {id(b): 2 for b in banks}) == pytest.approx(2.0 * 28)
+    assert _banktrial._bank_stake(_T(), [_Stub(20, 2), _Stub(None, 0)], {}) is None
 
 
 def test_production_wall_per_call_replaces_a_lower_waited_one():
     """The per-call wall is the larger of the waited call's and production's measured one."""
     class _T:
         _job0_wall = 1.0
-    assert td._call_wall(_T(), None) == 1.0
-    td._note_production(None, 30.0, 10)
-    assert td._call_wall(_T(), None) == pytest.approx(3.0)
-    td._note_production(None, -25.0, -5)                # a trial's batch taken back out
-    assert td._call_wall(_T(), None) == pytest.approx(1.0)
+    assert _banktrial._call_wall(_T(), None) == 1.0
+    _banktrial._note_production(None, 30.0, 10)
+    assert _banktrial._call_wall(_T(), None) == pytest.approx(3.0)
+    _banktrial._note_production(None, -25.0, -5)                # a trial's batch taken back out
+    assert _banktrial._call_wall(_T(), None) == pytest.approx(1.0)
 
 
 def _waits(tr):
@@ -308,7 +308,7 @@ def test_a_later_decision_point_with_production_twice_the_waited_call_runs_the_t
     first, rng = _bank_in_trial(2, 1.0)
     data = _data(rng, 1 << 15)
     TimeDomainFilterBank.filter_series_many([(first, data, {})])
-    tr = _trial._TRIALS[td._trial_key(first)]
+    tr = _trial._TRIALS[_banktrial._trial_key(first)]
     assert tr.winner is None and _waits(tr) == 1 and set(first._arm_setup) == {0}
     wall = tr._job0_wall
     life = int(0.75 / wall)                             # 1x: a stake of 0.75 against 1.0
@@ -321,7 +321,7 @@ def test_a_later_decision_point_with_production_twice_the_waited_call_runs_the_t
     assert second._in_trial                             # the trial is still open
     TimeDomainFilterBank.filter_series_many([(second, data, {})])
     assert _waits(tr) == 2 and set(second._arm_setup) == {0}
-    td._note_production(first.device, 2 * wall * 100, 100)     # production: 2x the waited call
+    _banktrial._note_production(first.device, 2 * wall * 100, 100)     # production: 2x the waited call
     third = bank_of_next_search(life)
     TimeDomainFilterBank.filter_series_many([(third, data, {})])
     assert _waits(tr) == 2 and len(third._arm_setup) > 1 and tr.rounds >= 1

@@ -564,7 +564,7 @@ key:
   `_settings.moves`). `default` is the preference.
 - **Instances** resolve an arm to a configuration (`arm_config`), run it (`use_arm`) and
   lock it (`lock_arm`). A `TimeDomainFilterBank` is one (its block-size layouts and its
-  plans' screens; its rounds run in `filter_series_many` through `time_domain._joint_round`),
+  plans' screens; its rounds run in `filter_series_many` through `_banktrial._joint_round`),
   and so is a `HierarchicalFilter` used on its own (its screen; rounds in `run_series`). A
   plan inside a bank is governed by the bank's trial.
 - **The bank's arms** (`TimeDomainFilterBank._joint_arms`): `default` is the bank at its
@@ -573,7 +573,7 @@ key:
   off where the first band has one. Each plan runs its model chain under every arm: the
   gate chain is never an arm.
 - **What a round holds** for an arm is its full cost over the work its instances will do,
-  not its timed call alone (`_trial.run_round`'s `cost`; `time_domain._arm_cost`): the setup
+  not its timed call alone (`_trial.run_round`'s `cost`; `_banktrial._arm_cost`): the setup
   the arm's lock makes a bank pay beyond the cheapest arm's, plus the timed replay times the
   calls each bank gets. A bank's arms differ in setup: a block size's layout and build, the
   model's per-bank pricing, the clustering of the plans' bands at that size and the gate law's
@@ -587,7 +587,7 @@ key:
     every bank. The trial takes, per layout, the median over its sampled banks of each one's
     excess over its cheapest layout per template (`_note_setup`, `_setup_estimate`): a bank
     that paid for what the job shares (the gate law's first draws at a size) does not set it.
-  - *Calls* (`time_domain._life`): a search's leaf bank gets one call per chunk and channel of
+  - *Calls* (`_banktrial._life`): a search's leaf bank gets one call per chunk and channel of
     the run, which `HierarchicalSearch.run` hands it (`_life_calls`) where every chunk is
     searched. A bank used on its own, or under a `windows` callable, counts the calls it has
     had: the trial decides on a bank's first calls and what will follow is not known, so an
@@ -599,17 +599,17 @@ key:
   - The record keeps the parts beside the lock: `setup` (seconds per template, per arm),
     `call` (seconds per call, per arm) and `calls`. A bank's trial key starts `bank-cost|`
     and names the device the bank runs on as the neighbouring records do
-    (`time_domain._device_name`: a GPU by ordinal and name, the CPU with its SIMD target),
+    (`_banktrial._device_name`: a GPU by ordinal and name, the CPU with its SIMD target),
     so banks on different devices sharing a cost file keep different locks. A lock stored
     under the earlier `bank|` key was judged on the calls alone and is not read,
     so a machine runs the trial once more (`tools/migrate_cost_file.py` removes those records).
-- **The stake of a bank's trial** (`time_domain._bank_stake`) is the wall time per bank call
+- **The stake of a bank's trial** (`_banktrial._bank_stake`) is the wall time per bank call
   times the calls each of the trial's banks in the batch still gets in the run, summed over the
   banks; a bank's jobs in a batch are that many of its calls (one per chunk and channel). The
-  wall per call (`time_domain._call_wall`) is the larger of two measurements: one settled,
+  wall per call (`_banktrial._call_wall`) is the larger of two measurements: one settled,
   waited call of the default on every job of the trial's banks in the first batch the trial
   meets (the batch's own call: its results are kept), and production's wall per leaf call in
-  this process so far (`time_domain._PRODUCTION`: each search adds its leaf time and calls
+  this process so far (`_banktrial._PRODUCTION`: each search adds its leaf time and calls
   after its run, less the batches a trial took). The first search has only the first; the
   next search's first batch, where the trial is asked again, has both. The stake does not
   count the single-template follow-ups a caller runs on a bank (how many is not known when the
@@ -619,7 +619,7 @@ key:
   which paid the first-time work at the default's size: gate-law draws, a calibration when one
   was measured) and the bank's own default setup plus the dearest cost calibration this
   process measured (`_calibration.MEASURED`); a later build of a size as the bank's own
-  default setup (`time_domain._prepare_step`). A bank first sampled after an arm was dropped
+  default setup (`_banktrial._prepare_step`). A bank first sampled after an arm was dropped
   builds only the layouts of the live arms. Banks whose life is not known (on their own, or
   under a `windows` callable) have no stake, and their trial runs as before.
   - Measured on dev2 (PyCBC job, 171,828 templates, 64 searches of 10 segments, under load
@@ -630,10 +630,10 @@ key:
     is 0.19-0.77 s against 0.65-1.41 s: the first search waits, one later search whose banks get
     more calls affords one candidate layout on one bank (0.5-1.2 s), and every search after it
     waits again.
-- **A stored bank lock is read at the reader's life** (`time_domain._bank_judge`, the judge of
+- **A stored bank lock is read at the reader's life** (`_banktrial._bank_judge`, the judge of
   `_trial.stored_search`). The record's value was judged at the life of the job that wrote it.
   A bank whose life is known scores the record's parts (`setup`, `call`) with its own templates
-  and calls by the trial's own score (`time_domain._bank_score`, which the rounds use too) and
+  and calls by the trial's own score (`_banktrial._bank_score`, which the rounds use too) and
   its paired rule over that one row: an arm other than the pass's base wins only when cheaper
   by more than the tie.
   - A record without parts, or with parts of fewer than two arms, keeps its value.
@@ -678,9 +678,9 @@ print, its default and its scope:
 
 `_settings.setting` answers a batch dimension: the arm a running trial plays, else the lock
 of a device set holding the device, else the default. The GPU device trials that decide
-them (`gpu-single`, `gpu-kernels`; `time_domain._gpu_trials`) use the same
+them (`gpu-single`, `gpu-kernels`; `_banktrial._gpu_trials`) use the same
 paired `Choice` and coordinate passes (`_trial.current_pass`). The single-template side
-(`single-device`, `time_domain._single_choice`) is one paired `Choice` between two
+(`single-device`, `_banktrial._single_choice`) is one paired `Choice` between two
 candidates, the default and the CPU, with confirmation.
 
 ### What `MF_COST_FILE` holds

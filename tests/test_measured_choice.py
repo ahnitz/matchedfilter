@@ -18,13 +18,13 @@ def _test_kinds(monkeypatch):
 
 
 def _single_contest(monkeypatch, tmp_path, cost, calls=40):
-    """Play the GPU-or-CPU choice of single-template calls (TimeDomainFilterBank._single_choice,
+    """Play the GPU-or-CPU choice of single-template calls (_banktrial._single_choice,
     paired: Choice.play) on a fake bank with a deterministic clock, cost(side, i) seconds for
     a side's i-th run; returns the shape's state."""
     import time
     from types import SimpleNamespace
     from matchedfilter import device as _device
-    from matchedfilter import time_domain as td
+    from matchedfilter import _banktrial, time_domain as td
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     monkeypatch.setenv("MF_AUTOTUNE", "1")
     monkeypatch.delenv("MF_SINGLE_DEVICE", raising=False)
@@ -36,11 +36,11 @@ def _single_contest(monkeypatch, tmp_path, cost, calls=40):
     monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
 
     def run(label):
-        side = td._side_of(label)
+        side = _banktrial._side_of(label)
         clock[0] += cost(side, k[side])
         k[side] += 1
         return side
-    ch = td._single_choice(bank.device, g.n, 24)
+    ch = _banktrial._single_choice(bank.device, g.n, 24)
     ran = set()
     for _ in range(calls):
         if ch.winner is not None:
@@ -81,7 +81,7 @@ def test_single_template_play_times_each_sides_first_run(monkeypatch, tmp_path):
     import numpy as np
     from matchedfilter import _choice
     from matchedfilter import device as _device
-    from matchedfilter import time_domain as td
+    from matchedfilter import _banktrial, time_domain as td
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     monkeypatch.setenv("MF_AUTOTUNE", "1")
     monkeypatch.delenv("MF_SINGLE_DEVICE", raising=False)
@@ -107,7 +107,7 @@ def test_single_template_play_times_each_sides_first_run(monkeypatch, tmp_path):
             return side
 
     bank = Bank()
-    ch = td._single_choice(bank.device, g.n, 24)
+    ch = _banktrial._single_choice(bank.device, g.n, 24)
     for t in range(60):
         if ch.winner is not None:
             break

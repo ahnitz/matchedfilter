@@ -1,5 +1,5 @@
 """Joint trials (_trial): block sizes, chains and the Q15 screen decided together by paired
-rounds of complete configurations, for banks (time_domain._joint_round) and for plans used on
+rounds of complete configurations, for banks (_banktrial._joint_round) and for plans used on
 their own (HierarchicalFilter.run_series)."""
 import time
 
@@ -8,6 +8,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import TimeDomainFilterBank, _choice, _costfile, _settings, _trial
+from matchedfilter import _banktrial
 from matchedfilter import time_domain as td
 
 
@@ -357,7 +358,7 @@ def test_a_banks_trial_runs_without_a_cost_file_switches_exactly_and_locks(monke
         if not bank._in_trial:
             break
     assert not bank._in_trial and bank._layouts is None                # locked, the rest freed
-    w = _trial.winner(td._trial_key(bank))
+    w = _trial.winner(_banktrial._trial_key(bank))
     assert w is not None and bank._bank_arm == w
     later, _ = _inspiral_bank()
     assert later._layouts is None and not later._in_trial              # only the winner built
@@ -370,7 +371,7 @@ def test_a_bank_adopts_a_persisted_lock_without_pricing(monkeypatch, tmp_path):
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     bank, _ = _inspiral_bank()
     assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
-    key = td._trial_key(bank)
+    key = _banktrial._trial_key(bank)
     smallest = bank._trial_cands[0]
     for k in ("choice|joint|" + key, "choice|joint|%s|q15=0" % key):          # a finished search
         _costfile._store_cost(str(tmp_path / "costs.json"), k, {"value": "q15=0"})
@@ -380,7 +381,7 @@ def test_a_bank_adopts_a_persisted_lock_without_pricing(monkeypatch, tmp_path):
     orig = _calibration.price_block_sizes
     monkeypatch.setattr(_calibration, "price_block_sizes", lambda *a, **k: priced.append(1) or orig(*a, **k))
     again, rng = _inspiral_bank()
-    assert td._trial_key(again) == key
+    assert _banktrial._trial_key(again) == key
     assert again._layouts is None and not again._in_trial and not priced
     assert {n for _, n in again.chosen_layout} == {smallest}
     TimeDomainFilterBank.filter_series_many([(again, _data(rng, 1 << 15), {})])
@@ -392,7 +393,7 @@ def test_a_banks_size_lock_builds_that_size():
     if len(bank._trial_cands) < 3:
         pytest.skip("one single size only")
     other = bank._trial_cands[1]
-    tr = _trial.trial(td._trial_key(bank), bank._joint_arms)
+    tr = _trial.trial(_banktrial._trial_key(bank), bank._joint_arms)
     tr.choice.lock(_settings.arm("n", other))
     tr.choice.lock(tr.base)                               # the pass around it keeps it
     assert tr.winner == _settings.arm("n", other)
@@ -473,14 +474,14 @@ def test_a_plan_runs_its_model_chain_whatever_the_arm():
 
 def _settle_run(times, builds):
     """_settle over replays taking times[i] and building builds[i] recordings."""
-    from matchedfilter import time_domain
+    from matchedfilter import _banktrial
     now, made, i = [0.0], [0], [0]
 
     def replay():
         now[0] += times[i[0]]
         made[0] += builds[i[0]]
         i[0] += 1
-    return time_domain._settle(replay, lambda: made[0], clock=lambda: now[0])
+    return _banktrial._settle(replay, lambda: made[0], clock=lambda: now[0])
 
 
 def test_a_gpu_batch_settles_to_a_steady_time_not_only_to_no_builds():
@@ -496,9 +497,9 @@ def test_a_gpu_batch_settles_to_a_steady_time_not_only_to_no_builds():
     # a replay within the tolerance that built something is not steady state
     assert _settle_run([5.0, 5.0, 5.0], [0, 1, 0]) == 3
     # never steady: bounded
-    from matchedfilter import time_domain
-    assert _settle_run([10.0, 5.0, 10.0, 5.0, 10.0, 5.0], [0] * 6) == time_domain._SETTLE_REPLAYS
-    assert time_domain._SETTLE_TOL == pytest.approx(0.025)
+    from matchedfilter import _banktrial
+    assert _settle_run([10.0, 5.0, 10.0, 5.0, 10.0, 5.0], [0] * 6) == _banktrial._SETTLE_REPLAYS
+    assert _banktrial._SETTLE_TOL == pytest.approx(0.025)
 
 
 def test_get_autotune_state_does_not_deadlock_on_single_arm_trial():
@@ -555,12 +556,12 @@ def test_unsampled_banks_defer_non_default_layouts_and_pricing(monkeypatch):
     TimeDomainFilterBank.filter_series_many([(b, data, {}) for b in banks])
     materialized = sum(1 for b in banks if b._layouts is not None and all(s is not None for s in b._layouts))
     unmaterialized = sum(1 for b in banks if b._layouts is not None and any(s is None for s in b._layouts))
-    assert materialized <= td._ROUND_BANKS
-    assert unmaterialized >= len(banks) - td._ROUND_BANKS
+    assert materialized <= _banktrial._ROUND_BANKS
+    assert unmaterialized >= len(banks) - _banktrial._ROUND_BANKS
     # The round's banks built all their candidate layouts up front (_prepare_arms), the rest
     # none: a bank prices only in its first round, never in a later pass of the trial.
     prepared = [b for b in banks if b._arms_ready]
-    assert len(prepared) == td._ROUND_BANKS
+    assert len(prepared) == _banktrial._ROUND_BANKS
     assert all(_holds_live_layouts(b) for b in prepared)
 
 
@@ -570,7 +571,7 @@ def _holds_live_layouts(bank):
     dropped arms may or may not be there); a locked bank holds none."""
     if bank._layouts is None:
         return True
-    tr = _trial.trial(td._trial_key(bank), bank._joint_arms)
+    tr = _trial.trial(_banktrial._trial_key(bank), bank._joint_arms)
     return all(bank._layouts[bank._arm_rank(a)] is not None for a in tr.live())
 
 
@@ -589,15 +590,15 @@ def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
     assert getattr(banks[0], "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
 
     data = _data(banks_and_rngs[0][1], 1 << 15)
-    warmup_rounds = td._TRIAL_SAMPLE_BANKS // td._ROUND_BANKS
+    warmup_rounds = _banktrial._TRIAL_SAMPLE_BANKS // _banktrial._ROUND_BANKS
     for _ in range(warmup_rounds):
         if all(not b._in_trial for b in banks):
             break
         TimeDomainFilterBank.filter_series_many([(b, data, {}) for b in banks])
     calls_after_cohort_warmup = len(priced_calls)
     ever_sampled = sum(1 for b in banks if b._layouts is None or b._arms_ready)
-    if _trial.winner(td._trial_key(banks[0])) is None:        # the trial is still open
-        assert ever_sampled <= td._TRIAL_SAMPLE_BANKS
+    if _trial.winner(_banktrial._trial_key(banks[0])) is None:        # the trial is still open
+        assert ever_sampled <= _banktrial._TRIAL_SAMPLE_BANKS
         # A sampled bank built every candidate layout in its first round (_prepare_arms): what
         # keeps later rounds from pricing, whichever configurations the trial's passes reach.
         # It holds the layout of every arm still live; a dropped arm's is freed at once.
@@ -630,7 +631,7 @@ def test_lazy_non_default_arm_lock_matches_direct_build():
     assert bank._layouts is None
     assert {n for _, n in bank.chosen_layout} == {other}
 
-    tr = _trial.trial(td._trial_key(bank), bank._joint_arms)
+    tr = _trial.trial(_banktrial._trial_key(bank), bank._joint_arms)
     tr.choice.lock(arm)
     tr.choice.lock(tr.base)
     direct, _ = _inspiral_bank(seed=42)
@@ -656,13 +657,13 @@ def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(mon
     bank, rng = _inspiral_bank()
     assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     other = next(a for a in bank._joint_arms() if a.startswith("n="))
-    real = td._arm_cost
+    real = _banktrial._arm_cost
 
     def cost(tr, label, seconds, calls, life, templates):
         real(tr, label, seconds, calls, life, templates)        # keeps the record of the call
         return 0.4 if label == other else 1.0                    # the other size always wins
 
-    monkeypatch.setattr(td, "_arm_cost", cost)
+    monkeypatch.setattr(_banktrial, "_arm_cost", cost)
     data = _data(rng)
     sizes = set()
     for _ in range(_calls_to_lock(bank)):
@@ -676,7 +677,7 @@ def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(mon
         sizes.update(out.block_lengths.tolist())
         if not was_in_trial:
             break
-    assert not bank._in_trial and _trial.winner(td._trial_key(bank)) == other
+    assert not bank._in_trial and _trial.winner(_banktrial._trial_key(bank)) == other
     assert len(sizes) > 1                                        # the block size did change
 
 
@@ -706,13 +707,13 @@ def test_a_size_dropped_in_one_pass_is_built_again_when_a_later_pass_offers_it(m
     screen = next((a for a in bank._joint_arms() if a.startswith("q15=")), None)
     if screen is None:
         pytest.skip("no screen arm on this device")
-    real = td._arm_cost
+    real = _banktrial._arm_cost
 
     def cost(tr, label, seconds, calls, life, templates):
         real(tr, label, seconds, calls, life, templates)
         return 0.4 if label == screen else 1.0              # the screen arm wins; sizes lose
 
-    monkeypatch.setattr(td, "_arm_cost", cost)
+    monkeypatch.setattr(_banktrial, "_arm_cost", cost)
     data = _data(rng)
     released = False
     for _ in range(_calls_to_lock(bank) + 1):
@@ -721,7 +722,7 @@ def test_a_size_dropped_in_one_pass_is_built_again_when_a_later_pass_offers_it(m
         if not bank._in_trial:
             break
     assert released                                          # a dropped size's layout was freed
-    assert not bank._in_trial and _trial.winner(td._trial_key(bank)) == screen
+    assert not bank._in_trial and _trial.winner(_banktrial._trial_key(bank)) == screen
 
 
 def test_a_candidate_layout_that_fails_to_build_leaves_the_bank_filtering_as_before(monkeypatch, affordable):
@@ -801,7 +802,7 @@ def test_whichever_arm_wins_every_call_gives_the_loud_peaks_of_a_bank_without_a_
     probe, _ = _inspiral_bank()
     arms = [a for a in probe._joint_arms() if a != _trial.DEFAULT]
     assert len(arms) >= 2
-    real = td._arm_cost
+    real = _banktrial._arm_cost
     for winner in arms:
         mf.clear_autotune_cache()
 
@@ -809,11 +810,11 @@ def test_whichever_arm_wins_every_call_gives_the_loud_peaks_of_a_bank_without_a_
             real(tr, label, seconds, calls, life, templates)      # keeps the record of the call
             return 0.4 if label == winner else 1.0
 
-        monkeypatch.setattr(td, "_arm_cost", cost)
+        monkeypatch.setattr(_banktrial, "_arm_cost", cost)
         bank, _ = _inspiral_bank()
         for call in range(_calls_to_lock(bank) + 2):
             got = _loud(TimeDomainFilterBank.filter_series_many([(bank, data, {})])[0])
             assert got[0] == want[0], (winner, call)
             np.testing.assert_allclose(got[1], want[1], rtol=1e-4, err_msg="%s call %d" % (winner, call))
         assert not bank._in_trial
-        assert _trial.winner(td._trial_key(bank)).split(",")[0] == winner.split(",")[0]
+        assert _trial.winner(_banktrial._trial_key(bank)).split(",")[0] == winner.split(",")[0]

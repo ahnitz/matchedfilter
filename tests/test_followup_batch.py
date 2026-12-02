@@ -131,7 +131,7 @@ def test_device_followups_read_a_real_series_in_place(device, layout, monkeypatc
 @pytest.mark.parametrize("device", _device_followup_backends() or ["none"])
 def test_batched_follow_ups_choose_their_device_by_batch(device, monkeypatch, tmp_path):
     """With autotuning, where a batch's single-template jobs run is a dimension of the device
-    trial (time_domain._gpu_batch), played on the batches: both the device (batched
+    trial (_banktrial._gpu_batch), played on the batches: both the device (batched
     follow-ups) and per-call CPU plans run the first batches, and one is kept. The per-call
     choice times a lone call, which a batch never makes, and consulted a shape it never
     recorded, so it once kept every batch off the device."""

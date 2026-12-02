@@ -199,8 +199,8 @@ def prepare(file, args, mf, td, np, seed_path, seed):
         raise RuntimeError("fixed scientific chain/block was not preserved")
     ep = p._execution_plan()                       # resolve thresholds BEFORE flags
     baseline = "q15" if p._q15 else "float"
-    from matchedfilter import _trial, time_domain as _td
-    lock = _trial.winner(_td._trial_key(bank))
+    from matchedfilter import _banktrial, _trial
+    lock = _trial.winner(_banktrial._trial_key(bank))
     if lock is None or bool(p.arm_config(lock)[1]) != bool(p._q15):
         raise RuntimeError("baseline Q15 choice is not a settled seeded lock")
     thresholds = tuple(ep.thresholds())
@@ -469,7 +469,8 @@ def main():
         import matchedfilter as mf
         from matchedfilter import _core, time_domain as td
         sources = ["tools/real_probe_study.py", "python/matchedfilter/__init__.py",
-                   "python/matchedfilter/time_domain.py", "python/matchedfilter/gatechain.py",
+                   "python/matchedfilter/time_domain.py", "python/matchedfilter/_banktrial.py",
+                   "python/matchedfilter/gatechain.py",
                    "python/matchedfilter/_core.c", "src/hmf.c", "src/q15-inl.h"]
         report = dict(
             study="fixed-science CPU real-input execution probe", status="running",

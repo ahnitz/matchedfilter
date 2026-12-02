@@ -211,7 +211,7 @@ class Choice:
     with many candidates one passes the rule on noise more often than one does. `kind` is
     the choice's kind in the registry (choice() passes it). With `fresh`, a lock on file is
     not taken as the answer (the caller found that the record does not decide for this
-    process: time_domain._bank_lock); the contest runs, and its lock replaces the record."""
+    process: _banktrial._bank_lock); the contest runs, and its lock replaces the record."""
 
     def __init__(self, candidates: Sequence[Hashable] = (), store_key: Optional[str] = None,
                  what: Optional[str] = None, minimum: Optional[int] = None,
@@ -347,7 +347,7 @@ class Choice:
           stake     the best measurement the process has of the seconds the preference will
                     spend over the known life on the work the decision governs: its wall time
                     per call (host and device time, whichever an arm could save) times the
-                    calls still to come (time_domain._bank_stake). Not an unconditional upper
+                    calls still to come (_banktrial._bank_stake). Not an unconditional upper
                     bound: a first decision can only use the trial's own waited call, which on
                     a device with many jobs in flight reads below what production pays (1.5-1.6x
                     on an RTX 6000); later decisions take production's own measured wall per
