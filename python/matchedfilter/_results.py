@@ -178,7 +178,20 @@ class _PeaksJob(_Deferred):
                 self.batch.collect()
             else:
                 _assemble_jobs([self])
+        if isinstance(self._value, _LostPeaks):
+            raise RuntimeError("the peaks of this call are lost: their assembly failed (%r)"
+                               % (self._value.error,)) from self._value.error
         return self._value
+
+
+class _LostPeaks:
+    """The value of a job whose assembly failed: its parts are read once, so its peaks
+    cannot be assembled again, and asking for them again raises instead of answering
+    with nothing."""
+    __slots__ = ("error",)
+
+    def __init__(self, error):
+        self.error = error
 
 
 class _PeaksBatch:
@@ -200,7 +213,12 @@ class _PeaksBatch:
 def _assemble_jobs(jobs):
     """Assemble jobs (_PeaksJob) in one extension call: each job's FilterResults, slices of one
     arena (the empty result for a job without peaks), becomes its value. Returns nothing."""
-    offsets, *columns = _core.assemble_peaks([job.spec() for job in jobs])
+    try:
+        offsets, *columns = _core.assemble_peaks([job.spec() for job in jobs])
+    except BaseException as error:
+        for job in jobs:
+            job._value, job._done = _LostPeaks(error), True
+        raise
     offsets = np.frombuffer(offsets, np.int64)
     columns = [np.frombuffer(c, d) for c, d in zip(columns, _ARENA_DTYPES)]
     for k, job in enumerate(jobs):
