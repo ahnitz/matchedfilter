@@ -188,6 +188,34 @@ def test_a_bank_holds_a_calibration_per_profile():
         assert g.plan.profiles == (None, "b")                # the first profile is the plans' unnamed one
 
 
+def test_a_profile_named_none_after_a_named_one_keeps_its_own_calibration():
+    """A bank whose first profile has a name, then given a reference under the name None:
+    each of the two filters with its own reference's chain and thresholds. (The plans keep
+    the bank's first profile where an unnamed one goes, so the second took the first's
+    place: the named profile then ran the other's calibration, silently.)"""
+    n, taps, counts, spec, series, layout, ref, window = _bank(nblocks=8)
+    ref_a, ref_b = _two_references(ref, n)
+    opts = dict(engine="hier", threshold=6.0, false_dismissal=1e-2, fft_lengths=[n], binsize=n)
+
+    def calibration(bank, name):
+        bank.use_profile(name)
+        resolved = [g.plan._resolve() for g in bank._groups]
+        return [(tuple(r.chain), tuple(np.round(r.thresholds, 4))) for r in resolved]
+
+    want = {}
+    for name, reference in (("H1", ref_a), (None, ref_b)):
+        alone = TimeDomainFilterBank(taps, tap_counts=counts, **opts)
+        alone.set_reference(reference, profile=name)
+        want[name] = calibration(alone, name)
+    assert want["H1"] != want[None], "the two references calibrate alike: no test"
+    bank = TimeDomainFilterBank(taps, tap_counts=counts, **opts)
+    bank.set_reference(ref_a, profile="H1")
+    bank.set_reference(ref_b, profile=None)
+    assert bank.profiles == ("H1", None)
+    for name in ("H1", None, "H1"):
+        assert calibration(bank, name) == want[name]
+
+
 @pytest.mark.parametrize("fill", [0.0, np.nan])
 def test_a_reference_with_no_power_is_refused_by_name(fill):
     """A detector with no data in a stretch gives a noise spectrum that is nowhere positive

@@ -719,6 +719,10 @@ def _max_tiers(device) -> int:
 #: "the profile in use": the default of the calls that take a profile (None is a profile's name).
 _SAME_PROFILE = object()
 
+#: The name the plans of a bank hold its profile named None under, when that is not the bank's
+#: first profile (TimeDomainFilterBank._plan_profile).
+_UNNAMED_PROFILE = "<profile None>"
+
 #: The configurations each device set's trials have settled (Choice.play's `ran`).
 _GPU_RAN = {}
 #: The kernel slots each batch composition (devices, banks, follow-ups or not) consulted the
@@ -2044,8 +2048,11 @@ class TimeDomainFilterBank:
     # their grouping into block sizes and the compiled plans' template storage are the
     # bank's, once (HierarchicalFilter.use_profile).
     def _plan_profile(self, profile):
-        """The name a plan holds `profile` under: None for the bank's first."""
-        return None if profile == self.__dict__.get("_first_profile") else profile
+        """The name a plan holds `profile` under: None for the bank's first, and for a profile
+        named None that is not the first a name of its own (it would share the first's)."""
+        if profile == self.__dict__.get("_first_profile"):
+            return None
+        return _UNNAMED_PROFILE if profile is None else profile
 
     def _sync_plans(self):
         """Every built plan of the layout in use on the bank's profile."""
