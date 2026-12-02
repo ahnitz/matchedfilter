@@ -202,7 +202,7 @@ def clear_autotune_cache():
     and the device trials of GPU batches (fusion, follow-ups, interleave), and the CPU forward,
     Q15 tier-0 and direct-refine prices.
     The next use starts afresh from MF_COST_FILE. Machine state is kept: cost models
-    (gatechain._COSTS), correlation prices and the kernel choices a GPU device holds."""
+    (_costmodel._COSTS), correlation prices and the kernel choices a GPU device holds."""
     with _AUTOTUNE_LOCK:
         _chains._CHAIN_CHOICE.clear()
         _chains._Q15_MODEL.clear()

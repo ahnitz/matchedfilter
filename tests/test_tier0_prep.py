@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from matchedfilter import _core, _screeners
-from matchedfilter.gatechain import _band_slice, _norm_profile
+from matchedfilter._gatedraws import _band_slice, _norm_profile
 
 
 def _numpy_band(H, power, n, band, k0):

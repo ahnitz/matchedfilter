@@ -13,8 +13,7 @@ import warnings
 
 import pytest
 
-from matchedfilter import gatechain
-from matchedfilter import _costfile
+from matchedfilter import _costfile, _costmodel
 
 
 @pytest.fixture
@@ -59,21 +58,21 @@ def test_an_update_returns_the_record_now_on_file(cost):
 
 
 def test_the_first_valid_record_stands(cost):
-    first = gatechain._store_first(str(cost), "price", {"v": 1}, lambda r: "v" in r)
-    second = gatechain._store_first(str(cost), "price", {"v": 2}, lambda r: "v" in r)
+    first = _costfile._store_first(str(cost), "price", {"v": 1}, lambda r: "v" in r)
+    second = _costfile._store_first(str(cost), "price", {"v": 2}, lambda r: "v" in r)
     assert first == second == {"v": 1}
     cost.write_text(json.dumps({"price": {"broken": True}}))      # not valid: replaced
-    assert gatechain._store_first(str(cost), "price", {"v": 3}, lambda r: "v" in r) == {"v": 3}
+    assert _costfile._store_first(str(cost), "price", {"v": 3}, lambda r: "v" in r) == {"v": 3}
 
 
 def test_a_stored_record_that_is_not_a_cost_model_is_recalibrated(cost):
-    good = gatechain.CostModel(256, {64: 1.0}, {64: [(0.01, 2.0), (0.1, 2.5)]},
-                               [(0.01, 3.0), (0.1, 3.5)], block=1.0).to_dict()
+    good = _costmodel.CostModel(256, {64: 1.0}, {64: [(0.01, 2.0), (0.1, 2.5)]},
+                                [(0.01, 3.0), (0.1, 3.5)], block=1.0).to_dict()
     cost.write_text(json.dumps({"good": good, "bad": {"n": 256}}))
-    assert gatechain._stored_cost_model(str(cost), "good").to_dict() == good
+    assert _costmodel._stored_cost_model(str(cost), "good").to_dict() == good
     with pytest.warns(RuntimeWarning, match="not a cost model"):
-        assert gatechain._stored_cost_model(str(cost), "bad") is None
-    assert gatechain._stored_cost_model(str(cost), "absent") is None
+        assert _costmodel._stored_cost_model(str(cost), "bad") is None
+    assert _costmodel._stored_cost_model(str(cost), "absent") is None
 
 
 def test_legacy_trial_records_are_reported_once(cost):

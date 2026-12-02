@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import matchedfilter as mf
-from matchedfilter import _calibration, _core, gatechain
+from matchedfilter import _calibration, _core, _costmodel
 
 
 @pytest.fixture(params=mf.targets())
@@ -745,9 +745,9 @@ def test_gate16_sparse_later_tiers_and_calibration_key(monkeypatch):
     sparse later-tier gate16 execution when available on ARM64."""
     # Check calibration key separation when cpu_gate_kind() == "f16".
     sentinel = object()
-    key = (1024, gatechain._CAL_TEMPLATES, _core.series_group(1024, 32), 32, 3, 0, "g16s")
-    monkeypatch.setattr(gatechain, "cpu_gate_kind", lambda: "f16")
-    monkeypatch.setitem(gatechain._COSTS, key, sentinel)
+    key = (1024, _costmodel._CAL_TEMPLATES, _core.series_group(1024, 32), 32, 3, 0, "g16s")
+    monkeypatch.setattr(_costmodel, "cpu_gate_kind", lambda: "f16")
+    monkeypatch.setitem(_costmodel._COSTS, key, sentinel)
     assert _calibration.calibrate_costs(1024, 64, blocks=32, reps=3, seed=0, group=32) is sentinel
     monkeypatch.undo()
 

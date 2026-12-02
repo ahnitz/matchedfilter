@@ -36,9 +36,8 @@ import numpy as np
 
 from ._gpuhost import (MAX_BINS, ROWWIN_ON, band_windows, bin_shift,
                        coarse_span, hier_tiers, hier_window, split_bins)
-from .gatechain import band_forward_wanted
 from ._shared import pack_half2, shared_view
-from . import gatechain
+from . import _choice, _costmodel
 from ._results import _SparsePeaks
 from . import _core
 from ._coarse import coarse_launch, forced_layout, shortlist, layout_label, screen, tile_offer
@@ -253,7 +252,7 @@ class HierOps:
             return pair
         memo = holder.__dict__.setdefault("screens", {})
         device = self.props.name
-        kid = gatechain.gpu_kernel_id(self.props.artifact_family)
+        kid = _costmodel.gpu_kernel_id(self.props.artifact_family)
         if what == "coarse":
             pair = shortlist(memo, "coarse", device, band, self._x_coarse_candidates(band),
                              lambda c: self._layout_label(band, c), kid,
@@ -477,7 +476,7 @@ class HierOps:
         def tiles(times):
             # Tiled layouts at every untiled (subgroup, ppg) timed within the tie window of the
             # fastest (_coarse.tile_offer), and wherever no untiled sibling was timed.
-            return tile_offer(cands, times, gatechain.TIE)
+            return tile_offer(cands, times, _choice.TIE)
         try:
             untiled = [c for c in cands if c[2] == 1]
             out = screen([untiled or cands] + ([tiles] if untiled and len(untiled) < len(cands)
@@ -630,7 +629,7 @@ class HierOps:
         reach_for_feed = (0.0 if (want_direct and forced_feed is None)
                           else (None if refine_reach is None
                                 else min(max(float(refine_reach), 0.0), 1.0)))
-        banded = band_forward_wanted(n, top, reach_for_feed, forced=forced_feed)
+        banded = _costmodel.band_forward_wanted(n, top, reach_for_feed, forced=forced_feed)
         tier0_ok = tier0_fp16 and self._shipped("fwd_tier0", n)
         bands_ok = self.inplace_feed and (not shifted or len(tiers) == 1)
         if data_view is not None and (tier0_ok or bands_ok) and banded:

@@ -104,10 +104,10 @@ def test_two_processes_sharing_a_cost_file_agree(device, tmp_path):
     assert second == third                      # reproducible from the file on
     assert second["layout"] == first["layout"] and second["chains"] == first["chains"]
     # Every GPU kernel choice on file is keyed by the kernels it timed (gpu_kernel_id).
-    from matchedfilter import gatechain
+    from matchedfilter import _costmodel
     gpu_keys = [k for k in json.loads(cost.read_text())
                 if k.startswith(("choice|vk-", "choice|cuda-coarse", "choice|mtl-coarse"))]
     for key in gpu_keys:
         backend = ("cuda" if key.startswith("choice|cuda-") else
                    "metal" if key.startswith("choice|mtl-") else "vulkan")
-        assert key.endswith("|k" + gatechain.gpu_kernel_id(backend)), key
+        assert key.endswith("|k" + _costmodel.gpu_kernel_id(backend)), key

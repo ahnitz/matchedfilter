@@ -2,7 +2,7 @@
 the file prices alike. One helper (price_once) holds the rule: this process's memo, else the
 record on file, else measure and store first-writer-wins (a valid record another process
 stored first is the one used)."""
-from . import _core, _costfile, gatechain
+from . import _core, _costfile, _costmodel
 
 
 def price_once(memo, mkey, file_key, measure, read):
@@ -38,7 +38,7 @@ def _direct_lagtap(real_series=False, complex_taps=False):
     rs, ct = bool(real_series), bool(complex_taps)
     mode = "|%d%d" % (rs, ct) if (rs or ct) else ""
     key = "direct-lagtap|%s|%s%s" % (_core.backend(),
-                                     gatechain.cpu_gate_kind(), mode)
+                                     _costmodel.cpu_gate_kind(), mode)
 
     def measure():
         v = float(_core.price_direct(rs, ct) if (rs or ct) else _core.price_direct())
@@ -62,7 +62,7 @@ def _direct_pair_prices(n, plan, real_series=False, complex_taps=False):
     rs, ct = bool(real_series), bool(complex_taps)
     mode = "|%d%d" % (rs, ct) if (rs or ct) else ""
     key = "direct-pair|%d|%s|%s%s" % (int(n), _core.backend(),
-                                      gatechain.cpu_gate_kind(), mode)
+                                      _costmodel.cpu_gate_kind(), mode)
 
     def measure():
         got = plan.price_direct_pair()
@@ -89,7 +89,7 @@ def _gpu_direct_ratio(n, ctx, real_series=False, complex_taps=False):
     rs, ct = bool(real_series), bool(complex_taps)
     mode = "|%d%d" % (rs, ct) if (rs or ct) else ""
     dev = (ctx.props.name or "gpu").strip()
-    kid = gatechain.gpu_kernel_id(ctx.props.artifact_family)
+    kid = _costmodel.gpu_kernel_id(ctx.props.artifact_family)
     key = "gpu-direct-ratio|%d|%s|%s%s" % (int(n), dev, kid, mode)
 
     def measure():

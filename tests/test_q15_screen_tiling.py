@@ -10,7 +10,7 @@ from spectral_profiles import binomtest
 
 import matchedfilter as mf
 from matchedfilter import _screeners
-from matchedfilter import _core, gatechain
+from matchedfilter import _core, _costmodel, gatechain
 from matchedfilter.time_domain import TimeDomainFilterBank
 
 
@@ -64,7 +64,7 @@ def test_l2_bytes_and_layout_batch_target_cache_scaling(monkeypatch):
     l2 = int(_core.l2_bytes())
     assert l2 >= 0
     monkeypatch.delenv("MF_DGROUP", raising=False)
-    def_g1024 = gatechain.default_series_group(1024)
+    def_g1024 = _costmodel.default_series_group(1024)
     assert _core.series_group(1024, def_g1024) == (64 if l2 >= 1024 * 1024 else 32)
     bt_2048 = _layout._batch_target(2048, None)
     bt_1024 = _layout._batch_target(1024, None)

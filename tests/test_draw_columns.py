@@ -8,7 +8,7 @@ from collections import OrderedDict
 import numpy as np
 import pytest
 
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 
 DATA = pathlib.Path(__file__).parent / "data"
@@ -237,7 +237,7 @@ def test_windows_and_chains_add_almost_nothing_to_what_is_held(empty_model):
     p = _profile()
     bands = gd.usable_bands(p, N)
     rec = json.loads((DATA / "cost_model_2048_zen5.json").read_text())
-    cost = gc.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
+    cost = _costmodel.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
     fd = 1e-3
     gc.choose_chain(p, N, SNR, fd, cost=cost, window=WINDOWS[0])
     (C, F), (fat, cat) = _draws(p, bands, fd=fd)

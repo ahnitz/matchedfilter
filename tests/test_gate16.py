@@ -77,8 +77,8 @@ def test_fp16_gate_reports_its_own_statistic_and_keeps_the_fp32_results(monkeypa
 
 
 def test_fp16_gate_switch_is_reported_to_the_cost_cache(monkeypatch):
-    from matchedfilter import gatechain
+    from matchedfilter import _costmodel
     monkeypatch.setenv("MF_GATE16", "0")
-    assert gatechain.cpu_gate_kind() == "f32"
+    assert _costmodel.cpu_gate_kind() == "f32"
     monkeypatch.delenv("MF_GATE16")
-    assert gatechain.cpu_gate_kind() == "f16"
+    assert _costmodel.cpu_gate_kind() == "f16"

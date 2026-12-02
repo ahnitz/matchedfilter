@@ -262,7 +262,7 @@ def _corr_group_measure(cands, rows, taps, device):
     once in turn; device time where the call's submissions recorded one, else the host time
     of the waited call."""
     from . import CorrelationFilter
-    from . import gatechain
+    from . import _costmodel
     length = _GROUP_PRICE_SPAN + max(cands)
     runs = {}
     for n in cands:
@@ -288,7 +288,7 @@ def _corr_group_measure(cands, rows, taps, device):
             call()
             host = time.perf_counter() - t0
             log = ctx.timings()
-            dev_s = gatechain._run_ms(log[first:]) * 1e-3
+            dev_s = _costmodel._run_ms(log[first:]) * 1e-3
             del log[first:]
         finally:
             ctx._timing = was

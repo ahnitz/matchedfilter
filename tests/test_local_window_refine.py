@@ -6,7 +6,7 @@ its own: under the sanitizers the two together outran a shard's time (Nightly,
 import numpy as np
 import pytest
 
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 from matchedfilter import gatemodel as gm
 
@@ -65,7 +65,7 @@ def test_a_plan_with_a_direct_refine_keeps_the_budget_on_the_real_window(empty_m
     bands = gd.usable_bands(p, n)
     window = _production(n)
     rec = json.loads((DATA / "cost_model_2048_zen5.json").read_text())
-    direct = gc.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
+    direct = _costmodel.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
     ndet = 4 * gd.model_draws(fd)[0]
     (C, F), (fat, cat) = gd.signal_draws(p, n, bands, snr, ndet, seed=CHECK_SEED, window=window, lags_too=True)
     det = F[:, 0] >= snr

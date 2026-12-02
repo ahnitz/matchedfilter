@@ -17,7 +17,7 @@ import time
 
 import numpy as np
 
-from . import _config, _core, _gputime, _kernels, _settings, _vulkan, gatechain
+from . import _config, _core, _costfile, _costmodel, _gputime, _kernels, _settings, _vulkan
 from ._shared import BUFFER_SERIALS, empty_shared
 from ._gpuhost import (BufferPool, carray, MappedBuffer, Section, address,
                        hier_peaks_grouped)
@@ -1286,8 +1286,8 @@ class Context(KernelRoles, Executor, InputUploads):
         """Whether this device needs accurate trig: a forward transform with its native
         sin/cos, against NumPy's, once per device and process (MF_COST_FILE keeps it). The
         pipelines built for the probe are dropped when the answer is yes."""
-        key = "trig|%s|k%s" % (self.device_name, gatechain.gpu_kernel_id("vulkan"))
-        held = gatechain.stored_choice(key)
+        key = "trig|%s|k%s" % (self.device_name, _costmodel.gpu_kernel_id("vulkan"))
+        held = _costfile.stored_choice(key)
         if held is not None:
             return bool(held)
         before = set(self._pipelines)
@@ -1313,7 +1313,7 @@ class Context(KernelRoles, Executor, InputUploads):
                 self.vk.vkDestroyPipeline(self.device, pipe, None)
                 self.vk.vkDestroyPipelineLayout(self.device, layout, None)
                 self.vk.vkDestroyDescriptorSetLayout(self.device, set_layout, None)
-        gatechain.store_choice(key, int(need), error=err)
+        _costfile.store_choice(key, int(need), error=err)
         return need
 
     def _get_fence(self, slot=0):

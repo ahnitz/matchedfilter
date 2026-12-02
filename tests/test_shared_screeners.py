@@ -5,7 +5,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import _core, _hierarchical
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 from spectral_profiles import binomtest, make_spectral_profile
 from matchedfilter import _screeners
@@ -141,7 +141,7 @@ def test_correlated_bank_halves_tier0_work_and_preserves_peaks(profile_name, use
     import json
     from pathlib import Path
     from matchedfilter import _calibration
-    recorded = mf.gatechain.CostModel.from_dict(json.loads(
+    recorded = _costmodel.CostModel.from_dict(json.loads(
         (Path(__file__).parent / "data" / "cost_model_2048_zen5.json").read_text())["model"])
     monkeypatch.setattr(_calibration, "calibrate_costs", lambda n, ntemplates, **kw: recorded)
     n, nd, nt = 2048, 6, 16
@@ -947,7 +947,7 @@ def test_single_tier_screener_fdr_and_lower_bound(use_q15, monkeypatch):
     power, psd, templates = _make_colored_correlated_bank(n, nt, chain[0], seed=1707)
 
     # Verify pair_cost_lower_bound <= chosen 1-tier clustered cost
-    cm = gc.CostModel(
+    cm = _costmodel.CostModel(
         n=n,
         dense={64: 10.0, 128: 16.0, 256: 24.0, 512: 40.0},
         sparse={b: [(1e-3, 18.0), (1e-1, 14.0)] for b in (64, 128, 256, 512)},

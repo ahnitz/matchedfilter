@@ -5,7 +5,7 @@ used to be keyed by the requested group, so a model measured at a forced group w
 by later processes at the default."""
 import json
 
-from matchedfilter import _core, gatechain
+from matchedfilter import _core, _costmodel, gatechain
 from matchedfilter import _calibration
 
 
@@ -23,7 +23,7 @@ def test_a_calibration_under_mf_dgroup_is_stored_under_the_group_that_ran(monkey
     cost = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(cost))
     monkeypatch.setenv("MF_DGROUP", "8")
-    monkeypatch.setattr(gatechain, "_COSTS", {})
+    monkeypatch.setattr(_costmodel, "_COSTS", {})
     _calibration.calibrate_costs(1024, 16, group=32)
     keys = [k for k in json.loads(cost.read_text()) if k.startswith("1024,")]
     assert keys and all(k.split(",")[2] == "8" for k in keys), keys
@@ -42,7 +42,7 @@ def test_a_model_measured_with_other_calls_is_kept_apart(monkeypatch, tmp_path):
     cost = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(cost))
     monkeypatch.delenv("MF_DGROUP", raising=False)
-    monkeypatch.setattr(gatechain, "_COSTS", {})
+    monkeypatch.setattr(_costmodel, "_COSTS", {})
     few = _calibration.calibrate_costs(1024, 16, blocks=16)
     default = _calibration.calibrate_costs(1024, 16)
     assert default is not few
@@ -50,5 +50,5 @@ def test_a_model_measured_with_other_calls_is_kept_apart(monkeypatch, tmp_path):
     assert _calibration.calibrate_costs(1024, 16) is default
     keys = sorted(k for k in json.loads(cost.read_text()) if k.startswith("1024,"))
     assert len(keys) == 2 and keys[1] == keys[0] + ",b16,r5,s11", keys
-    group = _core.series_group(1024, gatechain.default_series_group(1024))
-    assert keys[0].split(",")[:3] == ["1024", str(gatechain._CAL_TEMPLATES), str(group)], keys
+    group = _core.series_group(1024, _costmodel.default_series_group(1024))
+    assert keys[0].split(",")[:3] == ["1024", str(_costmodel._CAL_TEMPLATES), str(group)], keys

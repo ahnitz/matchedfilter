@@ -8,7 +8,7 @@ from collections import OrderedDict
 import numpy as np
 import pytest
 
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 from matchedfilter import gatemodel as gm
 
@@ -91,7 +91,7 @@ def test_candidate_cache_shares_across_banks_with_distinct_direct_costs(empty_mo
     reuse _CAND_CACHE without re-running _chain_candidates, while pricing their own windows."""
     import json
     rec = json.loads((DATA / "cost_model_2048_zen5.json").read_text())
-    cm_base = gc.CostModel.from_dict(rec["model"])
+    cm_base = _costmodel.CostModel.from_dict(rec["model"])
     a = np.load(DATA / "reference_profile_o2_h1l1_2048.npy").astype(np.float64)
     b = a * (1.0 + 1e-5 * np.random.default_rng(7).standard_normal(N))
     calls = [0]

@@ -8,7 +8,7 @@ import numpy as np
 
 import matchedfilter as mf
 from matchedfilter import _screeners
-from matchedfilter import _calibration, _chains, _hierarchical, gatechain
+from matchedfilter import _calibration, _chains, _costmodel, _hierarchical, gatechain
 from spectral_profiles import make_spectral_profile
 
 _BUILD = _screeners.cluster_tier0_candidates
@@ -37,7 +37,7 @@ def _plan(prune, monkeypatch, spread, forget=True):
     # own way (on one CI runner no wider band was ever a candidate, so none could be skipped):
     # these tests are about particular outcomes, so they price on a fixed model (a Zen 5
     # core's at n = 1024, without the Q15 screen) and without the timed direct refine.
-    fixed = gatechain.CostModel(
+    fixed = _costmodel.CostModel(
         n, {64: 34.28, 128: 64.01, 256: 145.7, 512: 351.4},
         {64: [(0.008301, 307.1), (0.09961, 146.4)], 128: [(0.008301, 307.1), (0.09961, 146.4)],
          256: [(0.008301, 576.2), (0.09961, 258.3)], 512: [(0.008301, 996.2), (0.09961, 561.0)]},

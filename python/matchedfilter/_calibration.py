@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from . import _choice
+from . import _choice, _costfile, _costmodel
 from . import gatechain as _gc
 from . import _gatedraws as _gd
 from . import _core
@@ -74,31 +74,31 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     only its refine and per-block work. About 0.05 s per n on dev2; once per process. Runs at _CAL_TEMPLATES
     templates whatever `ntemplates` is (kept for callers; see _CAL_TEMPLATES).
     """
-    nt = _gc._CAL_TEMPLATES
+    nt = _costmodel._CAL_TEMPLATES
     # The series group must be the plans' own: the first tier batches its work over the blocks in a
     # group, so calibrating at a smaller group overstates its cost (2x at n=1024 with 8 vs 32).
-    group = int(group or _gc.default_series_group(n))
+    group = int(group or _costmodel.default_series_group(n))
     # Keyed by the group the plans actually run (MF_DGROUP, the 4 MB cap at long n), not the
     # one asked for: a model measured at a forced group stored under the default's key was
     # adopted by every later process at the default group.
     group = _core.series_group(int(n), group)
     # The FP16 gate (ARM, gate16.cc) changes what tier 0 and sparse later tiers cost: priced
     # and cached apart from the FP32 gate, so neither is ranked with the other's numbers.
-    g16 = _gc.cpu_gate_kind() == "f16"
+    g16 = _costmodel.cpu_gate_kind() == "f16"
     how = (int(blocks), int(reps), int(seed))
     key = (int(n), nt, group) + how + (("g16s",) if g16 else ())
-    if key in _gc._COSTS:
-        return _gc._COSTS[key]
-    path = _gc._cost_file()
+    if key in _costmodel._COSTS:
+        return _costmodel._COSTS[key]
+    path = _costfile._cost_file()
     # A model made without the Q15 screen's prices (an older build, or a back end without
     # it) must not be reused by one that has it, or the screen is never priced. The default
     # calls' key is the one their models have always been stored under.
-    skey = ("%d,%d,%d" % key[:3] + (",g16s" if g16 else "") + (",q15s" if not g16 and _gc._q15_band(64) else "")
+    skey = ("%d,%d,%d" % key[:3] + (",g16s" if g16 else "") + (",q15s" if not g16 and _costmodel._q15_band(64) else "")
             + ("" if how == (_CAL_BLOCKS, _CAL_REPS, _CAL_SEED) else ",b%d,r%d,s%d" % how))
     if path is not None:
-        cm = _gc._stored_cost_model(path, skey)
+        cm = _costmodel._stored_cost_model(path, skey)
         if cm is not None:
-            _gc._COSTS[key] = cm
+            _costmodel._COSTS[key] = cm
             return cm
     began = time.thread_time()
     rng = np.random.default_rng(seed)
@@ -130,7 +130,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     def plan(chain, thr, q15=False):
         p = plans.get(tuple(chain))
         if p is None:
-            with _gc._internal_plans():
+            with _costmodel._internal_plans():
                 p = plans[tuple(chain)] = _core.HMF(n, 1, nt, list(chain), group, n)
             p.set_reference(ref); p.set_template_batch(0, spec)
         p.set_thresholds(list(thr))
@@ -178,17 +178,17 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     # sequence with medians, one band's samples could fall in a busy spell and another's not:
     # costs moved up to 4x between processes under dynamic load (dev2, 2026-10-24).
     b0 = bands[0]
-    dens = _gc._CAL_DENSITIES
+    dens = _costmodel._CAL_DENSITIES
     g0, t = {}, None
     for f in dens:
         g0[f] = t = thr_for(b0, f, t)
-    qbands = [] if g16 else [b for b in bands if _gc._q15_band(b)]
+    qbands = [] if g16 else [b for b in bands if _costmodel._q15_band(b)]
     # The band costs (first tier, screen, later tiers) do not depend on n, only on the series
     # group the first tier batches over: measured once per group and shared by every n that
     # uses it. The refine and the per-block work are n's own.
-    # Kept with the models (gatechain._COSTS), so whatever forgets those forgets these.
+    # Kept with the models (_costmodel._COSTS), so whatever forgets those forgets these.
     bkey = ("bands", nt, group, bool(g16), tuple(qbands) != ()) + how
-    shared = _gc._COSTS.get(bkey)
+    shared = _costmodel._COSTS.get(bkey)
     need = [b for b in bands if shared is None or b not in shared["dense"]]
     jobs = {("dense", b): ((b,), (big,), False) for b in need}
     jobs[("dense", b0)] = ((b0,), (big,), False)       # its call also gives the per-block work
@@ -280,7 +280,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
         if b in qsparse:
             ent["sparse"] = list(qsparse[b])
         screen[b] = ent
-    _gc._COSTS[bkey] = {
+    _costmodel._COSTS[bkey] = {
         "dense": dict(dense),
         "sparse": {b: list(v) for b, v in sparse.items()},
         "screen": {
@@ -289,10 +289,10 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
         },
     }
     plans.clear()
-    cm = _gc.CostModel(n, dense, sparse, refine, block=float(np.median(block)), screen=screen)
+    cm = _costmodel.CostModel(n, dense, sparse, refine, block=float(np.median(block)), screen=screen)
     if path is not None:          # another process's model, stored first, is the one used
-        cm = _gc.CostModel.from_dict(_gc._store_first(path, skey, cm.to_dict(), _gc._cost_model_ok))
-    _gc._COSTS[key] = cm
+        cm = _costmodel.CostModel.from_dict(_costfile._store_first(path, skey, cm.to_dict(), _costmodel._cost_model_ok))
+    _costmodel._COSTS[key] = cm
     MEASURED.append(time.thread_time() - began)
     return cm
 
@@ -374,7 +374,7 @@ class _ClockRef:
             ctx.timings().clear()
             self.plan.run_series(self.ser, *self.args, threshold=1e6)
             log = ctx.timings()
-            t = _gc._run_ms(log) * 1e6
+            t = _costmodel._run_ms(log) * 1e6
             log.clear()
         finally:
             ctx._timing = False
@@ -466,16 +466,16 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
     # Kept apart by the calls measured, as calibrate_costs' models are.
     how = (blocks, int(reps), int(seed), int(nt))
     key = ("gpu", int(n), str(device)) + how
-    if key in _gc._COSTS:
-        return _gc._COSTS[key]
-    path = _gc._cost_file()
+    if key in _costmodel._COSTS:
+        return _costmodel._COSTS[key]
+    path = _costfile._cost_file()
     skey = ("gpu,%d,%s" % (int(n), str(device))
             + "," + _GPU_CAL_METHOD
             + ("" if how == (span, _GPU_CAL_REPS, _GPU_CAL_SEED, _GPU_CAL_TEMPLATES) else ",b%d,r%d,s%d,t%d" % how))
     if path is not None:
-        cm = _gc._stored_cost_model(path, skey)
+        cm = _costmodel._stored_cost_model(path, skey)
         if cm is not None:
-            _gc._COSTS[key] = cm
+            _costmodel._COSTS[key] = cm
             return cm
     began = time.thread_time()
     bands = _gd.candidate_bands(n)
@@ -507,7 +507,7 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
             ctx.timings().clear()
             p.run_series(resident[0], starts, ws, we, threshold=1e6)
             log = ctx.timings()
-            t = _gc._run_ms(log) * 1e6
+            t = _costmodel._run_ms(log) * 1e6
             log.clear()
         finally:
             ctx._timing = False
@@ -576,7 +576,7 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
     for b, (t, _, _) in zip(bands, runs([((b,), (big,)) for b in bands])):
         dense[b] = max(1e-3, (t / blocks - block) / nt)
     refine, sparse, tier2 = [], {}, {}
-    thr0 = [thr_for(b0, f) for f in _gc._CAL_DENSITIES]
+    thr0 = [thr_for(b0, f) for f in _costmodel._CAL_DENSITIES]
     # The first tier and blocks alone (the modelled head, blocks * (block + nt * dense[b0]),
     # is this same run's time) timed in the same rounds as the runs it is subtracted from:
     # a run's time depends on what ran before it (a device cache warm with its own data or
@@ -622,10 +622,10 @@ def calibrate_costs_gpu(n, device, blocks=None, reps=_GPU_CAL_REPS, seed=_GPU_CA
     refine = [(f, v * k) for f, v in refine]
     sparse = {b: [(f, v * k) for f, v in rows] for b, rows in sparse.items()}
     feed = {"band": {b: v * k for b, v in feed["band"].items()}, "full": feed["full"] * k}
-    cm = _gc.CostModel(n, dense, sparse, refine, block=block, feed=feed)
+    cm = _costmodel.CostModel(n, dense, sparse, refine, block=block, feed=feed)
     if path is not None:          # another process's model, stored first, is the one used
-        cm = _gc.CostModel.from_dict(_gc._store_first(path, skey, cm.to_dict(), _gc._cost_model_ok))
-    _gc._COSTS[key] = cm
+        cm = _costmodel.CostModel.from_dict(_costfile._store_first(path, skey, cm.to_dict(), _costmodel._cost_model_ok))
+    _costmodel._COSTS[key] = cm
     MEASURED.append(time.thread_time() - began)
     return cm
 
@@ -647,7 +647,7 @@ def _gpu_cal_inputs(n, blocks, nt, seed):
     return spec, ser, starts, ws, we
 
 
-def device_costs(n, device=None, ntemplates=_gc._CAL_TEMPLATES, group=None):
+def device_costs(n, device=None, ntemplates=_costmodel._CAL_TEMPLATES, group=None):
     """The cost model of the device a plan runs on: CPU tick counters, or GPU device time."""
     dev = _parse_device(device)
     if dev.kind == "gpu":
@@ -678,9 +678,9 @@ def price_block_sizes(fine, delta_f, data_rate, longest, margin, ntemplates, snr
             continue
         q = max(n // 32, 1)                  # the bank prices its windows on this grid
         lo = (int(margin) // q) * q
-        feed_nt = int(ntemplates) if _gc._is_gpu(device) else None
+        feed_nt = int(ntemplates) if _costmodel._is_gpu(device) else None
         key = (sig, float(delta_f), float(data_rate), n, lo, float(snr), float(fd), int(max_tiers), str(device),
-               _gc.cpu_gate_kind(), feed_nt)
+               _costmodel.cpu_gate_kind(), feed_nt)
         hit = _gc._PRICE_CACHE.get(key)
         if hit is None:
             ref = _gc.rebin_profile(fine, delta_f, data_rate, n)
@@ -696,7 +696,7 @@ def price_block_sizes(fine, delta_f, data_rate, longest, margin, ntemplates, snr
                 if (best_so_far is not None
                         and sum(o[0] > best_so_far for o in out) + 1 > ahead
                         and choose_fn is _ORIG_CHOOSE_CHAIN
-                        and isinstance(cm, _gc.CostModel)):
+                        and isinstance(cm, _costmodel.CostModel)):
                     nt_eff = max(int(ntemplates), 1)
                     max_pair_cost = best_so_far * nvalid - cm.block / nt_eff
                     if max_pair_cost < 0.0:

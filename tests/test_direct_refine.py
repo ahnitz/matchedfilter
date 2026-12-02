@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import matchedfilter as mf
-from matchedfilter import _prices, gatechain
+from matchedfilter import _costmodel, _prices, gatechain
 from matchedfilter import _gatedraws
 from matchedfilter.time_domain import template_spectra
 
@@ -84,7 +84,7 @@ def test_direct_refine_matches_transform(chain, monkeypatch):
     i1, v1, st = _run(True, chain, data, monkeypatch=monkeypatch)
     i0, v0, _ = _run(False, chain, data, monkeypatch=monkeypatch)
     assert (i0 >= 0).sum() > 20, "the bank must produce triggers"
-    if len(chain) > 1 or gatechain.cpu_gate_kind() != "f16":
+    if len(chain) > 1 or _costmodel.cpu_gate_kind() != "f16":
         # (a one-tier chain's tier is the FP16 gate on ARM, which reports no lag: transform)
         assert st["pairs"] > 0, "the direct refine never ran: %s" % st
     np.testing.assert_array_equal(i1, i0)
@@ -127,7 +127,7 @@ def test_halfwidth_shares_the_budget(fd):
     p = _gatedraws._norm_profile(ref, n)
     bands = _gatedraws.usable_bands(p, n)
     rec = json.loads((Path(__file__).parent / "data" / "cost_model_2048_zen5.json").read_text())
-    cm = gatechain.CostModel.from_dict(rec["model"]).unscreened()
+    cm = _costmodel.CostModel.from_dict(rec["model"]).unscreened()
     direct = cm.with_direct(0.09 * 256 + 4.0)      # ticks per lag of a 256-tap window on Zen 5
     # the model's draws: the signals in the window local to them, the noise in the window
     # searched, whose maxima also say where far noise would draw the refine away
@@ -175,7 +175,7 @@ def test_a_plans_window_misses_no_more_than_the_allowance():
     import json
     from pathlib import Path
     rec = json.loads((Path(__file__).parent / "data" / "cost_model_2048_zen5.json").read_text())
-    cm = gatechain.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
+    cm = _costmodel.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
     n, fd, win = 2048, 1e-2, (192, 1856)
     p = np.zeros(n)
     p[1:n // 2] = 1.0 / np.arange(1, n // 2)
@@ -194,7 +194,7 @@ def test_windows_miss_no_more_than_the_allowance():
     import json
     from pathlib import Path
     rec = json.loads((Path(__file__).parent / "data" / "cost_model_2048_zen5.json").read_text())
-    cm = gatechain.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
+    cm = _costmodel.CostModel.from_dict(rec["model"]).unscreened().with_direct(0.09 * 256 + 4.0)
     n, chain = 2048, (256, 512)
     rng = np.random.default_rng(5)
     # near misses a few coarse samples out, and three far ones no window priced below the
@@ -581,7 +581,7 @@ def test_multibin_direct_refine_phases_and_chains(n, binsize, phase_mode, chain,
     i0, v0 = hf0.run_series(series, starts, w0, w1, binsize=binsize, threshold=6.0, raw=True, **kw)
 
     assert (i0 >= 0).sum() > 15
-    if len(chain) > 1 or gatechain.cpu_gate_kind() != "f16":
+    if len(chain) > 1 or _costmodel.cpu_gate_kind() != "f16":
         assert st["pairs"] > 0, st
     np.testing.assert_array_equal(i1, i0)
     m = i0 >= 0

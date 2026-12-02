@@ -44,25 +44,20 @@ from collections import OrderedDict
 import numpy as np
 
 from . import gatemodel as _gm
-from . import _config, _costfile, _costmodel, _gatedraws
-# The decision rules live in _choice; gatechain's callers keep them by these names.
-from ._choice import TIE
-# The cost file lives in _costfile. The calibration, the bank's layout and the Vulkan back end
-# reach these through gatechain (and tests patch _cost_file here), so they stay bound here.
-_cost_file, _store_first = _costfile._cost_file, _costfile._store_first
-store_choice, stored_choice = _costfile.store_choice, _costfile.stored_choice
+from . import _config, _costmodel, _gatedraws
+from . import _choice, _core
 
-# The draws a plan rests on live in _gatedraws. The planner uses these; private names of
-# that module are reached there, not here.
-from ._gatedraws import (
-    _MIN_BAND, model_draws, _band_slice, band_offset, usable_bands,
-    enumerate_chains, _norm_profile, _cache_put, _similar_get, _similar_put, _SEED, profile_class,
-    local_window, _law_applies, _law_profile, _signal_table, _Beside, _column, _signal_records,
-    noise_block_maxima,
-)
-from . import _core
-# Its public names, kept under gatechain as well.
+# Public re-exports. The docs give these under gatechain (signal_draws and noise_block_maxima
+# in docs/hierarchical.md; those, local_window, enumerate_chains, CostModel and
+# band_forward_wanted in docs/architecture.md), so they stay importable here. They live in
+# _gatedraws and _costmodel: the library and the tests use them there, and a patch belongs on
+# the defining module. Every other name of those modules is reached only in its own module.
 signal_draws = _gatedraws.signal_draws
+noise_block_maxima = _gatedraws.noise_block_maxima
+local_window = _gatedraws.local_window
+enumerate_chains = _gatedraws.enumerate_chains
+CostModel = _costmodel.CostModel
+band_forward_wanted = _costmodel.band_forward_wanted
 
 #: The per-tier budget shares the split search tries (plan_chain; three tiers search their
 #: product). MEASURED: the fitted plans of a search on 19 shares instead (19 x 19 for three
@@ -71,28 +66,6 @@ signal_draws = _gatedraws.signal_draws
 #: n = 2048 and 4096, fd 1e-3, Zen 5 costs, with and without a direct refine; 2026-10-29). The
 #: fit moves every tier's threshold, so the split's fine structure matters little.
 _SPLIT = np.linspace(0.05, 0.95, 9)
-
-
-
-
-# The cost model lives in _costmodel; callers and tests reach it through these names.
-_log_table = _costmodel._log_table
-_interp_clamped = _costmodel._interp_clamped
-band_forward_wanted = _costmodel.band_forward_wanted
-CostModel = _costmodel.CostModel
-_COSTS = _costmodel._COSTS
-_internal_plans = _costmodel._internal_plans
-cpu_gate_kind = _costmodel.cpu_gate_kind
-_cost_sig = _costmodel._cost_sig
-_CAL_DENSITIES = _costmodel._CAL_DENSITIES
-gpu_kernel_id = _costmodel.gpu_kernel_id
-_cost_model_ok = _costmodel._cost_model_ok
-_stored_cost_model = _costmodel._stored_cost_model
-_CAL_TEMPLATES = _costmodel._CAL_TEMPLATES
-_q15_band = _costmodel._q15_band
-default_series_group = _costmodel.default_series_group
-_run_ms = _costmodel._run_ms
-_is_gpu = _costmodel._is_gpu
 
 
 def _reach(N, cols, thresholds):
@@ -145,7 +118,7 @@ def kept_draws(sig, bands, chain, snr):
     reused), chain and snr: every template group pricing a profile asks again."""
     C, F = sig[0], sig[1]
     held = sig[0]                       # what the memo is kept with: a _Beside is written out
-    if isinstance(C, _Beside):
+    if isinstance(C, _gatedraws._Beside):
         C = C.full()
     cols = [bands.index(b) for b in chain]
     key = (id(held), id(F), tuple(cols), float(snr))
@@ -252,7 +225,7 @@ def _kept_halves(sig, bands, cols, chain, snr):
         a, b = _halves(kept_draws(sig, bands, chain, snr))
         return (_Columns([a[:, i] for i in range(a.shape[1])], [(a, i) for i in range(a.shape[1])]),
                 _Columns([b[:, i] for i in range(b.shape[1])], [(b, i) for i in range(b.shape[1])]))
-    if isinstance(C, _Beside):
+    if isinstance(C, _gatedraws._Beside):
         # a retention's draws: the plain draws' halves of the columns they share (F is the
         # plain draws' own, so the kept rows are theirs), its own of the others
         pa, pb = _kept_table(C.plain, F, snr)
@@ -367,14 +340,14 @@ def _distance_halves(sig, lags, bands, chain, snr, n, far=None):
     b = int(chain[-1])
     col = bands.index(b)
     C = sig[0]
-    if isinstance(C, _Beside) and col not in C.own:
+    if isinstance(C, _gatedraws._Beside) and col not in C.own:
         # a retention that leaves the last band alone: the plain draws' distances are its own
         C, cat = C.plain, cat.plain
     key = ("dist32", id(F), id(fat), id(cat), col, b, float(snr), int(n))
     found, base = _derived_get(_KEPT, key, F, fat, cat)
     if not found:
         keep = F[:, 0] >= snr
-        base = (np.abs(fat[keep] - _column(cat, col)[keep]) / (n // b)).astype(np.float32)
+        base = (np.abs(fat[keep] - _gatedraws._column(cat, col)[keep]) / (n // b)).astype(np.float32)
         base.setflags(write=False)
         _derived_put(_KEPT, key, (F, fat, cat), base, _KEPT_MAX)
     a, bb = _halves(base)
@@ -384,7 +357,7 @@ def _distance_halves(sig, lags, bands, chain, snr, n, far=None):
     fkey = ("far", id(C), id(F), col, float(snr), id(far))
     found, idx = _derived_get(_KEPT, fkey, C, F, far)
     if not found:
-        own = _column(C, col)[F[:, 0] >= snr]
+        own = _gatedraws._column(C, col)[F[:, 0] >= snr]
         # the noise rows, repeated in order to the length of the kept draws
         rows = np.flatnonzero(np.resize(far[:, col], own.size) > own)
         idx = (rows[rows % 2 == 0] // 2, rows[rows % 2 == 1] // 2)
@@ -604,7 +577,7 @@ def plan_chain(sig, noise, bands, chain, fd, cost, n, snr, prune=False, ntemplat
         band_forward = _config.get("MF_BAND_FORWARD")
     k = len(chain)
     # Hoist prefix tier costs across candidate half-widths when pricing on CostModel (k >= 2)
-    if isinstance(cost, CostModel) and k >= 2:
+    if isinstance(cost, _costmodel.CostModel) and k >= 2:
         later = chain[1:]
         prices_dir = cost.prices_direct(chain)
         dlag = cost.direct_lag if prices_dir else 0.0
@@ -751,17 +724,17 @@ def _pricing_tables(cost, chain, prices_dir, dbase, dlag, R, dfrac, dmfrac):
     sc = cost.screen.get(b)
     screen = None
     if sc is not None and sc["excess"]:
-        screen = (sc["dense"] * ratio, sc["recheck"], _log_table(sc["excess"], "ratio"), TIE)
+        screen = (sc["dense"] * ratio, sc["recheck"], _costmodel._log_table(sc["excess"], "ratio"), _choice.TIE)
     later = []
     for bt in chain[1:]:
-        plain = _log_table(cost._sparse[int(bt)], "cost")
+        plain = _costmodel._log_table(cost._sparse[int(bt)], "cost")
         behind = cost.screen.get(int(bt))
-        later.append((plain, _log_table(behind["sparse"], "cost")
+        later.append((plain, _costmodel._log_table(behind["sparse"], "cost")
                       if behind is not None and behind.get("sparse") else plain))
-    refine = _log_table(cost._refine, "cost")
+    refine = _costmodel._log_table(cost._refine, "cost")
     direct = None
     if prices_dir:
-        last = None if dmfrac is None else (dmfrac, _log_table(cost._sparse[int(chain[-1])], "cost"))
+        last = None if dmfrac is None else (dmfrac, _costmodel._log_table(cost._sparse[int(chain[-1])], "cost"))
         direct = (float(dbase), float(dlag), int(R), float(dfrac), last)
     tables = [refine] + [t for pair in later for t in pair]
     tables += [screen[2]] if screen else []
@@ -941,7 +914,7 @@ def pick_stable(items, cost, key):
     if not items:
         return None
     lo = min(cost(x) for x in items)
-    return min((x for x in items if cost(x) <= lo + TIE * abs(lo)), key=key)
+    return min((x for x in items if cost(x) <= lo + _choice.TIE * abs(lo)), key=key)
 
 
 def _flop_cost(chain, reach, n):
@@ -959,7 +932,7 @@ _ANY_COUNT = "any count"
 _COUNT_NEEDED = ("count needed",)
 
 
-def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsim=None, window=None,
+def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_gatedraws._MIN_BAND, nsim=None, window=None,
                  ntemplates=None, nsamp=None, tier0_clusters=None, first=None):
     """Price every chain and return (best, all plans sorted by cost): plan_chain's plans,
     ranked by their searched cost, (None, []) when none can be planned. nsamp: the
@@ -974,10 +947,10 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsi
     power: the reference profile, an array of length n or its _gatedraws.ProfileClass (a
     plan hands its class: what depends on the profile alone is then worked out once).
     """
-    profile = profile_class(power, n)
+    profile = _gatedraws.profile_class(power, n)
     p = profile.profile
     win = None if window is None else (int(window[0]), int(window[1]))
-    dsamp, dsim = model_draws(fd)
+    dsamp, dsim = _gatedraws.model_draws(fd)
     nsamp = dsamp if nsamp is None else int(nsamp)
     nsim = dsim if nsim is None else int(nsim)
     if nsamp is None:
@@ -995,7 +968,7 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsi
     if t0_map:
         extra = extra + (("t0", tuple(sorted(t0_map.items()))),)
     head = (n, float(snr), float(fd), int(max_tiers), int(floor), int(nsim), int(nsamp), win,
-            _cost_sig(cost))
+            _costmodel._cost_sig(cost))
     tail = (None if first is None else int(first),) + extra
     offsets_map = dict(zip(c_bands, k0_cand))
     count = None if not getattr(cost, "feed", None) else int(ntemplates or 0)
@@ -1017,9 +990,9 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsi
         hit = _CHOICE_CACHE.get(free_key)
         if hit is None:
             shareable = True
-            hit = _similar_get("choice", profile, free_params)
+            hit = _gatedraws._similar_get("choice", profile, free_params)
             if hit is not None:
-                _cache_put(_CHOICE_CACHE, free_key, hit)
+                _gatedraws._cache_put(_CHOICE_CACHE, free_key, hit)
                 return hit
         elif hit is not _COUNT_NEEDED:
             _CHOICE_CACHE.move_to_end(free_key)
@@ -1030,9 +1003,9 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsi
     if hit is not None:
         _CHOICE_CACHE.move_to_end(key)
         return hit
-    hit = _similar_get("choice", profile, params)
+    hit = _gatedraws._similar_get("choice", profile, params)
     if hit is not None:
-        _cache_put(_CHOICE_CACHE, key, hit)
+        _gatedraws._cache_put(_CHOICE_CACHE, key, hit)
         return hit
     if shareable:
         best, plans, shared = _choose_chain(p, n, snr, fd, cost, max_tiers, floor, nsim, win,
@@ -1041,16 +1014,16 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_MIN_BAND, nsi
                                             first=first, free_first=True)
         out = best, plans
         if shared:
-            _cache_put(_CHOICE_CACHE, free_key, out)
-            _similar_put("choice", profile, free_params, out)
+            _gatedraws._cache_put(_CHOICE_CACHE, free_key, out)
+            _gatedraws._similar_put("choice", profile, free_params, out)
             return out
-        _cache_put(_CHOICE_CACHE, free_key, _COUNT_NEEDED)
+        _gatedraws._cache_put(_CHOICE_CACHE, free_key, _COUNT_NEEDED)
     else:
         out = _choose_chain(p, n, snr, fd, cost, max_tiers, floor, nsim, win, ntemplates,
                             nsamp, bands=bands, offsets_by_band=offsets_map,
                             tier0_clusters=t0_map, first=first)
-    _cache_put(_CHOICE_CACHE, key, out)
-    _similar_put("choice", profile, params, out)
+    _gatedraws._cache_put(_CHOICE_CACHE, key, out)
+    _gatedraws._similar_put("choice", profile, params, out)
     return out
 
 
@@ -1065,10 +1038,10 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
     once. The choice is the count's own either way, at most one chain's pricing more than
     pricing with the count alone; returns (best, plans, shared), shared True when every chain's
     plan was kept, so that the choice holds at every count."""
-    p = _norm_profile(power, n)
+    p = _gatedraws._norm_profile(power, n)
     nothing = (None, [], True) if free_first else (None, [])
     if bands is None:
-        bands = usable_bands(p, n, floor)
+        bands = _gatedraws.usable_bands(p, n, floor)
     else:
         bands = sorted(int(b) for b in bands)
     if not bands:
@@ -1076,23 +1049,23 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
     win = None if window is None else (int(window[0]), int(window[1]))
     nsamp = _gm._nsamp_for(fd) if nsamp is None else int(nsamp)
     if offsets_by_band is None:
-        offsets_by_band = {b: band_offset(p, n, b) for b in bands}
+        offsets_by_band = {b: _gatedraws.band_offset(p, n, b) for b in bands}
     k0s = tuple(offsets_by_band[b] for b in bands)
-    Fb = np.array([p[slice(*_band_slice(n, b, k0))].sum() for b, k0 in zip(bands, k0s)])
+    Fb = np.array([p[slice(*_gatedraws._band_slice(n, b, k0))].sum() for b, k0 in zip(bands, k0s)])
     if np.any(Fb <= 0):
         return nothing
     # Resolve the canonical profile in _SIGNAL_RECORDS so base and clustered draws share one realization
     sr_kw = {"k0s": k0s} if any(k0s) else {}
-    p_base = (_law_profile(p, n, bands, float(snr), k0s)
-              if _law_applies(n, local_window(p, n, bands, win))
-              else _signal_records(p, n, bands, Fb, float(snr), nsamp, _SEED, **sr_kw)["p"])
+    p_base = (_gatedraws._law_profile(p, n, bands, float(snr), k0s)
+              if _gatedraws._law_applies(n, _gatedraws.local_window(p, n, bands, win))
+              else _gatedraws._signal_records(p, n, bands, Fb, float(snr), nsamp, _gatedraws._SEED, **sr_kw)["p"])
     # the signals in the window local to them, the noise in the window searched (local_window)
-    sig_win = local_window(p_base, n, bands, win)
-    drawn = _signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
+    sig_win = _gatedraws.local_window(p_base, n, bands, win)
+    drawn = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
     if drawn is None:
         return nothing
     sig, lags = drawn
-    noise = noise_block_maxima(p_base, n, bands, nsim=nsim, window=win)
+    noise = _gatedraws.noise_block_maxima(p_base, n, bands, nsim=nsim, window=win)
     memo = ("choose", id(sig[0]), id(noise), n, float(snr), float(fd), tuple(bands), win,
             int(nsim), int(nsamp))
 
@@ -1111,13 +1084,13 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
             a0, lp0 = t0_map[b0]
             al_b0 = tuple(a0 if b == b0 else 1.0 for b in bands)
             lp_b0 = tuple(lp0 if b == b0 else 0 for b in bands)
-            drawn_b0 = _signal_table(p_base, n, bands, snr, nsamp, window=sig_win,
+            drawn_b0 = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win,
                                     lags_too=True, alphas=al_b0)
             if drawn_b0 is None:
                 continue
             sig_b0, lags_b0 = drawn_b0
-            noise_b0 = noise_block_maxima(p_base, n, bands, nsim=nsim, window=win,
-                                          alphas=al_b0, lag_pads=lp_b0)
+            noise_b0 = _gatedraws.noise_block_maxima(p_base, n, bands, nsim=nsim, window=win,
+                                                     alphas=al_b0, lag_pads=lp_b0)
             memo_b0 = ("choose_t0", id(sig_b0[0]), id(noise_b0), b0, t0_map[b0], n, float(snr),
                        float(fd), tuple(bands), win, int(nsim), int(nsamp))
             t0_draws[b0] = (sig_b0, noise_b0, memo_b0, lags_b0)
@@ -1125,7 +1098,7 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
     plans = []
     shared = True
     band_forward = _config.get("MF_BAND_FORWARD")       # read once for every chain's feed
-    for chain in enumerate_chains(n, max_tiers, floor, bands=bands):
+    for chain in _gatedraws.enumerate_chains(n, max_tiers, floor, bands=bands):
         if first is not None and (len(chain) < min_t0_len or chain[0] != first):
             continue
         offs = tuple(offsets_by_band[b] for b in chain)
@@ -1184,7 +1157,7 @@ _PLAN_CACHE = OrderedDict()
 calibrate_costs = None
 
 
-def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_MIN_BAND, nsim=None, window=None,
+def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_gatedraws._MIN_BAND, nsim=None, window=None,
                      nsamp=None, tier0_cluster=None, tier1_cluster=None):
     """The plan (plan_chain's: thresholds, reach, the direct refine's half-width where the
     cost model prices one, cost) for one given chain under `power`, or None where it cannot
@@ -1201,11 +1174,11 @@ def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_MIN_BAND, nsim=
 
     power: the reference profile, an array of length n or its _gatedraws.ProfileClass.
     """
-    profile = profile_class(power, n)
+    profile = _gatedraws.profile_class(power, n)
     p = profile.profile
     chain = tuple(int(b) for b in chain)
     win = None if window is None else (int(window[0]), int(window[1]))
-    dsamp, dsim = model_draws(fd)
+    dsamp, dsim = _gatedraws.model_draws(fd)
     nsamp = dsamp if nsamp is None else int(nsamp)
     nsim = dsim if nsim is None else int(nsim)
     if nsamp is None:
@@ -1228,15 +1201,15 @@ def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_MIN_BAND, nsim=
         extra = extra + (("t0", t0_cl),)
     if t1_cl is not None:
         extra = extra + (("t1", t1_cl),)
-    key = (sig_p, n, chain, float(snr), float(fd), win, int(nsim), int(nsamp), _cost_sig(cost), *extra)
+    key = (sig_p, n, chain, float(snr), float(fd), win, int(nsim), int(nsamp), _costmodel._cost_sig(cost), *extra)
     hit = _PLAN_CACHE.get(key)
     if hit is not None:
         _PLAN_CACHE.move_to_end(key)
         return hit
-    sim_params = (n, chain, float(snr), float(fd), win, int(nsim), int(nsamp), _cost_sig(cost)) + extra
-    hit = _similar_get("plan", profile, sim_params)
+    sim_params = (n, chain, float(snr), float(fd), win, int(nsim), int(nsamp), _costmodel._cost_sig(cost)) + extra
+    hit = _gatedraws._similar_get("plan", profile, sim_params)
     if hit is not None:
-        _cache_put(_PLAN_CACHE, key, hit)
+        _gatedraws._cache_put(_PLAN_CACHE, key, hit)
         return hit
     c_bands, k0_cand, bands = profile.band_offsets(int(floor))
     if not set(chain) <= set(bands):
@@ -1245,42 +1218,42 @@ def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_MIN_BAND, nsim=
         b0 = chain[0]
         off_map = dict(zip(c_bands, k0_cand))
         k0s = tuple(off_map[b] for b in bands)
-        Fb = np.array([p[slice(*_band_slice(n, b, k0))].sum() for b, k0 in zip(bands, k0s)])
+        Fb = np.array([p[slice(*_gatedraws._band_slice(n, b, k0))].sum() for b, k0 in zip(bands, k0s)])
         sr_kw = {"k0s": k0s} if any(k0s) else {}
-        p_base = (_law_profile(p, n, bands, float(snr), k0s)
-                  if _law_applies(n, local_window(p, n, bands, window))
-                  else _signal_records(p, n, bands, Fb, float(snr), nsamp, _SEED, **sr_kw)["p"])
+        p_base = (_gatedraws._law_profile(p, n, bands, float(snr), k0s)
+                  if _gatedraws._law_applies(n, _gatedraws.local_window(p, n, bands, window))
+                  else _gatedraws._signal_records(p, n, bands, Fb, float(snr), nsamp, _gatedraws._SEED, **sr_kw)["p"])
         b1 = chain[1] if t1_cl is not None else None
         al_vec = tuple(t0_cl[0] if b == b0 else (t1_cl[0] if b == b1 else 1.0) for b in bands)
         lp_vec = tuple(t0_cl[1] if b == b0 else (t1_cl[1] if b == b1 else 0) for b in bands)
-        sig_win = local_window(p_base, n, bands, window)
-        drawn = _signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True, alphas=al_vec)
+        sig_win = _gatedraws.local_window(p_base, n, bands, window)
+        drawn = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True, alphas=al_vec)
         if drawn is None:
             return None
         sig, lags = drawn
         if len(chain) == 1:
-            base_drawn = _signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
+            base_drawn = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
             if base_drawn is not None:
                 lags = base_drawn[1]
-        noise = noise_block_maxima(p_base, n, bands, nsim=nsim, window=window,
-                                   alphas=al_vec, lag_pads=lp_vec)
+        noise = _gatedraws.noise_block_maxima(p_base, n, bands, nsim=nsim, window=window,
+                                              alphas=al_vec, lag_pads=lp_vec)
         memo = (("choose_t0", id(sig[0]), id(noise), chain[0], t0_cl, n, float(snr), float(fd),
                  tuple(bands), win, int(nsim), int(nsamp))
                 + ((("t1", b1, t1_cl),) if t1_cl is not None else ())
                 + (("l1",) if len(chain) == 1 else ()))
     else:
-        sig_win = local_window(p, n, bands, window)
-        drawn = _signal_table(p, n, bands, snr, nsamp, window=sig_win, lags_too=True)
+        sig_win = _gatedraws.local_window(p, n, bands, window)
+        drawn = _gatedraws._signal_table(p, n, bands, snr, nsamp, window=sig_win, lags_too=True)
         if drawn is None:
             return None
         sig, lags = drawn
-        noise = noise_block_maxima(p, n, bands, nsim=nsim, window=window)
+        noise = _gatedraws.noise_block_maxima(p, n, bands, nsim=nsim, window=window)
         memo = ("choose", id(sig[0]), id(noise), n, float(snr), float(fd), tuple(bands), win,
                 int(nsim), int(nsamp))
     out = plan_chain(sig, noise, bands, list(chain), fd, cost, n, snr, memo=memo, lags=lags,
                      offsets=k0_chain, far=sig_win != ((0, int(n)) if win is None else win))
-    _cache_put(_PLAN_CACHE, key, out)
-    _similar_put("plan", profile, sim_params, out)
+    _gatedraws._cache_put(_PLAN_CACHE, key, out)
+    _gatedraws._similar_put("plan", profile, sim_params, out)
     return out
 
 
@@ -1311,7 +1284,7 @@ def _cost_model_nonneg(cost):
     return True
 
 
-def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND, nsim=None,
+def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_gatedraws._MIN_BAND, nsim=None,
                           window=None, ntemplates=None, nsamp=None, max_cost=None):
     """Analytic lower bound on `choose_chain(...)[0]["cost"]` without Monte Carlo draws.
 
@@ -1350,11 +1323,11 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND,
         Conservative lower bound on the best searched chain cost per `(block, template)` pair,
         or `None` when `cost` is not a nonnegative `CostModel` or `fd` cannot be resolved.
     """
-    if not isinstance(cost, CostModel) or not cost._refine or not _cost_model_nonneg(cost):
+    if not isinstance(cost, _costmodel.CostModel) or not cost._refine or not _cost_model_nonneg(cost):
         return None
-    profile = profile_class(power, n)
+    profile = _gatedraws.profile_class(power, n)
     win = None if window is None else (int(window[0]), int(window[1]))
-    dsamp, dsim = model_draws(fd)
+    dsamp, dsim = _gatedraws.model_draws(fd)
     nsamp = dsamp if nsamp is None else int(nsamp)
     nsim = dsim if nsim is None else int(nsim)
     if nsamp is None or nsamp < 2 or nsim < 1:
@@ -1376,7 +1349,7 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND,
     extra = (k0_cand,) if any(k0_cand) else ()
     feed_nt = None if not getattr(cost, "feed", None) else int(ntemplates or 0)
     price_params = (int(n), float(snr), float(fd), int(max_tiers), int(floor), int(nsim),
-                    int(nsamp), win, _cost_sig(cost), feed_nt) + extra
+                    int(nsamp), win, _costmodel._cost_sig(cost), feed_nt) + extra
     price_key = (sig_p,) + price_params
     if price_key in _BOUND_PRICE_CACHE:
         _BOUND_PRICE_CACHE.move_to_end(price_key)
@@ -1417,8 +1390,8 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND,
         sr_hi = cost.screen_reach(b0, f_hi)
         cq_min = sc["dense"] * ratio + min(sr_lo, sr_hi) * sc["recheck"]
         cq_max = sc["dense"] * ratio + max(sr_lo, sr_hi) * sc["recheck"]
-        scr_lb = cq_min if cq_min <= c_dense * (1.0 + TIE) else None
-        flt_lb = c_dense if cq_max > c_dense * (1.0 + TIE) else None
+        scr_lb = cq_min if cq_min <= c_dense * (1.0 + _choice.TIE) else None
+        flt_lb = c_dense if cq_max > c_dense * (1.0 + _choice.TIE) else None
         c_min = min(scr_lb if scr_lb is not None else float("inf"),
                     flt_lb if flt_lb is not None else float("inf"))
         res = (c_min, scr_lb, flt_lb)
@@ -1446,7 +1419,7 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND,
                for i in range(len(knots_tup) - 1))
         for b in bands
     }
-    all_chains = enumerate_chains(n, max_tiers, floor, bands=bands)
+    all_chains = _gatedraws.enumerate_chains(n, max_tiers, floor, bands=bands)
     if not all_chains:
         return None
     t0_single = bool(getattr(cost, "tier0_single", True))
@@ -1456,7 +1429,7 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_MIN_BAND,
     )
     out_val = min_all_floor if math.isfinite(min_all_floor) else None
     if max_cost is None or (out_val is not None and out_val <= float(max_cost)):
-        _cache_put(_BOUND_PRICE_CACHE, price_key, out_val)
+        _gatedraws._cache_put(_BOUND_PRICE_CACHE, price_key, out_val)
     return out_val
 
 

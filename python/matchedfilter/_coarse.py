@@ -169,7 +169,7 @@ def shortlist(memo, kind, device, band, cands, label, kernel_id, measure, tiebre
     """(first, second or None) of cands: the screen's fastest two (measure(cands) -> {candidate:
     time}, screen), kept in MF_COST_FILE under kind|device|band|labels|k<kernel_id> so every
     process sharing the file reproduces them and a build with other kernels screens afresh
-    (gatechain.gpu_kernel_id). The first is the default, the second the alternative the
+    (_costmodel.gpu_kernel_id). The first is the default, the second the alternative the
     device trial plays on real batches (_settings.slot). Ties go by tiebreak(c), then the
     candidates' order. Held in memo (the device's) for the process. forced (a label,
     forced_layout's) is taken as it is, unscreened and unstored; a label that is not a

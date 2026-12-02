@@ -14,7 +14,7 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from . import _core
-from .gatechain import _band_slice, _norm_profile
+from ._gatedraws import _band_slice, _norm_profile
 
 
 class Tier0Cluster(NamedTuple):

@@ -13,7 +13,7 @@ from . import _config
 from . import _core
 from . import gatechain as _gatechain
 from . import _gatedraws
-from . import _chains, _choice, _prices, _settings, _trial
+from . import _chains, _choice, _costmodel, _prices, _settings, _trial
 from ._choice import _AUTOTUNE_LOCK, _autotune_enabled, _log_autotune
 from ._filter import MatchedFilter, _from_any
 from ._gatedraws import _BEFF_MIN
@@ -378,7 +378,7 @@ class HierarchicalFilter(MatchedFilter):
 
     def _new_cpu_plan(self, chain):
         self._execution_policy = self._series_policy('hierarchical_series', chain[-1], self.ntemplates)
-        grp = int(self._execution_policy.get('series_group', _gatechain.default_series_group(self.n)))
+        grp = int(self._execution_policy.get('series_group', _costmodel.default_series_group(self.n)))
         args = (self.n, self.ndata, self.ntemplates, list(chain), grp,
                 int(getattr(self, 'k', self.n) or self.n))
         # the compiled plan that holds the templates: the first one built, which every other
@@ -414,7 +414,7 @@ class HierarchicalFilter(MatchedFilter):
     # model's screen setting for the chain; "q15=0/1" sets it where the first band has one.
     # A bank's arms (block sizes) leave a plan on DEFAULT.
     def _q15_model(self, chain):
-        """The cost model's screen setting for chain (gatechain.CostModel.first_tier)."""
+        """The cost model's screen setting for chain (_costmodel.CostModel.first_tier)."""
         with _AUTOTUNE_LOCK:
             return bool(_chains._Q15_MODEL.get((getattr(self, "_choice_key", None), tuple(chain)), False))
 
@@ -927,7 +927,7 @@ class HierarchicalFilter(MatchedFilter):
     def _direct_price(self, cm=None):
         """Ticks (or GPU anchor ns) per lag of the direct refine's window with this plan's
         taps, which the chain choice prices every chain's window by
-        (gatechain.CostModel.with_direct), or None where the direct refine does not apply:
+        (_costmodel.CostModel.with_direct), or None where the direct refine does not apply:
         off (MF_DIRECT_REFINE=0), no taps, or no reference to model it on."""
         taps = getattr(self, "_taps", None)
         if (taps is None or not _direct_refine_enabled() or self._pending_ref is None
@@ -1136,7 +1136,7 @@ class HierarchicalFilter(MatchedFilter):
         else:
             policy = self._series_policy('hierarchical_series', 0, self.ntemplates) or {}
             cm = _calibration.calibrate_costs(self.n, self.ntemplates,
-                                            group=policy.get('series_group', _gatechain.default_series_group(self.n)))
+                                            group=policy.get('series_group', _costmodel.default_series_group(self.n)))
             price = self._direct_price()
             if price is not None:
                 # The two bin fractions are a template group's own (its valid span against
@@ -1148,7 +1148,7 @@ class HierarchicalFilter(MatchedFilter):
                 step = _PRICE_FRACTION_STEP
                 mfrac = round(max(0.0, 1.0 - float(getattr(self, "_unsplit_bin_frac", 1.0))) / step) * step
                 frac = min(1.0, round(float(getattr(self, "_one_bin_frac", 1.0)) / step) * step)
-                cm = cm.with_direct(price, single_tier=_gatechain.cpu_gate_kind() != "f16",
+                cm = cm.with_direct(price, single_tier=_costmodel.cpu_gate_kind() != "f16",
                                     fraction=frac, base=0.25 * cm.refine(0.1), multi_frac=mfrac)
         is_cpu = self.device.kind == "cpu"
         if cluster_ratios is None:
@@ -1249,7 +1249,7 @@ class HierarchicalFilter(MatchedFilter):
         ordered_b0 = sorted((int(b) for b in cand_bands),
                             key=lambda b: (b != won_last, lb_by_b0[b], b))
         won = None
-        tie_slack = 1.0 + _gatechain.TIE
+        tie_slack = 1.0 + _choice.TIE
         shared = {}        # band -> the smallest screener-to-template ratio found
         whole = set()      # clustered bands whose ratio is what they can share
         for b0 in ordered_b0:
@@ -1379,7 +1379,7 @@ class HierarchicalFilter(MatchedFilter):
         direct = self._direct_key()
         csig = self._clusters_sig() if self._cal_thr is None else ()
         key = (self.n, float(snr), float(self.fd), tiers, self.search_window, prof, str(self.device),
-               _gatechain.cpu_gate_kind() if self.device.kind == "cpu" else None, direct)
+               _costmodel.cpu_gate_kind() if self.device.kind == "cpu" else None, direct)
         if csig:
             key = key + (csig,)
         with _AUTOTUNE_LOCK:

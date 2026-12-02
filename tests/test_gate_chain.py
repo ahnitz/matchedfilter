@@ -2,7 +2,7 @@ import os
 import numpy as np
 import pytest
 import matchedfilter as mf
-from matchedfilter import _calibration
+from matchedfilter import _calibration, _choice, _costmodel
 from matchedfilter import _gatedraws as gd
 import matchedfilter._core as _core
 
@@ -602,7 +602,7 @@ def _recorded_model():
     import json
     from pathlib import Path
     rec = json.loads((Path(__file__).parent / "data" / "cost_model_2048_zen5.json").read_text())
-    return mf.gatechain.CostModel.from_dict(rec["model"])
+    return _costmodel.CostModel.from_dict(rec["model"])
 
 
 def test_cost_calibration_is_sane():
@@ -621,10 +621,10 @@ def test_cost_file_reproduces_the_measured_models(monkeypatch, tmp_path):
     gc = mf.gatechain
     path = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(path))
-    monkeypatch.setattr(gc, "_COSTS", {})
+    monkeypatch.setattr(_costmodel, "_COSTS", {})
     measured = _calibration.calibrate_costs(1024, 24)
     assert path.exists()
-    monkeypatch.setattr(gc, "_COSTS", {})
+    monkeypatch.setattr(_costmodel, "_COSTS", {})
     monkeypatch.setattr(gc.np.random, "default_rng", None)    # a reload must not measure
     loaded = _calibration.calibrate_costs(1024, 24)
     assert loaded.to_dict() == measured.to_dict()
@@ -700,20 +700,19 @@ def test_choice_cache_keys_on_cost_content_not_identity(monkeypatch):
     prof = np.load(os.path.join(os.path.dirname(__file__), "data", "reference_profile_o2_h1l1_2048.npy"))
     cm = _calibration.calibrate_costs(2048, 32)
     d = cm.to_dict()
-    cheap_refine = gc.CostModel.from_dict(dict(d, refine=[(f, v * 1e-3) for f, v in d["refine"]]))
-    dear_refine = gc.CostModel.from_dict(dict(d, refine=[(f, v * 1e3) for f, v in d["refine"]]))
+    cheap_refine = _costmodel.CostModel.from_dict(dict(d, refine=[(f, v * 1e-3) for f, v in d["refine"]]))
+    dear_refine = _costmodel.CostModel.from_dict(dict(d, refine=[(f, v * 1e3) for f, v in d["refine"]]))
     a, _ = gc.choose_chain(prof, 2048, 6.0, 1e-3, cost=cheap_refine, window=(192, 1856))
     b, _ = gc.choose_chain(prof, 2048, 6.0, 1e-3, cost=dear_refine, window=(192, 1856))
     assert a["cost"] != b["cost"]
-    same = gc.CostModel.from_dict(dear_refine.to_dict())
+    same = _costmodel.CostModel.from_dict(dear_refine.to_dict())
     assert gc.choose_chain(prof, 2048, 6.0, 1e-3, cost=same, window=(192, 1856))[0] is b   # content hit
 
 
 def test_the_band_forward_is_priced_on_gpus_only():
     """Every GPU backend can claim its forward; a CPU never does (its device has a backend
     name too, AVX2/AVX3, which the pricing once took for a GPU's)."""
-    gc = mf.gatechain
-    assert gc._is_gpu("cpu") is False
+    assert _costmodel._is_gpu("cpu") is False
 
 
 def test_a_tier_that_passes_most_pairs_is_never_chosen():
@@ -741,8 +740,7 @@ def test_ties_break_deterministically():
 
 def test_legacy_host_costs_do_not_change_chain_ranking():
     import json
-    gc = mf.gatechain
-    cm = gc.CostModel(
+    cm = _costmodel.CostModel(
         2048, {256: 10.0, 512: 18.0}, {512: [(0.01, 20.0), (0.1, 18.0)]},
         [(0.001, 100.0), (0.01, 80.0)], block=300.0, feed={"band": {256: 0.0, 512: 4.0}, "full": 60.0},
         screen={256: {"dense": 6.0, "recheck": 10.0, "excess": [(0.01, 0.02), (0.1, 0.15)]}})
@@ -750,7 +748,7 @@ def test_legacy_host_costs_do_not_change_chain_ranking():
     # the fp16 coarse bound the GPU tier no longer reports
     legacy = dict(cm.to_dict(), host_call=1e20, host_block=1e15,
                   excess={"256": [[0.01, 0.02], [0.1, 0.15]]})
-    rt = gc.CostModel.from_dict(json.loads(json.dumps(legacy)))
+    rt = _costmodel.CostModel.from_dict(json.loads(json.dumps(legacy)))
     assert rt.to_dict() == cm.to_dict()
     assert rt.signature() == cm.signature()
     candidates = [((256,), [1.0, 0.01]), ((512,), [1.0, 0.002]),
@@ -768,22 +766,21 @@ def test_the_feed_is_priced_by_the_backends_own_rule():
     templates: the band forward at its widest band where the backend takes it -- its byte rule
     on the chain's modelled refine probability, as a call decides -- else the full forward."""
     import json
-    from matchedfilter.gatechain import band_forward_wanted
-    gc = mf.gatechain
+    from matchedfilter._costmodel import band_forward_wanted
     feed = {"band": {256: 0.0, 512: 4.0, 1024: 9.0}, "full": 60.0}
-    cm = gc.CostModel(2048, {256: 1.0, 512: 2.0, 1024: 4.0}, {}, [(0.01, 9.0)], block=300.0,
-                      feed=feed)
+    cm = _costmodel.CostModel(2048, {256: 1.0, 512: 2.0, 1024: 4.0}, {}, [(0.01, 9.0)], block=300.0,
+                              feed=feed)
     # B = 512: bands iff the refine probability is below (2048 - 512) / 4096 = 0.375
     assert band_forward_wanted(2048, 512, 0.0005) and not band_forward_wanted(2048, 512, 0.4)
     assert cm.feed_delta((256, 512), [1.0, 0.01, 0.0005], 100) == pytest.approx(4.0 / 100)
     assert cm.feed_delta((256, 512), [1.0, 0.5, 0.4], 100) == pytest.approx(60.0 / 100)
     assert cm.feed_delta((256,), [1.0, 0.001], 100) == 0.0
     assert cm.feed_delta((512, 1024), [1.0, 0.01, 0.3], 100) == pytest.approx(60.0 / 100)
-    cpu = gc.CostModel(2048, {256: 1.0}, {}, [(0.01, 9.0)], block=300.0)
+    cpu = _costmodel.CostModel(2048, {256: 1.0}, {}, [(0.01, 9.0)], block=300.0)
     assert cpu.feed_delta((256, 512), [1.0, 0.01, 0.0005], 100) == 0.0     # one feed
-    rt = gc.CostModel.from_dict(json.loads(json.dumps(cm.to_dict())))
+    rt = _costmodel.CostModel.from_dict(json.loads(json.dumps(cm.to_dict())))
     assert rt.feed == feed and rt.signature() == cm.signature()
-    assert gc.CostModel.from_dict(json.loads(json.dumps(cpu.to_dict()))).feed is None
+    assert _costmodel.CostModel.from_dict(json.loads(json.dumps(cpu.to_dict()))).feed is None
 
 
 def test_price_block_sizes_stops_at_the_first_dearer_size(monkeypatch):
@@ -793,7 +790,7 @@ def test_price_block_sizes_stops_at_the_first_dearer_size(monkeypatch):
     from matchedfilter import gatechain as gc
     priced = []
     # modelled cost per valid sample and template for each n (choose_chain's cost / nvalid)
-    pair = {2048: 1.00, 4096: 1.00 * (1 + gc.TIE / 2), 8192: 0.5, 16384: 9.0}
+    pair = {2048: 1.00, 4096: 1.00 * (1 + _choice.TIE / 2), 8192: 0.5, 16384: 9.0}
 
     class _Cost:
         block = 0.0
@@ -824,13 +821,12 @@ def test_calibrations_sharing_band_costs_in_any_order(monkeypatch, order):
     bands an earlier one did not. Every order calibrates, and every size gets a screen price
     for each screen band (n = 1024 before 2048 left band 1024's screen without the recheck
     job it reads: KeyError, in the nightly's reverse-order run)."""
-    gc = mf.gatechain
-    monkeypatch.setattr(gc, "_COSTS", {})
+    monkeypatch.setattr(_costmodel, "_COSTS", {})
     monkeypatch.delenv("MF_COST_FILE", raising=False)
     for n in order:
         cm = _calibration.calibrate_costs(n, 64)
         for b in gd.candidate_bands(n):
-            if gc._q15_band(b) and gc.cpu_gate_kind() != "f16":
+            if _costmodel._q15_band(b) and _costmodel.cpu_gate_kind() != "f16":
                 assert b in cm.screen and cm.screen[b]["recheck"] >= 0, (n, b)
 
 
@@ -874,7 +870,7 @@ def test_a_negative_feed_is_priced_as_none():
     """A GPU model's feed (the band forward at a chain's widest band, or the full forward,
     against the head's) cannot cost less than the head's own forward: a negative measured
     change is priced as zero, whether the model is made or read from a cost file."""
-    from matchedfilter.gatechain import CostModel
+    from matchedfilter._costmodel import CostModel
     sparse = {b: [(0.01, 1.0), (0.1, 1.0)] for b in (256, 512)}
     feed = {"band": {256: 0.0, 512: -160.0}, "full": -50.0}
     for cm in (CostModel(2048, {256: 1.0, 512: 2.0}, sparse, [(0.01, 20.0), (0.1, 10.0)],

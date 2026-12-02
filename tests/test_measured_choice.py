@@ -1,7 +1,7 @@
 """Measured choices outside a filter's joint trial: the GPU-or-CPU side of lone single-template
 calls (a paired choice played on the calls) and the offline screens that give the device trial
 its kernel shortlists (_coarse.screen, shortlist). Deterministic fake timers, no real timing."""
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel
 
 
 # ---- measured device and kernel choices ----------------------------------------------------
@@ -126,7 +126,7 @@ def test_gpu_kernel_choices_carry_their_backend_artifacts():
     for backend, (folder, _, _) in _kernel_id.BACKENDS.items():
         if folder not in _kernel_dirs.shipped():
             continue
-        ids[backend] = gc.gpu_kernel_id(backend)
+        ids[backend] = _costmodel.gpu_kernel_id(backend)
         assert ids[backend] == _kernel_id._digest(backend, _kernel_id._ids(backend))
         assert len(_kernel_id._ids(backend)) > 100
     assert len(set(ids.values())) == len(ids)

@@ -4,7 +4,7 @@ import pytest
 
 from matchedfilter import _core
 import matchedfilter as mf
-from matchedfilter import _calibration
+from matchedfilter import _calibration, _choice, _costmodel
 from matchedfilter.benchmark import _inspiral_power
 
 
@@ -176,18 +176,18 @@ def test_cost_model_prices_the_screen():
         # call takes the screen, as pick_stable takes the canonical chain).
         cq = ent["dense"] + cm.screen_reach(b, 0.01) * ent["recheck"]
         c, on = cm.first_tier(b, 0.01)
-        assert on == (cq <= cm.dense[b] * (1.0 + mf.gatechain.TIE))
+        assert on == (cq <= cm.dense[b] * (1.0 + _choice.TIE))
         assert c == (cq if on else cm.dense[b])
         assert cm.sparse_for(b, 0.05, False) == cm.sparse(b, 0.05)
         assert cm.sparse_for(b, 0.05, True) == cm._interp(ent["sparse"], 0.05)
         assert cm.unscreened().sparse_for(b, 0.05, True) == cm.sparse(b, 0.05)
     import json
-    rt = mf.gatechain.CostModel.from_dict(json.loads(json.dumps(cm.to_dict())))
+    rt = _costmodel.CostModel.from_dict(json.loads(json.dumps(cm.to_dict())))
     assert rt.signature() == cm.signature()
     legacy = cm.to_dict()
     for ent in legacy["screen"].values():
         ent.pop("sparse", None)
-    rt_legacy = mf.gatechain.CostModel.from_dict(legacy)
+    rt_legacy = _costmodel.CostModel.from_dict(legacy)
     assert rt_legacy.to_dict() == legacy
 
 

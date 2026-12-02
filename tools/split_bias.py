@@ -80,13 +80,13 @@ def _cost_model(a, n):
     """The cost model the plans are priced with (None: the operation count)."""
     if not a["cost"]:
         return None
-    from matchedfilter import gatechain as gc
+    from matchedfilter import _costmodel
     with open(a["cost"]) as f:
         rec = json.load(f)
     keys = [k for k in rec if k.startswith("%d,64," % n)]
     if not keys:
         raise SystemExit("no %d-point cost model at 64 templates in %s" % (n, a["cost"]))
-    cm = gc.CostModel.from_dict(rec[sorted(keys)[0]])
+    cm = _costmodel.CostModel.from_dict(rec[sorted(keys)[0]])
     if a["taps"]:
         lagtap = [v["value"] for k, v in rec.items() if k.startswith("choice|direct-lagtap|")]
         if not lagtap:

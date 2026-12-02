@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from matchedfilter import _calibration as cal
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 
 DATA = pathlib.Path(__file__).parent / "data"
@@ -17,7 +17,7 @@ DATA = pathlib.Path(__file__).parent / "data"
 
 def _zen5_model_2048():
     rec = json.loads((DATA / "cost_model_2048_zen5.json").read_text())
-    return gc.CostModel.from_dict(rec["model"])
+    return _costmodel.CostModel.from_dict(rec["model"])
 
 
 def _scaled_model(cm_2048, n):
@@ -40,7 +40,7 @@ def _scaled_model(cm_2048, n):
                 "excess": list(sc["excess"]),
             }
     refine = [(f, v * scale) for f, v in cm_2048._refine]
-    return gc.CostModel(n, dense, sparse, refine, block=cm_2048.block * (scale ** 1.15), screen=screen)
+    return _costmodel.CostModel(n, dense, sparse, refine, block=cm_2048.block * (scale ** 1.15), screen=screen)
 
 
 def _diverse_profiles(n):

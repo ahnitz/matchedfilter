@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import matchedfilter as mf
-from matchedfilter import _core, gatechain
+from matchedfilter import _core, _costmodel
 
 
 @pytest.fixture(params=mf.targets())
@@ -26,7 +26,7 @@ def test_effective_group_l2_adaptive_and_hierarchical_policy(monkeypatch):
 
     for n in (512, 1024, 2048, 4096, 8192):
         grp_auto = lib.ap_hmf_effective_group(n, 0)
-        grp_eff = _core.series_group(n, gatechain.default_series_group(n))
+        grp_eff = _core.series_group(n, _costmodel.default_series_group(n))
         assert grp_auto == grp_eff
         assert grp_auto >= 1
         # Active positive-frequency slab (n * 4 bytes per block) never exceeds 256 KB
@@ -38,7 +38,7 @@ def test_effective_group_l2_adaptive_and_hierarchical_policy(monkeypatch):
         assert hf._ensure().series_group() == grp_eff
 
     monkeypatch.setenv("MF_DGROUP", "16")
-    assert _core.series_group(2048, gatechain.default_series_group(2048)) == 16
+    assert _core.series_group(2048, _costmodel.default_series_group(2048)) == 16
     hf16 = mf.HierarchicalFilter(2048, 1, 4, chain=(256,), device="cpu")
     hf16.set_reference(np.ones(2048, dtype=np.float32))
     hf16.set_coarse_threshold((0.0,))

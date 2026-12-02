@@ -60,9 +60,11 @@ import; its allowlist (`UPWARD`) has been empty since 2026-10-22. From the botto
 The cost calibrations run hierarchical plans, so they live in `_calibration` (workloads),
 above the model they feed. When the package loads, `_calibration` binds its `calibrate_costs`
 to the public name `gatechain.calibrate_costs`: one function, whichever name plans, tools and
-tests call. `gatechain` also binds the cost model's names and the public names of
-`_gatedraws` under its own, so callers reach the planner's whole interface in one module;
-private names are reached in the module that defines them. A model is cached and stored under the calls it was measured with (blocks,
+tests call. Every other name has one home, the module that defines it, and the library,
+tools and tests reach it there (a patch on another module's copy would not reach its
+readers). `gatechain` re-exports only the documented names `signal_draws`,
+`noise_block_maxima`, `local_window` and `enumerate_chains` (from `_gatedraws`) and
+`CostModel` and `band_forward_wanted` (from `_costmodel`). A model is cached and stored under the calls it was measured with (blocks,
 rounds, seed) as well as n, templates and series group, so a calibration with other calls
 never hands its model to a default one.
 

@@ -7,7 +7,7 @@ from collections import OrderedDict
 import numpy as np
 import pytest
 
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 
 DATA = pathlib.Path(__file__).parent / "data"
@@ -134,7 +134,7 @@ def test_the_plan_is_the_simulations(setting, monkeypatch):
     """Planned on the law's table: the simulation's chain, thresholds within a tenth, and a
     cost within what a table's own draws move it (3-4% from seed to seed for either)."""
     p, bands, window = setting
-    cost = gc.CostModel(
+    cost = _costmodel.CostModel(
         N, {64: 30.7, 128: 57.5, 256: 140.1, 512: 378.3, 1024: 876.6},
         {b: [(0.0098, 600.0 * b / 128), (0.104, 300.0 * b / 128)] for b in (64, 128, 256, 512, 1024)},
         [(0.0098, 3388.0), (0.104, 2889.0)], block=3306.0)

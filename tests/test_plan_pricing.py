@@ -8,7 +8,7 @@ from collections import OrderedDict
 import numpy as np
 import pytest
 
-from matchedfilter import gatechain as gc
+from matchedfilter import _costmodel, gatechain as gc
 from matchedfilter import _gatedraws as gd
 
 DATA = pathlib.Path(__file__).parent / "data"
@@ -25,11 +25,11 @@ def _model(screen, ratios, direct, feed=False):
                        "excess": [(0.001, 0.0013), (0.01, 0.0118), (0.1, 0.104)],
                        "sparse": [(0.0098, 520.0 * b / 128), (0.104, 280.0 * b / 128)]}
                    for b, d in ((64, 30.7), (128, 57.5), (256, 140.1), (512, 378.3))}
-    cost = gc.CostModel(N, {64: 30.7, 128: 57.5, 256: 140.1, 512: 378.3, 1024: 876.6}, sparse,
-                        [(0.0098, 3388.0), (0.104, 2889.0)], block=3306.0, screen=screens,
-                        # a GPU's feeds: the band forward at each widest band, the full one
-                        feed=({"band": {64: 0.0, 128: -500.0, 256: -380.0, 512: -410.0, 1024: 290.0},
-                               "full": 1390.0} if feed else None))
+    cost = _costmodel.CostModel(N, {64: 30.7, 128: 57.5, 256: 140.1, 512: 378.3, 1024: 876.6}, sparse,
+                                [(0.0098, 3388.0), (0.104, 2889.0)], block=3306.0, screen=screens,
+                                # a GPU's feeds: the band forward at each widest band, the full one
+                                feed=({"band": {64: 0.0, 128: -500.0, 256: -380.0, 512: -410.0, 1024: 290.0},
+                                       "full": 1390.0} if feed else None))
     if ratios:
         cost = cost.with_tier0_cluster({64: 0.55, 128: 0.7, 256: 0.6})
     if direct:
@@ -173,19 +173,19 @@ def test_a_gpu_choice_is_the_counts_own_at_every_template_count(feed, forced, sh
     p = np.load(DATA / "reference_profile_o2_h1l1_2048.npy").astype(np.float64)
     sparse = {b: [(0.0098, 600.0 * b / 128), (0.05, 420.0 * b / 128), (0.104, 300.0 * b / 128)]
               for b in BANDS}
-    cost = gc.CostModel(N, {64: 30.7, 128: 57.5, 256: 140.1, 512: 378.3, 1024: 876.6}, sparse,
-                        [(0.0098, 3388.0), (0.104, 2889.0)], block=3306.0, feed=feed)
+    cost = _costmodel.CostModel(N, {64: 30.7, 128: 57.5, 256: 140.1, 512: 378.3, 1024: 876.6}, sparse,
+                                [(0.0098, 3388.0), (0.104, 2889.0)], block=3306.0, feed=feed)
     counts = list(range(1, 25)) + [64, 96, 319]
-    pn = gc.profile_class(p, N)
+    pn = gd.profile_class(p, N)
     c_bands, k0s, bands = pn.band_offsets()
-    nsamp, nsim = gc.model_draws(1e-3)
+    nsamp, nsim = gd.model_draws(1e-3)
 
     def described(choice):
         best, every = choice
         return (tuple(best["chain"]), [(tuple(d["chain"]), d["cost"], d["q15"], d["offsets"],
                                         tuple(d["search"]["thresholds"]), tuple(d["thresholds"]),
                                         d["halfwidth"]) for d in every])
-    fresh = {nt: described(gc._choose_chain(pn.profile, N, SNR, 1e-3, cost, 3, gc._MIN_BAND, nsim, None,
+    fresh = {nt: described(gc._choose_chain(pn.profile, N, SNR, 1e-3, cost, 3, gd._MIN_BAND, nsim, None,
                                             nt, nsamp, bands=bands,
                                             offsets_by_band=dict(zip(c_bands, k0s))))
              for nt in counts}
