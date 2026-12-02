@@ -122,3 +122,34 @@ def test_no_call_tiles_unless_tile_bytes_is_given(monkeypatch):
         assert not compiled and not t["ephemeral_used"]
     _run(corr, leaf, pair, True, tile_bytes=1 << 18)
     assert len(compiled) == 1
+
+
+def test_a_shorter_series_then_more_detectors_reads_no_stale_scratch():
+    """The tiled schedule keeps one scratch pool on the middle bank between calls. A call
+    with a shorter series and fewer detectors than the one before uses only part of it;
+    the next call, with that series length and more detectors, uses rows the first call
+    wrote. Its leaves must read zeros there, as the untiled schedule's do, where their
+    windows reach beyond what the correlation writes. (Peaks that do not exist were
+    reported from the third call on.)"""
+    corr, leaf, _ = _banks()
+
+    def run(length, detectors, seed, tile_bytes):
+        rng = np.random.default_rng(seed)
+        series = [rng.standard_normal(length).astype(np.float32) * 3 for _ in range(detectors)]
+        outs = [np.zeros((4, length), np.complex64) for _ in series]
+        corr_jobs = [(corr, s, dict(windows=[(5000, length - 5000)], out=o))
+                     for s, o in zip(series, outs)]
+        # leaf windows wider than the correlation's: blocks at the ends read unwritten scratch
+        leaf_jobs = [(leaf, o[k], dict(windows=[(3000, length - 3000)]))
+                     for o in outs for k in range(4)]
+        return TimeDomainFilterBank.correlate_and_filter_many(corr_jobs, leaf_jobs,
+                                                              tile_bytes=tile_bytes)
+
+    for call, (length, detectors) in enumerate([(1 << 16, 2), (1 << 15, 1), (1 << 15, 2)]):
+        tiled = run(length, detectors, call, 1 << 18)
+        untiled = run(length, detectors, call, 0)
+        assert sum(r.snr.size for r in untiled) > 0
+        for a, b in zip(tiled, untiled):
+            np.testing.assert_array_equal(a.template_indices, b.template_indices)
+            np.testing.assert_array_equal(a.sample_indices, b.sample_indices)
+            np.testing.assert_array_equal(a.snr, b.snr)

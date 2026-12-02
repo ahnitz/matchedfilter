@@ -2497,7 +2497,11 @@ static int hmf_run_schedule(HMFTableObject *self,const hmf_slot *slots,const hmf
       int64_t *st=(int64_t*)tiles[f[1]].ptr;
       if(tiles[f[1]].len<16 || f[5]<0 || f[5]*8>tiles[f[4]].len) HMF_BAD();
       if(st[0]!=f[2] || st[1]!=f[3]){
-        memset(tiles[f[4]].ptr,0,(size_t)f[5]*8);
+        /* A new layout: the whole pool is zeroed, not only the samples this call uses. The
+           state below forgets every row's written span, so a sample left from the earlier
+           layout beyond this call's use would be read as zero by a later call of the same
+           layout that uses more of the pool (more detectors). */
+        memset(tiles[f[4]].ptr,0,(size_t)tiles[f[4]].len);
         memset(st+2,0,(size_t)tiles[f[1]].len-16);
         st[0]=f[2]; st[1]=f[3];
       }
