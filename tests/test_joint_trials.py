@@ -740,13 +740,12 @@ def test_a_candidate_layout_that_fails_to_build_leaves_the_bank_filtering_as_bef
         pytest.skip("the model offered one block size only")
     data = _data(rng)
     before = _peaks(bank.filter_series(data))
-    real, built = td._TemplateGroup, []
+    real = td._TemplateGroup
 
     def failing(*args, **kwargs):
-        built.append(1)
-        if len(built) == 2:
-            raise MemoryError("simulated")
-        return real(*args, **kwargs)
+        # the first group of the first candidate built: the second block size's layout,
+        # which always differs from the one in use (the model's may coincide with it)
+        raise MemoryError("simulated")
 
     monkeypatch.setattr(td, "_TemplateGroup", failing)
     with pytest.raises(MemoryError):
