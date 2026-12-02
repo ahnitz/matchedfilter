@@ -133,5 +133,8 @@ def test_a_gpu_record_is_reproducible_from_its_seed(tmp_path, capsys):
     seed = tmp_path / "seed.json"
     a = _record_synthetic(tmp_path, "a.npz", seed, device)
     b = _record_synthetic(tmp_path, "b.npz", seed, device)
-    assert golden.main(["compare", str(a), str(b)]) == 0
-    assert "0 differ" in capsys.readouterr().out
+    status = golden.main(["compare", str(a), str(b)])
+    out = capsys.readouterr().out
+    # the comparison's own account of what differs, in the failure: this has failed on the
+    # macOS Metal runner (2026-12-02) where only the assertion can be read
+    assert status == 0 and "0 differ" in out, out[-1500:]
