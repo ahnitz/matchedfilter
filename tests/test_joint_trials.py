@@ -776,3 +776,44 @@ def test_a_lock_whose_layout_fails_to_build_leaves_the_bank_filtering(monkeypatc
     assert got[0] == want[0] and len(want[0]) > 0
     np.testing.assert_array_equal(got[1], want[1])
     assert all(bank.get_block_length(t) == n for t, _, n in got[0])
+
+
+def _loud(results, floor=8.0):
+    """The peaks above `floor`, as a sorted list of (template, sample), and their SNRs."""
+    keep = np.abs(results.snr) >= floor
+    order = np.lexsort((results.sample_indices[keep], results.template_indices[keep]))
+    return (list(zip(results.template_indices[keep][order].tolist(),
+                     results.sample_indices[keep][order].tolist())), results.snr[keep][order])
+
+
+def test_whichever_arm_wins_every_call_gives_the_loud_peaks_of_a_bank_without_a_trial(
+        monkeypatch, affordable):
+    """A trial changes how a bank computes, never what a caller is owed. For each arm in
+    turn made the winner, every call of the bank -- during the rounds, at the switch and
+    after the lock -- returns the loud peaks (well above threshold, where no gate may
+    dismiss) of a bank that runs with autotune off, at the same samples with the same SNR."""
+    data = _data(np.random.default_rng(5))
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    plain, _ = _inspiral_bank()
+    want = _loud(plain.filter_series(data))
+    assert len(want[0]) > 20
+    monkeypatch.setenv("MF_AUTOTUNE", "1")
+    probe, _ = _inspiral_bank()
+    arms = [a for a in probe._joint_arms() if a != _trial.DEFAULT]
+    assert len(arms) >= 2
+    real = td._arm_cost
+    for winner in arms:
+        mf.clear_autotune_cache()
+
+        def cost(tr, label, seconds, calls, life, templates, winner=winner):
+            real(tr, label, seconds, calls, life, templates)      # keeps the record of the call
+            return 0.4 if label == winner else 1.0
+
+        monkeypatch.setattr(td, "_arm_cost", cost)
+        bank, _ = _inspiral_bank()
+        for call in range(_calls_to_lock(bank) + 2):
+            got = _loud(TimeDomainFilterBank.filter_series_many([(bank, data, {})])[0])
+            assert got[0] == want[0], (winner, call)
+            np.testing.assert_allclose(got[1], want[1], rtol=1e-4, err_msg="%s call %d" % (winner, call))
+        assert not bank._in_trial
+        assert _trial.winner(td._trial_key(bank)).split(",")[0] == winner.split(",")[0]
