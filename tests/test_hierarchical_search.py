@@ -265,6 +265,22 @@ def test_a_channel_without_an_envelope_reports_peaks_above_the_threshold_only():
     assert with_envelope.min() < T <= with_envelope.max()        # the other channel's dip is honoured
 
 
+def test_a_chunk_with_no_window_runs_no_hook():
+    """A chunk in which the windows callable gives no leaf a window in any channel is not
+    computed: on_series, on_peaks and on_chunk run for the other chunks only, so a caller
+    that keeps a record per chunk in a hook must not expect one for it."""
+    rng = np.random.default_rng(8)
+    root = _tree(rng, inner_counts=(301,))
+    inputs = _inputs(rng, nblocks=3)
+    search = HierarchicalSearch([root], threshold=0.0, leaf_options=LEAF)
+    seen = {"series": set(), "peaks": set(), "chunk": set()}
+    search.run(inputs, windows=lambda leaf, chunk, channel, extra: [] if chunk == 1 else None,
+               on_series=lambda ctx: seen["series"].add(ctx.chunk),
+               on_peaks=lambda ctx: seen["peaks"].add(ctx.chunk),
+               on_chunk=lambda ctx: seen["chunk"].add(ctx.chunk))
+    assert seen == {"series": {0, 2}, "peaks": {0, 2}, "chunk": {0, 2}}
+
+
 def test_an_envelope_below_its_floor_is_an_error():
     rng = np.random.default_rng(6)
     root = _tree(rng, inner_counts=(301,))

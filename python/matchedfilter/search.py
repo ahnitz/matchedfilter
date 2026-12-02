@@ -981,6 +981,9 @@ class HierarchicalSearch:
             ``on_peaks(PeaksContext)`` runs per leaf per chunk.
         on_chunk : callable, optional
             ``on_chunk(ChunkContext)`` runs after a chunk.
+
+        A chunk in which no leaf has a window in any channel (``windows`` returned nothing
+        for it) is not computed at all: none of the three hooks runs for it.
         """
         # A GPU search's plans take their scratch from the device's arena while it runs
         # (_gpuhost.Arena, _gpuroot.device_arena); it keeps the arena between its runs, until
