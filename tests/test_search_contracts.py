@@ -272,8 +272,11 @@ def test_chain_choice_is_shared_across_groups():
     assert len(mf.get_autotune_state()["choices"]) == 1
 
 
-def test_autotune_threshold_contract_during_tuning():
-    """Verify that during active tuning (candidate switching), noise threshold contract is never violated."""
+def test_noise_alone_gives_almost_no_peaks_above_threshold():
+    """A hierarchical bank on white noise at threshold 6: 128 templates over 123,000 samples
+    expect about 0.2 peaks from the noise's own tail (exp(-18) per sample), so more than two
+    means a gate or a threshold is wrong. (This was named for the autotune trial, which a
+    bank without a bin size, called once, never runs.)"""
     mf.clear_autotune_cache()
     N_ser = 131072
     rng = np.random.default_rng(777)
@@ -283,7 +286,6 @@ def test_autotune_threshold_contract_during_tuning():
     bank_taps, bank_counts = _load_or_generate_bank(T_req=128)
     ref_w = _compute_reference_spectrum(bank_taps, bank_counts, nfft=2048)
 
-    # Force autotuning by running short series segments across candidate trials
     bank = TimeDomainFilterBank(
         bank_taps, bank_counts,
         tap_sample_rate=2048, data_sample_rate=2048,
@@ -293,7 +295,7 @@ def test_autotune_threshold_contract_during_tuning():
     res = bank.filter_series(noise_ser, windows=valid_slice)
 
     n_trigs = len(res[0]) if res is not None else 0
-    assert n_trigs <= 2, f"Active autotuning produced {n_trigs} false triggers at threshold 6.0!"
+    assert n_trigs <= 2, f"{n_trigs} peaks above threshold 6.0 in noise"
 
 
 def test_autotune_environment_bypass():

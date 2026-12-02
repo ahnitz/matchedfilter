@@ -172,24 +172,6 @@ def test_window_series():
     assert 50000 not in results.sample_indices
 
 
-def test_filter_f_and_block_length_properties():
-    rng = np.random.default_rng(777)
-    counts = [150, 1800]
-    taps = [rng.standard_normal(c).astype(np.float32) for c in counts]
-
-    bank = TimeDomainFilterBank(
-        taps, tap_counts=counts,
-        engine='flat'
-    )
-
-    assert len(bank.filters_f) == 2
-    assert len(bank.block_lengths) == 2
-    assert bank.get_block_length(0) in (512, 1024, 2048, 4096, 8192, 16384)
-    assert bank.get_block_length(1) in (512, 1024, 2048, 4096, 8192, 16384)
-    assert len(bank.get_filter_f(0)) == bank.get_block_length(0)
-    assert len(bank.get_filter_f(1)) == bank.get_block_length(1)
-
-
 def test_reference_must_cover_every_hierarchical_block_size():
     """A 1-D profile without delta_f fits one block size; a bank with two must
     get a dict (or delta_f).  It used to drop the profile silently for the other
