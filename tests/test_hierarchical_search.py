@@ -382,9 +382,10 @@ def test_hierarchy_construction_and_envelope_contracts():
                  on_series=lambda ctx: {c: (lambda t: np.full(t.shape, np.nan)) for c in ctx.channels})
 
 
-def test_min_pad_and_support_bounds_checked_in_hooks():
+@pytest.mark.parametrize("count", [33, 32], ids=["odd-length", "even-length"])
+def test_min_pad_and_support_bounds_checked_in_hooks(count):
     rng = np.random.default_rng(10)
-    lf = Leaf(_complex_taps(rng, (33,)), (33,), node_id="leaf")
+    lf = Leaf(_complex_taps(rng, (count,)), (count,), node_id="leaf")
     inner = Inner(_real_taps(rng, 65), children=[lf], node_id="inner")
     root = Root(_spec(rng), BAND, children=[inner], node_id="root")
     inputs = _inputs(rng, nblocks=1, channels=("A", "B"))
@@ -416,10 +417,27 @@ def test_min_pad_and_support_bounds_checked_in_hooks():
         edge = sup_b[0][1]
         with pytest.raises(ValueError, match="outside computed series support"):
             ctx.refilter("B", windows=slice(edge - 50, edge), binsize=64, threshold=0.0)
-        longest = int(search.leaf_bank(ctx.root, ctx.leaf, "B").effective_data_counts.max())
+        bank = search.leaf_bank(ctx.root, ctx.leaf, "B")
+        longest = int(bank.effective_data_counts.max())
         inside = ctx.refilter("B", windows=slice(edge - longest - 50, edge - longest),
                               binsize=64, threshold=0.0)
         assert len(inside.snr) > 0
+        # The exact bounds: a template reads count // 2 samples before a sample and the rest
+        # after it (tests/test_peak_contract.py), so a window may start that many samples
+        # after the support's start and end count - 1 - count // 2 before its end, no closer.
+        before = longest // 2
+        after = longest - 1 - before
+        start = sup_b[0][0]
+        ctx.refilter("B", windows=slice(start + before, start + before + 50), binsize=64,
+                     threshold=0.0)
+        ctx.refilter("B", windows=slice(edge - after - 50, edge - after), binsize=64,
+                     threshold=0.0)
+        with pytest.raises(ValueError, match="outside computed series support"):
+            ctx.refilter("B", windows=slice(start + before - 1, start + before + 50),
+                         binsize=64, threshold=0.0)
+        with pytest.raises(ValueError, match="outside computed series support"):
+            ctx.refilter("B", windows=slice(edge - after - 50, edge - after + 1), binsize=64,
+                         threshold=0.0)
         # Channel A had empty windows -> empty support -> refilter on A raises ValueError
         assert ctx.support("A") == []
         with pytest.raises(ValueError, match="outside computed series support"):

@@ -66,3 +66,37 @@ def test_a_result_whose_run_failed_is_an_error_for_its_caller_too():
     with pytest.raises(RuntimeError, match="lost"):
         pending()
     assert isinstance(pending, _gpu_cache.Pending)
+
+
+def test_one_failed_result_does_not_stop_the_others_being_collected():
+    """Whatever frees or reuses device buffers first collects every result in flight
+    (_drain). One whose run fails must not leave the later ones uncollected, reading
+    buffers that are then freed: all are collected, and the first error is raised after."""
+    ctx = sim_driver.Context()
+    collected = []
+
+    def failing():
+        raise OSError("device lost")
+
+    first = ctx._track(failing)
+    second = ctx._track(lambda: collected.append("second") or "value")
+    with pytest.raises(OSError):
+        ctx._drain()
+    assert collected == ["second"] and second() == "value"
+    with pytest.raises(RuntimeError, match="lost"):
+        first()
+
+
+def test_a_readback_that_failed_when_taken_is_an_error_when_asked_for_again():
+    """An assembly takes a result's readback directly (take). If waiting for it fails, the
+    result raises when asked for again -- not None."""
+    ctx = sim_driver.Context()
+
+    def failing():
+        raise OSError("device lost")
+
+    pending = ctx._track(lambda: "unused", live=failing)
+    with pytest.raises(OSError):
+        pending.take()
+    with pytest.raises(RuntimeError, match="lost"):
+        pending()

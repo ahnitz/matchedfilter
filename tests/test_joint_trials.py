@@ -749,6 +749,34 @@ def test_a_candidate_layout_that_fails_to_build_leaves_the_bank_filtering_as_bef
     np.testing.assert_array_equal(after[1], before[1])
 
 
+def test_a_candidate_whose_plans_fail_to_resolve_leaves_the_bank_on_its_layout(monkeypatch, affordable):
+    """The first round also resolves each candidate layout's plans (their chains). If that
+    fails for a candidate after its layout was built and switched to, the bank goes back to
+    the layout it was on: it is called by its arm's name, so it must not be left running
+    another arm's layout."""
+    from matchedfilter import HierarchicalFilter
+    bank, rng = _inspiral_bank()
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
+    data = _data(rng)
+    before = _peaks(bank.filter_series(data))
+    home = bank._built
+    real = HierarchicalFilter.arm_configs
+
+    def failing(self, label):
+        if bank._layout_rank != 0:                           # a candidate's plan
+            raise MemoryError("simulated")
+        return real(self, label)
+
+    monkeypatch.setattr(HierarchicalFilter, "arm_configs", failing)
+    with pytest.raises(MemoryError):
+        TimeDomainFilterBank.filter_series_many([(bank, data, {})])
+    monkeypatch.setattr(HierarchicalFilter, "arm_configs", real)
+    assert bank._layout_rank == 0 and bank._built is home
+    after = _peaks(bank.filter_series(data))
+    assert after[0] == before[0]
+    np.testing.assert_array_equal(after[1], before[1])
+
+
 def test_a_lock_whose_layout_fails_to_build_leaves_the_bank_filtering(monkeypatch, affordable):
     """A bank the trial never sampled frees its layout before it builds the winner's (two
     layouts never share memory). If that build fails, the error reaches the caller and the
@@ -777,6 +805,9 @@ def test_a_lock_whose_layout_fails_to_build_leaves_the_bank_filtering(monkeypatc
     assert got[0] == want[0] and len(want[0]) > 0
     np.testing.assert_array_equal(got[1], want[1])
     assert all(bank.get_block_length(t) == n for t, _, n in got[0])
+    # and its trial is over for it: on the default, it neither tries that layout again nor
+    # plays further rounds
+    assert not bank._in_trial and bank._bank_arm == _trial.DEFAULT
 
 
 def _loud(results, floor=8.0):
@@ -818,3 +849,56 @@ def test_whichever_arm_wins_every_call_gives_the_loud_peaks_of_a_bank_without_a_
             np.testing.assert_allclose(got[1], want[1], rtol=1e-4, err_msg="%s call %d" % (winner, call))
         assert not bank._in_trial
         assert _trial.winner(_banktrial._trial_key(bank)).split(",")[0] == winner.split(",")[0]
+
+
+def _decide_for_another_size(monkeypatch, bank, data):
+    """Play the bank's trial through filter_series_many until its round decides for the first
+    other block size; returns the results of that deciding call."""
+    other = next(a for a in bank._joint_arms() if a.startswith("n="))
+    real = _banktrial._arm_cost
+
+    def cost(tr, label, seconds, calls, life, templates):
+        real(tr, label, seconds, calls, life, templates)
+        return 0.4 if label == other else 1.0
+
+    monkeypatch.setattr(_banktrial, "_arm_cost", cost)
+    for _ in range(_calls_to_lock(bank)):
+        out = TimeDomainFilterBank.filter_series_many([(bank, data, {})])[0]
+        if _trial.winner(_banktrial._trial_key(bank)) is not None:
+            return out
+    raise AssertionError("the trial did not decide")
+
+
+def test_a_bank_called_on_its_own_takes_the_winner_too(monkeypatch, affordable):
+    """After the round that decides its trial a bank is still as that round's results were
+    made. Its next full call takes the winner -- also a call of its own (filter_series), not
+    only a batch -- and frees the other layouts. (A bank only ever called directly after
+    the decision stayed in its trial for good, holding every candidate layout.)"""
+    bank, rng = _inspiral_bank()
+    data = _data(rng)
+    decided = _decide_for_another_size(monkeypatch, bank, data)
+    assert bank._in_trial and bank._layouts is not None       # as the deciding call left it
+    assert set(decided.block_lengths.tolist()) == {bank.get_block_length(0)}
+    out = bank.filter_series(data)
+    assert not bank._in_trial and bank._layouts is None
+    assert bank._bank_arm == _trial.winner(_banktrial._trial_key(bank))
+    assert set(out.block_lengths.tolist()) == {bank.get_block_length(0)}
+
+
+def test_a_bank_whose_results_are_being_read_stays_as_they_were_made(monkeypatch, affordable):
+    """While a caller reads a bank's last results (a search's hook: _banktrial.reading), a
+    call it makes on the bank, full or not, leaves the bank's block lengths and filters as
+    those results were made; the winner is taken at the first call after the reading."""
+    bank, rng = _inspiral_bank()
+    data = _data(rng)
+    decided = _decide_for_another_size(monkeypatch, bank, data)
+    lengths = set(decided.block_lengths.tolist())
+    held = bank._built
+    with _banktrial.reading([bank]):
+        again = bank.filter_series(data)
+        many = TimeDomainFilterBank.filter_series_many([(bank, data, {})])[0]
+        assert set(again.block_lengths.tolist()) == set(many.block_lengths.tolist()) == lengths
+        # the same layout object, still in its trial, with its candidates
+        assert bank._built is held and bank._in_trial and bank._layouts is not None
+    bank.filter_series(data)
+    assert not bank._in_trial and bank._layouts is None

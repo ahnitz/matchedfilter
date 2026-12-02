@@ -144,3 +144,30 @@ def test_every_gate_chain_gives_the_loud_peaks_of_the_flat_engine(monkeypatch, c
     assert got_at == want_at
     np.testing.assert_allclose(got_snr, want_snr, rtol=1e-4)
     _assert_peaks_describe_their_blocks(bank, series, got, WHOLE)
+
+
+@pytest.mark.parametrize("count", [512, 511])
+def test_a_peak_reads_half_the_template_to_each_side(count):
+    """Which series samples a peak at sample t depends on: the template's centre tap is tap
+    count // 2, so the peak reads the count // 2 samples before t and the
+    count - 1 - count // 2 after it, and no others. A caller that pads or checks support
+    around a window (a search's refilter) relies on exactly this, for even and odd lengths."""
+    rng = np.random.default_rng(3)
+    taps = rng.standard_normal(count).astype(np.float32)
+    bank = TimeDomainFilterBank([taps], tap_counts=[count], engine="flat", threshold=0.0,
+                                binsize=1)
+    series = (rng.standard_normal(8192) + 0j).astype(np.complex64)
+    t, before, after = 4000, count // 2, count - 1 - count // 2
+
+    def value(changed):
+        x = series.copy()
+        x[changed] += 100.0
+        return bank.filter_series(x, windows=[(t, t + 1)]).snr[0]
+
+    base = bank.filter_series(series, windows=[(t, t + 1)]).snr[0]
+    # a change of 100 at a sample the peak reads moves it by 100 times that sample's tap (the
+    # first tap for the earliest sample read, the last for the latest); at a sample it does
+    # not read, by the transform's rounding only
+    assert abs(value(t - before) - base) == pytest.approx(100 * abs(taps[0]), abs=1e-3)
+    assert abs(value(t + after) - base) == pytest.approx(100 * abs(taps[-1]), abs=1e-3)
+    assert abs(value(t - before - 1) - base) < 1e-3 and abs(value(t + after + 1) - base) < 1e-3

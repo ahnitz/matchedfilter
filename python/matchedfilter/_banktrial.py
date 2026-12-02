@@ -21,6 +21,7 @@ reaches every caller.
 
 import time
 import weakref
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -250,6 +251,35 @@ def _bank_lock(bank):
     return _trial.winner(_trial_key(bank), _bank_judge(bank))
 
 
+@contextmanager
+def reading(banks):
+    """While a caller's hook reads the results of these banks' last calls (their peaks, with
+    the banks' block lengths and filters), the banks stay as those results were made: a call
+    the hook makes on one of them, full or of one template, neither takes a decided trial's
+    winner nor plays a round. A search holds its leaf banks so while its on_peaks hooks run."""
+    banks = list(banks)
+    for bank in banks:
+        bank._readers = getattr(bank, "_readers", 0) + 1
+    try:
+        yield
+    finally:
+        for bank in banks:
+            bank._readers -= 1
+
+
+def take_lock(bank):
+    """Move a bank to its trial's winner if the trial has decided, the bank has not yet taken
+    it, and nobody is reading the bank's last results (reading). The round that decides a
+    trial leaves its banks as their returned results were made (_trial.run_round), so the
+    winner is taken at the start of a bank's next full call -- a batch (_joint_round), a call
+    of its own (TimeDomainFilterBank.filter_series) -- or by its search before a chunk.
+    Returns nothing."""
+    if getattr(bank, "_in_trial", False) and not getattr(bank, "_readers", 0):
+        won = _bank_lock(bank)
+        if won is not None:
+            bank._lock_arm(won)
+
+
 def _note_setup(tr, bank):
     """Keep a sampled bank's setup per layout for the trial, once it has built its candidate
     layouts (_prepare_arms: every one, or those of the arms live when it was first sampled):
@@ -335,7 +365,8 @@ def _joint_round(jobs):
     groups = {}
     here = {}                       # bank -> its jobs (calls) in this batch
     for bank, _, kw in jobs:
-        if (kw or {}).get("template_index") is not None or not getattr(bank, '_in_trial', False):
+        if ((kw or {}).get("template_index") is not None or not getattr(bank, '_in_trial', False)
+                or getattr(bank, "_readers", 0)):          # (a hook is reading its last results)
             continue
         bank._calls_seen = getattr(bank, "_calls_seen", 0) + 1      # its life so far (_life)
         here[id(bank)] = here.get(id(bank), 0) + 1

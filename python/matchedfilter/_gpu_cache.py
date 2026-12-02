@@ -65,7 +65,11 @@ class Pending:
             return False, self()
         self._forget()
         live, self.fn, self.live = self.live, None, None
-        return True, live()
+        try:
+            return True, live()
+        except BaseException as error:
+            self.error = error               # asked for again, it raises (__call__)
+            raise
 
 
 class InputUploads:
@@ -89,9 +93,18 @@ class InputUploads:
             pending()
 
     def _drain(self):
-        """Finish every in-flight dispatch, keeping its result for its caller."""
+        """Finish every in-flight dispatch, keeping its result for its caller. One that fails
+        does not stop the others (their buffers may be freed next): the first error is raised
+        once every dispatch has been collected, and the failed result raises again for its
+        own caller (Pending)."""
+        first = None
         for pending in list(self.__dict__.get("_inflight", {}).values()):
-            pending()
+            try:
+                pending()
+            except Exception as error:
+                first = first or error
+        if first is not None:
+            raise first
 
     def _input_uploads(self, key, data, tmpl, upload_data, upload_tmpl):
         """Invalidate all resident copies when an input changes.

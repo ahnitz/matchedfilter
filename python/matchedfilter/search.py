@@ -332,8 +332,8 @@ class PeaksContext:
         Raises
         ------
         ValueError
-            If the windows, widened by the samples a template reads around them (half the
-            longest template filtered, to each side), fall outside the parent series'
+            If the windows, widened by the samples a template reads around them (about half
+            the longest template filtered, to each side), fall outside the parent series'
             computed support (:meth:`support`): the series holds zeros there, and peaks
             computed from them would be wrong.
         """
@@ -354,16 +354,19 @@ class PeaksContext:
         sup = self.support(channel)
         search = self._search
         bank = search.leaf_bank(self.root, self.leaf, channel)
-        # A template reads the parent series half its length to each side of a sample, and
-        # the series holds zeros where it was not computed: the windows and that reach must
-        # lie in the support (the series' own ends are zeros for the bank too).
-        counts = bank.effective_data_counts
-        longest = int(counts[template_index] if template_index is not None else counts.max())
-        reach = [(max(a - (longest - 1) // 2, 0), min(b + longest // 2, len(ser))) for a, b in req]
+        # A template reads the parent series around a sample -- its centre tap is tap
+        # count // 2, so that many taps before the sample and the rest after, in data samples
+        # -- and the series holds zeros where it was not computed: the windows and that reach
+        # must lie in the support (the series' own ends are zeros for the bank too).
+        which = slice(None) if template_index is None else [template_index]
+        before = np.ceil((np.asarray(bank.tap_counts)[which] // 2) / bank.rate_ratio).astype(np.int64)
+        after = np.asarray(bank.effective_data_counts)[which] - 1 - before
+        before, after = int(before.max()), int(after.max())
+        reach = [(max(a - before, 0), min(b + after, len(ser))) for a, b in req]
         if not _spans_cover(sup, reach):
-            raise ValueError("refilter windows %r in channel %r, with the %d samples a template "
-                             "reads around them, lie outside computed series support %r"
-                             % (windows, channel, longest, sup))
+            raise ValueError("refilter windows %r in channel %r, with the %d samples before "
+                             "and %d after that a template reads around them, lie outside "
+                             "computed series support %r" % (windows, channel, before, after, sup))
         return bank.filter_series(ser, windows=windows, binsize=binsize,
                                   threshold=threshold, template_index=template_index,
                                   profile=search._call_profile(self.root, channel))
@@ -669,7 +672,10 @@ class HierarchicalSearch:
     envelope_floor : float, optional
         The least value any threshold envelope a hook returns may take (default 1:
         envelopes only raise the threshold). Leaf banks are calibrated at
-        T * envelope_floor, so no envelope can need a peak their gates dismissed.
+        T * envelope_floor, so no envelope can need a peak their gates dismissed. A channel
+        given no envelope is held to T (an envelope of 1) when the floor is below 1; with a
+        floor above 1 its peaks are those at or above T * envelope_floor, the least the
+        banks find.
     leaf_options : dict, optional
         Keyword arguments for each leaf's :class:`TimeDomainFilterBank` (engine,
         false_dismissal, binsize, coarse_band_hz, first_stage_snr, device, fft_lengths,
@@ -1276,15 +1282,12 @@ class HierarchicalSearch:
                 _parse_device(self.leaf_options.get("device")).kind == "cpu"
                 and all(self._inner[id(node)]._alloc is None
                         for node in self._inner_below(root)))
-        if ok and not playing():
+        if not playing():
             # A bank of the round that decided its trial takes the winner at its next call,
             # which a leaf with no window left never makes: take it here, before the chunk,
-            # when the last chunk's hooks have run.
+            # when the last chunk's hooks have run (on any device).
             for b in self._leaf_banks.values():
-                if getattr(b, "_in_trial", False):
-                    won = _banktrial._bank_lock(b)
-                    if won is not None:
-                        b._lock_arm(won)
+                _banktrial.take_lock(b)
         return ok and not playing() and not any(
             getattr(b, "_in_trial", False) for b in self._leaf_banks.values())
 
@@ -1514,9 +1517,12 @@ class HierarchicalSearch:
         if step.on_peaks is not None:
             t0 = time.perf_counter()
             compute0 = _steps.STEP_COMPUTE_SECONDS
-            for lf, peaks, scales in found:
-                step.on_peaks(PeaksContext(self, step.root, lf, step.chunk, step.active,
-                                           step.tags, peaks, step.held, scales, step.support))
+            # the leaf banks stay as these peaks were made while the hooks read them
+            with _banktrial.reading(self._leaf_banks.values()):
+                for lf, peaks, scales in found:
+                    step.on_peaks(PeaksContext(self, step.root, lf, step.chunk, step.active,
+                                               step.tags, peaks, step.held, scales,
+                                               step.support))
             self.timings["hooks"] += time.perf_counter() - t0
             self.timings["hooks_compute"] += _steps.STEP_COMPUTE_SECONDS - compute0
 

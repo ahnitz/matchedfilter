@@ -1570,6 +1570,9 @@ class TimeDomainFilterBank:
                     self.chosen_layout = [(int(e - b), int(n)) for b, e, n, _ in self._built_layout]
                     self._reapply_references()
                     self._state_version = getattr(self, '_state_version', 0) + 1
+                    # its trial is over for this bank: it stays on the default, and does not
+                    # try the winner's layout again or play further rounds
+                    self._bank_arm, self._in_trial = _trial.DEFAULT, False
                     raise
                 finally:
                     self._tap_donor = None
@@ -1862,6 +1865,10 @@ class TimeDomainFilterBank:
         W, cache_key = self._call_windows(windows, S)
         if W.shape[0] == 0:
             return _EMPTY_FILTER_RESULTS
+
+        if template_index is None and not playing():
+            # a full call first takes the winner of a trial that has decided, as a batch does
+            _banktrial.take_lock(self)
 
         if template_index is not None:
             if template_index < 0 or template_index >= self.n_templates:

@@ -32,6 +32,24 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Changed
 
+- These now raise where they returned wrong or stale results:
+  `PeaksContext.refilter` with windows whose templates would read beyond the parent series'
+  computed support (`ValueError`; a template reads `count // 2` samples before a sample
+  and `count - 1 - count // 2` after it); `set_reference` with a fine-grid reference that
+  has no power on a block size's grid, as after being zeroed in place (`ValueError`; the
+  earlier calibration had stayed in force); a result whose assembly or device run failed,
+  when asked for again (`RuntimeError`; it answered empty or `None`); a filtering call with
+  `profile=None` on a bank whose profiles all have names (`ValueError`; it ran the first
+  profile); a bin size of 2**24 samples or more (`ValueError` naming it).
+- No hook runs for a chunk in which no leaf has a window (documented; unchanged).
+- The bank's joint trial lives in `matchedfilter._banktrial`, the step tables in
+  `matchedfilter._steps` and the CPU follow-up path in `matchedfilter._followup_cpu`
+  (private modules; out of `time_domain` and `_batches`). `matchedfilter.gatechain` no
+  longer re-binds the private names of `_costmodel`, `_costfile`, `_gatedraws` and
+  `_choice`; scripts that reached `gatechain.cpu_gate_kind`, `gpu_kernel_id`,
+  `default_series_group`, `TIE`, `store_choice`, `stored_choice`, `model_draws`,
+  `band_offset`, `usable_bands` or `profile_class` import them from their modules.
+
 - A measured choice's trial may not cost more than all the work its decision can change over
   the life the library knows (`_choice.Choice.afford`). Otherwise the preference runs for now,
   nothing is stored, and the next decision point asks again. The bank's joint trial is the one
@@ -124,6 +142,31 @@ Alpha releases may change the API. Pin a version for reproducible work.
   every trigger are unchanged.
 
 ### Fixed
+
+- A bank's joint trial (block size, gate chain, screen) no longer moves the bank between
+  computing a call's results and returning them. The call whose round decides the trial
+  returns results made on the arm the bank stays on; the bank takes the winner at its next
+  full call (a batch, a call of its own, or its search before the next chunk), and stays as
+  it is while a search's `on_peaks` hooks read its peaks. `FilterResults.block_lengths`,
+  `get_block_length` and `get_filter_f` therefore describe the same call. A caller that
+  keeps anything derived from a template's block length across calls must keep it per block
+  length: it can change between calls while a trial runs. (A search lost loud signals to a
+  consumer-side cache that did not; reported 2026-12-01.)
+- Candidate layouts of a bank in a trial: a block size dropped in one pass and offered again
+  in a later one is built again (it raised a `TypeError` on every later call); a candidate
+  that fails to build leaves the bank filtering as before (it returned no peaks); a lock
+  whose layout fails to build leaves the bank on its default size.
+- The tiled schedule (`correlate_and_filter_many(..., tile_bytes=...)`) could report peaks
+  that do not exist after a call with a shorter series was followed by one with more
+  detectors, and refused more than 64 detectors on a scratch pool made for fewer.
+- GPU: the records of one hierarchical call shape (one per way of running it) each keep
+  their own copies of the inputs; after new templates or data reached one record, another
+  could run on its old copies. Follow-ups in flight are collected before an eviction or a
+  cleared cache frees their buffers.
+- A reference given under the profile name `None` after a named profile keeps its own
+  calibration (the named profile had then run the other's thresholds).
+- With `envelope_floor` below 1, a channel given no envelope reports peaks at or above the
+  threshold only (it reported down to `threshold * envelope_floor`).
 
 - The Vulkan backend and the chain search leave no reference cycles for the collector. Each
   `ctypes.cast` of a structure or array to a pointer made one (the source and the keep-alive
@@ -238,6 +281,11 @@ Alpha releases may change the API. Pin a version for reproducible work.
   exist. A kernel is resolved once per device for the process, not per context: resolving
   and copying its record in each plan's context left about 80,000 more objects for the
   cycle collector in the PyCBC job and made it about 1% slower.
+
+### Removed
+
+- The listed-pair Q15 screen (C entry points `ap_q15_screen_perm`, `ap_q15_slab8`),
+  superseded by the gather screen; `_choice.stored_lock`, `_kernels.LIMIT_FIELDS`.
 
 ### Performance
 

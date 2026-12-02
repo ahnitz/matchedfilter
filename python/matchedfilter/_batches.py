@@ -54,6 +54,8 @@ def _trials_decided(leaf_jobs):
     for l_bank, _, l_kw in leaf_jobs:
         if (l_kw or {}).get("template_index") is not None or not getattr(l_bank, "_in_trial", False):
             continue
+        if getattr(l_bank, "_readers", 0):
+            return False                 # a hook is reading its last results: it stays as it is
         t_key = _banktrial._trial_key(l_bank)
         win = _banktrial._bank_lock(l_bank)
         if win is not None:

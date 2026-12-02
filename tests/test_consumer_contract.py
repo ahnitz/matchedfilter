@@ -170,6 +170,11 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
         for ifo, res in ctx.peaks.items():
             bank = search.leaf_bank(root, ctx.leaf, ifo)
             parent = ctx.series(ifo)
+            # a follow-up of the whole leaf from inside the hook (pycbc's are of one
+            # template; a full one is allowed): the bank must not move under the peaks
+            # the hook still holds
+            assert len(ctx.refilter(ifo, windows=slice(10000, 11000), binsize=512,
+                                    threshold=0.0).snr) > 0
             for i, t, start, n, snr in zip(res.template_indices, res.sample_indices,
                                            res.block_starts, res.block_lengths, res.snr):
                 assert bank.get_block_length(int(i)) == n
@@ -186,6 +191,57 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
             after += 1
             if after == 2:                               # two more runs on the locked size
                 break
-    _mf.clear_autotune_cache()
     assert after == 2 and len(set(sizes)) == 2 and sizes[0] != sizes[-1]   # the size changed
     assert checked[0] > 1000
+    # every leaf bank has taken the winner and let its other layouts go
+    banks = [search.leaf_bank(root, lf, ifo) for lf in search._leaves_below(root) for ifo in IFOS]
+    assert all(not b._in_trial and b._layouts is None for b in banks)
+    _mf.clear_autotune_cache()
+
+
+@pytest.mark.parametrize("starved", [0, 1])
+def test_a_leaf_with_no_window_left_takes_the_trials_winner_too(monkeypatch, starved):
+    """A bank takes its trial's winner at its next call. A leaf whose windows end with the
+    chunk that decided the trial is never called again, so its search takes the winner for
+    it before the next chunk: it leaves its trial and frees its other layouts. (It kept
+    them, and kept the search off its one-table path, for the rest of the run.)"""
+    from matchedfilter import _banktrial, _choice, _trial
+    monkeypatch.setenv("MF_AUTOTUNE", "1")
+    monkeypatch.delenv("MF_COST_FILE", raising=False)
+    _mf.clear_autotune_cache()
+    rng = np.random.default_rng(3)
+    search, root = _search("hier", rng)
+    real_cost = _banktrial._arm_cost
+    other = []
+
+    def cost(tr, label, seconds, calls, life, templates):
+        real_cost(tr, label, seconds, calls, life, templates)
+        if not other and label.startswith("n="):
+            other.append(label)
+        return 0.4 if other and label == other[0] else 1.0
+
+    monkeypatch.setattr(_banktrial, "_arm_cost", cost)
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+    leaves = list(search._leaves_below(root))
+
+    def one_chunk():
+        # a run of a single chunk, so that the trial decides on a run's last call
+        return {ifo: mf_search.BlockInput([_spec(rng)], [VALID], lambda _root, s: 1.0 / N,
+                                          tags=[ifo]) for ifo in IFOS}
+
+    key = None
+    for _ in range(60):
+        search.run(one_chunk())
+        key = _banktrial._trial_key(search.leaf_bank(root, leaves[0], "H1"))
+        if _trial.winner(key) is not None:
+            break
+    assert _trial.winner(key) is not None
+    waiting = [b for lf in leaves for ifo in IFOS
+               for b in [search.leaf_bank(root, lf, ifo)] if b._in_trial]
+    assert waiting                    # banks of the deciding round, still as it left them
+    # from now on one leaf has no window; the other is still searched
+    search.run(one_chunk(), windows=lambda leaf, chunk, ifo, extra:
+               [] if leaf is leaves[starved] else None)
+    banks = [search.leaf_bank(root, lf, ifo) for lf in leaves for ifo in IFOS]
+    assert all(not b._in_trial and b._layouts is None for b in banks)
+    _mf.clear_autotune_cache()
