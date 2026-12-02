@@ -40,11 +40,22 @@ def _search(engine, rng, profile_band=None):
     root = mf_search.Root(top, BAND, children=inner, profile=(profile, delta_f), node_id=11)
     search = mf_search.HierarchicalSearch(                            # :520-534
         [root], threshold=5.5,
-        leaf_options=dict(tap_sample_rate=RATE, data_sample_rate=RATE, engine=engine,
-                          false_dismissal=1e-3, first_stage_snr=4.0, coarse_band_hz=256.0,
-                          device=None, binsize=512),
+        leaf_options=_leaf_options(engine),
         context=300, min_pad=4096)
     return search, root
+
+
+def _leaf_options(engine):
+    """The leaf options pycbc passes (matched_filter_ratio.py:167-172 at PR 5521): the two
+    rates, the false dismissal and the bin size, and nothing else, so the leaf banks are
+    hierarchical, choose their block size and take part in the joint trial as in a job.
+    "flat" adds the flat engine, which pycbc does not ask for: the same calls with every
+    peak computed. (Until 2026-12-01 this passed an engine, a first-stage SNR and a coarse
+    band, which pinned the chain and kept the trial out of every test here.)"""
+    options = dict(tap_sample_rate=RATE, data_sample_rate=RATE, false_dismissal=1e-3, binsize=512)
+    if engine == "flat":
+        options["engine"] = "flat"
+    return options
 
 
 def _inputs(rng):
@@ -123,30 +134,6 @@ def test_the_chisq_bank_calls():
     np.testing.assert_array_equal(spec, spectra[:3])
 
 
-def _pycbc_leaf_search(rng):
-    """A search with the leaf options pycbc passes (matched_filter_ratio.py:167-172 at PR
-    5521: the two rates, the false dismissal and the bin size, nothing else), so its leaf
-    banks choose their block size and take part in the joint trial as they do in a job."""
-    b = bank_subset()
-    taps, counts = b["fine_taps"][:24].astype(np.complex64), b["fine_counts"][:24]
-    upper, upper_counts = b["upper_taps"][:2], b["upper_counts"][:2]
-    inner = []
-    for row in range(2):
-        leaf = mf_search.Leaf(taps, counts, lags=np.arange(len(counts)) % 7, node_id=row)
-        inner.append(mf_search.Inner(upper[row], count=int(upper_counts[row]), children=[leaf],
-                                     node_id=row))
-    top = _spec(rng)
-    delta_f = RATE / N
-    profile = reference_profile(top, np.ones(len(top)), 20.0, 900.0, delta_f)
-    root = mf_search.Root(top, BAND, children=inner, profile=(profile, delta_f), node_id=11)
-    search = mf_search.HierarchicalSearch(
-        [root], threshold=5.5,
-        leaf_options=dict(tap_sample_rate=RATE, data_sample_rate=RATE, false_dismissal=1e-3,
-                          binsize=512),
-        context=300, min_pad=4096)
-    return search, root
-
-
 def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(monkeypatch):
     """What pycbc's hook does with a peak (matched_filter_ratio.py fine_correlation): it asks
     the leaf's bank for the template's block length and filter and correlates the parent's
@@ -163,7 +150,7 @@ def test_a_hook_reads_the_bank_that_made_its_peaks_across_a_block_size_change(mo
     monkeypatch.delenv("MF_COST_FILE", raising=False)
     _mf.clear_autotune_cache()
     rng = np.random.default_rng(3)
-    search, root = _pycbc_leaf_search(rng)
+    search, root = _search("hier", rng)
     real_cost = td._arm_cost
     other = []
 
