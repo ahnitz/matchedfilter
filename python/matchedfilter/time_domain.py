@@ -632,8 +632,11 @@ def _joint_round(jobs):
             tr._round_cost = max(time.thread_time() - began - tr._job0_cpu * len(sub), 0.0)
             ch.charge(tr._round_cost)
         if tr.winner is not None:
+            # Banks whose jobs of this batch are still to run take the winner now. The
+            # round's banks keep the layout their returned results were made on (a caller's
+            # hook reads their block lengths and filters) and take it at their next call.
             for b in banks:
-                if b._in_trial:
+                if b._in_trial and id(b) not in pick:
                     b._lock_arm(tr.winner)
         else:
             # an arm the round dropped never runs again: its layouts go now, not at the lock

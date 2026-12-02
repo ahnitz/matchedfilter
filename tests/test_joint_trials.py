@@ -82,8 +82,11 @@ ARMS = [_trial.DEFAULT, "n=4096", "n=model", "q15=0"]
 def test_a_clearly_faster_arm_locks_and_a_slower_one_never_does(clock):
     conf = {_trial.DEFAULT: "a", "n=4096": "b", "n=model": "c", "q15=0": "d"}
     s = _Subject(clock, conf, {"a": 1.0, "b": 2.0, "c": 0.8, "d": 1.3})
-    tr, _ = _drive(s, ARMS)
-    assert tr.winner == "n=model" and s.locked == tr.winner
+    tr, out = _drive(s, ARMS)
+    assert tr.winner == "n=model"
+    # the round does not move the subject to the winner: it is left as the returned result
+    # was made, and takes the winner at its next call
+    assert s.locked is None and out[0] == ("result", "a") and out[-1] == ("result", conf[s.arm])
     s = _Subject(clock, conf, {"a": 1.0, "b": 2.0, "c": 1.2, "d": 1.3})
     mf.clear_autotune_cache()
     tr, _ = _drive(s, ARMS)
@@ -258,12 +261,16 @@ def test_a_move_that_wins_only_after_another_is_found_by_the_next_pass(clock):
     n=4096, the pass around it locks the screen off there, and the search ends on both."""
     conf = {_trial.DEFAULT: "a", "n=4096": "b", "q15=0": "c", "n=4096,q15=0": "d"}
     s = _Subject(clock, conf, {"a": 1.0, "b": 0.8, "c": 1.2, "d": 0.6})
-    tr, _ = _drive(s, ["n=4096", "q15=0"])
-    assert tr.winner == "n=4096,q15=0" and s.locked == tr.winner
+    tr, out = _drive(s, ["n=4096", "q15=0"])
+    assert tr.winner == "n=4096,q15=0"
+    # every round leaves the subject on the arm its returned result was made on: the default
+    # in the first pass, n=4096 (the second pass's base) after it
+    assert s.locked is None and out[0] == ("result", "a") and out[-1] == ("result", "b")
+    assert s.arm == "n=4096"
     s = _Subject(clock, conf, {"a": 1.0, "b": 0.8, "c": 1.2, "d": 0.82})
     mf.clear_autotune_cache()
     tr, _ = _drive(s, ["n=4096", "q15=0"])                 # a tie around n=4096 keeps it
-    assert tr.winner == "n=4096" and s.locked == "n=4096"
+    assert tr.winner == "n=4096" and s.locked is None and s.arm == "n=4096"
 
 
 def test_each_pass_is_kept_and_an_open_pass_is_resumed(clock, monkeypatch, tmp_path):
@@ -594,7 +601,7 @@ def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
         TimeDomainFilterBank.filter_series_many([(b, data, {}) for b in banks])
     calls_after_cohort_warmup = len(priced_calls)
     ever_sampled = sum(1 for b in banks if b._layouts is None or b._arms_ready)
-    if any(b._in_trial for b in banks):
+    if _trial.winner(td._trial_key(banks[0])) is None:        # the trial is still open
         assert ever_sampled <= td._TRIAL_SAMPLE_BANKS
         # A sampled bank built every candidate layout in its first round (_prepare_arms): what
         # keeps later rounds from pricing, whichever configurations the trial's passes reach.
@@ -641,3 +648,39 @@ def test_lazy_non_default_arm_lock_matches_direct_build():
     np.testing.assert_array_equal(r1.template_indices, r2.template_indices)
     np.testing.assert_allclose(np.abs(r1.snr), np.abs(r2.snr), rtol=2e-5, atol=1e-4)
 
+
+
+def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(monkeypatch):
+    """The call whose round decides the trial returns the results of the arm it started on.
+    A caller's hook reads the bank after the call (the block length and the filter of a
+    template, to rebuild the correlation around a peak), so the bank must still describe
+    those results: a winner with another block size is applied when the bank is next called,
+    not before the call returns. Reported from a PyCBC search on 2026-12-01: after the
+    switch from 1024 to 2048 the hook's signal-consistency tests read 2048-sample filters
+    against peaks found in 1024-sample blocks."""
+    bank, rng = _inspiral_bank()
+    if not getattr(bank, "_layouts", None):
+        pytest.skip("the model offered one block size only")
+    other = next(a for a in bank._joint_arms() if a.startswith("n="))
+    real = td._arm_cost
+
+    def cost(tr, label, seconds, calls, life, templates):
+        real(tr, label, seconds, calls, life, templates)        # keeps the record of the call
+        return 0.4 if label == other else 1.0                    # the other size always wins
+
+    monkeypatch.setattr(td, "_arm_cost", cost)
+    data = _data(rng)
+    sizes = set()
+    for _ in range(_calls_to_lock(bank)):
+        was_in_trial = bank._in_trial
+        out = TimeDomainFilterBank.filter_series_many([(bank, data, {})])[0]
+        assert out.template_indices.size
+        reported = np.array([bank.get_block_length(int(t)) for t in out.template_indices])
+        assert np.array_equal(reported, out.block_lengths)
+        assert all(bank.get_filter_f(int(t)).size == n
+                   for t, n in zip(out.template_indices[:8], out.block_lengths[:8]))
+        sizes.update(out.block_lengths.tolist())
+        if not was_in_trial:
+            break
+    assert not bank._in_trial and _trial.winner(td._trial_key(bank)) == other
+    assert len(sizes) > 1                                        # the block size did change

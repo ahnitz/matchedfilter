@@ -242,8 +242,9 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
     more recordings) and then timed over one replay(), the order reversing every round.
     The round belongs to the trial's current pass (current_pass). Returns the result of the
     pass's base's timed replay (passed through keep() as soon as it is taken, before another
-    arm's replay can reuse its buffers). When the search ends, every subject locks its winner
-    (lock_arm); otherwise they are left on the base of the pass now open. `work` (the round's
+    arm's replay can reuse its buffers). The subjects are left on that base, the arm the
+    returned result was made on, whatever the round decided: each takes up the winner
+    (lock_arm), or runs the next pass's arms, at its next call. `work` (the round's
     pairs) only scales the log (MF_AUTOTUNE_LOG): rounds are judged as
     ratios to DEFAULT. cost(label, seconds) is the arm's cost the round holds, its timed
     replay taking `seconds` (the module docstring; default: the seconds, for subjects whose
@@ -266,18 +267,17 @@ def run_round(tr: Trial, subjects: Sequence, replay: Callable[[], object], work:
         # logged before the rule judges the round, so a lock it makes is logged after it
         _log_autotune("%s round %d: %s", ch.what, tr.rounds + 1,
                       {a: "%.3g" % (v / max(work, 1e-30)) for a, v in values.items()})
+    home = ch.preference
     try:
         res = ch.play(run, set(), config=lambda a: tuple(s.arm_config(a) for s in subjects),
                       warm=warm, keep=keep, cost=cost, note=note)
     except BaseException:
-        use(ch.preference)
+        use(home)
         raise
-    w = tr.winner
-    for s in subjects:
-        if w is not None:
-            s.lock_arm(w)
-        else:
-            s.use_arm(tr.base)
+    # The subjects are left as the returned result was made: a caller reads a subject after
+    # the call (a bank's block length and filter for a peak), so a winner or a new pass's
+    # base with another configuration is taken up at the subject's next call, not here.
+    use(home)
     return res
 
 
