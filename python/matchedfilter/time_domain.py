@@ -14,7 +14,7 @@ from . import _calibration, _config
 from . import _settings, _trial
 from ._choice import _autotune_enabled, playing, _log_autotune
 from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (public here)
-from ._windows import _normalize_windows, _window_layout, _window_bin_phases
+from ._windows import MAX_BINSIZE, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from . import _core
@@ -792,6 +792,8 @@ class TimeDomainFilterBank:
         if binsize is not None and (int(binsize) != binsize or int(binsize) < 0):
             raise ValueError("binsize must be a positive integer, or None for one peak per "
                              "block; got %r" % (binsize,))
+        if binsize is not None and int(binsize) >= MAX_BINSIZE:
+            raise ValueError("binsize must be below 2**24 samples; got %r" % (binsize,))
         self.device = device
         self.analytic = bool(analytic)
         # Off by default: halving the stored hierarchical templates (Hermitian

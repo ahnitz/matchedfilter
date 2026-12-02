@@ -1083,3 +1083,18 @@ def test_a_gpu_banks_cpu_side_calls_take_the_batched_follow_up_path(monkeypatch)
         np.testing.assert_array_equal(r_g.sample_indices, r_c.sample_indices)
         np.testing.assert_array_equal(r_g.snr, r_c.snr)
     assert forced.count(True) == 13
+
+
+def test_a_bin_size_of_two_to_the_24_or_more_is_refused_by_name():
+    """A peak bin is at most 2**24 - 1 samples. A larger one is refused where it is given,
+    by the bank or by a call, whatever the series' length. (It failed inside the extension
+    with a message about bin_phase, and only for windows long enough to reach it.)"""
+    rng = np.random.default_rng(1)
+    taps = rng.standard_normal((2, 100)).astype(np.float32)
+    with pytest.raises(ValueError, match="binsize must be below"):
+        TimeDomainFilterBank(taps, [100, 80], engine="flat", threshold=0.0, binsize=1 << 24)
+    bank = TimeDomainFilterBank(taps, [100, 80], engine="flat", threshold=0.0)
+    series = (rng.standard_normal(1 << 14) + 0j).astype(np.complex64)
+    with pytest.raises(ValueError, match="binsize must be below"):
+        bank.filter_series(series, binsize=1 << 24)
+    assert bank.filter_series(series, binsize=(1 << 24) - 1).snr.size > 0

@@ -115,12 +115,21 @@ def _window_layout(g, W: np.ndarray, S: int):
     return cat(parts_t), cat(parts_s), cat(parts_e)
 
 
+#: A peak bin is at most this many samples: the kernels hold a block's place in its bin (its
+#: bin phase) in 24 bits.
+MAX_BINSIZE = 1 << 24
+
+
 def _window_bin_phases(W: np.ndarray, starts: np.ndarray, ws: np.ndarray, binsize: int):
     """Each block entry's bin phase on its window's bin grid, or None if every one is 0.
 
     Window [v0, v1) has bins v0 + k*binsize; an entry searching from absolute sample
     a = starts + ws numbers its bins from a - phase, phase = (a - v0) mod binsize, so its
     bins are the window's (matchedfilter.h, ap_mf_run_series' bin_phase)."""
+    if int(binsize) >= MAX_BINSIZE:
+        # said here, by name: the extension refused it with a message about bin_phase, and
+        # only when a window was long enough for a phase to reach 2**24
+        raise ValueError("binsize must be below 2**24 samples; got %d" % int(binsize))
     a = starts.astype(np.int64) + ws.astype(np.int64)
     v0 = W[np.searchsorted(W[:, 0], a, side='right') - 1, 0]
     ph = ((a - v0) % int(binsize)).astype(np.uint32)
