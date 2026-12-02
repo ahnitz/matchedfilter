@@ -195,7 +195,9 @@ class SeriesContext(NamedTuple):
     tags : dict
         Per channel, the chunk's tag.
     series : dict
-        Per channel, the node's output series.
+        Per channel, the node's output series. The arrays are the search's own buffers,
+        valid while the hook runs: a later chunk's output is written into them, and the
+        stages below read them, so a hook copies what it keeps and does not write to them.
     """
     node: object
     chunk: int

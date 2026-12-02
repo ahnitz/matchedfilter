@@ -12,9 +12,9 @@ For template t with L taps and centre c = L // 2 (the filter whose spectrum the 
 `time_domain._tap_spectra` at a tap/data rate ratio of 1), the refine's value at block lag
 tau inside the template's valid range is exactly
 
-    z[tau] = sum_{k < L} taps[k] * x[tau - c + k]
+    z[tau] = sum_{k < L} conj(taps[k]) * x[tau - c + k]
 
-with no wrap and no 1/n scale -- the transform's value to float32 rounding (~5e-7 relative
+(the conjugate matters for complex taps only) with no wrap and no 1/n scale -- the transform's value to float32 rounding (~5e-7 relative
 on the captured calls). The kernel (`src/td-inl.h`) vectorises across consecutive output
 lags: every load is unit stride, each tap is one broadcast, and a single survivor fills
 every lane. One Highway source serves every x86 and ARM target. About 0.09 ticks per

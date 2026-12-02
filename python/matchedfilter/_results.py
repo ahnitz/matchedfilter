@@ -244,9 +244,13 @@ class FilterResults(NamedTuple):
     snr : ndarray
         complex64, the peak's complex SNR.
     block_starts : ndarray
-        int64, the first sample of the block that found it.
+        int64, the first sample of the block that found it. The peak lies in the part of the
+        block where the template's output is valid. The block may run past the end of the
+        series, where it was filled with zeros.
     block_lengths : ndarray
-        int64, the FFT block length that found it.
+        int64, the FFT block length that found it. It is the bank's block length for the
+        template (``get_block_length``) when the call returns and while a search's
+        ``on_peaks`` hook for these peaks runs; a later call of the bank may use another.
     """
     template_indices: np.ndarray   # int64: index into original input templates
     sample_indices: np.ndarray     # int64: sample index in continuous series

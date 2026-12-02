@@ -1803,7 +1803,12 @@ class TimeDomainFilterBank:
 
     @property
     def block_lengths(self) -> np.ndarray:
-        """FFT block length assigned to each template."""
+        """The FFT block length each template is filtered with now.
+
+        It describes the results of the bank's last filtering call. A bank that chooses its
+        block size (no ``fft_lengths``) may be moved to another size by its trial between
+        calls, so anything kept from one call to the next that depends on the block length
+        is kept per block length; a peak's own is ``FilterResults.block_lengths``."""
         self._groups
         return self._block_lengths_arr
 
@@ -1835,7 +1840,10 @@ class TimeDomainFilterBank:
         -------
         ndarray
             The template's conjugate spectrum on its group's block length, complex64, with the
-            centre tap at lag 0.
+            centre tap at lag 0. A peak of the bank's last call is this spectrum times the
+            transform of the series block the peak names (``block_starts``, ``block_lengths``;
+            zeros past the end of the series), transformed back and read at the peak's offset
+            in the block. The block length can differ in a later call (``block_lengths``).
         """
         return self.filters_f[template_index]
 
@@ -1850,7 +1858,8 @@ class TimeDomainFilterBank:
         Returns
         -------
         int
-            The block length of the template's group.
+            The block length of the template's group, as of the bank's last filtering call
+            (see ``block_lengths``).
         """
         return int(self.block_lengths[template_index])
 
