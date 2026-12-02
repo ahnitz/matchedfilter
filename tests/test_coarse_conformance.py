@@ -109,7 +109,7 @@ def test_every_layout_passes_a_transient(band, K, monkeypatch):
 
     K = 1 is gate_margin's scale: templates of ~5e-5, subnormal in fp16. A device that
     flushes fp16 subnormals (the Iris Xe) dismissed every pair there until the tier placed
-    its operands by powers of two (_vkcompute._c16_scales); K = 32 sits in range either way."""
+    its operands by powers of two (_gpuhier.c16_template_exp); K = 32 sits in range either way."""
     backend = _backend()
     monkeypatch.setenv("MF_COARSE_LAYOUT", "")
     names = _layouts(backend, band)

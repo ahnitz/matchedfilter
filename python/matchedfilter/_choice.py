@@ -536,12 +536,6 @@ def stored_record(store_key: str) -> Optional[dict]:
     return rec if isinstance(rec, dict) and "value" in rec else None
 
 
-def stored_lock(store_key: str, parse: Callable[[str], Any]):
-    """The candidate (parse(label)) a lock on file names under store_key, or None."""
-    rec = stored_record(store_key)
-    return None if rec is None else parse(str(rec["value"]))
-
-
 #: Every measured choice of this process: (kind, key) -> Choice.
 _CHOICES: Dict[Tuple[str, Hashable], Choice] = {}
 

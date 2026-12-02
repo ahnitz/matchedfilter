@@ -18,16 +18,13 @@ def _partition_templates(
     counts: np.ndarray,
     max_batch: Optional[int] = None,
     candidate_ns: Sequence[int] = (2048, 4096, 8192, 16384, 32768, 65536),
-    engine: Optional[str] = None,
-    device: Optional[Any] = None,
     n_sorted: Optional[np.ndarray] = None,
-    **kwargs: Any,
 ) -> Tuple[List[Tuple[int, int, int, int]], np.ndarray]:
     """Partition templates sorted by length into homogeneous, balanced sub-batches.
 
-    Avoids over-fragmentation by keeping sub-batches sized according to the L2 cache
-    budget (up to 256 templates fitting inside 512 KB L2 cache) when max_batch is None, or
-    bounded by max_batch if explicitly specified. Selects FFT block sizes based on
+    Avoids over-fragmentation by keeping sub-batches sized to stay resident in the L2 cache
+    when max_batch is None (_batch_target: at most 512 templates, 1024 with an L2 of 1 MB or
+    more), or bounded by max_batch if explicitly specified. Selects FFT block sizes based on
     filter length to guarantee high efficiency (valid fraction >= 50%) while
     maximizing L1/L2 cache hit rates and SIMD lane utilization.
 
@@ -78,10 +75,7 @@ def _partition_templates(
         while run_end < M and n_at(run_end) == current_n:
             run_end += 1
 
-        if max_batch is None:
-            batch_target = _batch_target(current_n, None)
-        else:
-            batch_target = int(max_batch)
+        batch_target = _batch_target(current_n, max_batch)
 
         run_len = run_end - run_start
         k_run = math.ceil(run_len / batch_target)
@@ -347,8 +341,7 @@ def _corr_partition(counts, candidate_ns=(2048, 4096, 8192, 16384, 32768, 65536)
     layout = _corr_layout(counts, candidate_ns, max_batch, device)
     if layout is not None:
         return layout
-    return _partition_templates(counts, max_batch=max_batch, candidate_ns=candidate_ns,
-                                engine='corr', device=device)
+    return _partition_templates(counts, max_batch=max_batch, candidate_ns=candidate_ns)
 
 
 def _corr_layout(counts: np.ndarray, candidate_ns: Sequence[int], max_batch: Optional[int],

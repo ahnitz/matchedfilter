@@ -88,7 +88,6 @@ def clear():
 #: have) and load_time_constants (whether a kernel's build-time constants are set when its
 #: artifact is loaded, so one artifact serves every value; where not, a value that changes
 #: the code is an artifact of its own, the "w" coarse builds).
-LIMIT_FIELDS = ("artifact_family", "max_group_memory", "max_threads", "load_time_constants")
 
 
 #: Each role: the stems that serve it at length n, in order of preference (a later one
@@ -121,7 +120,7 @@ _OPTIONAL = {"compactc": "compactc", "tier1": "tier1", "tier1_c16": "tier1_c16",
 
 def fits(rec, limits):
     """Whether a manifest record's build runs on a device with these limits (a DeviceProps,
-    or any record with LIMIT_FIELDS)."""
+    or any record with those four fields)."""
     return (rec.get("lds_bytes", 0) <= limits.max_group_memory
             and int((rec.get("local_size") or [0])[0]) <= limits.max_threads)
 
@@ -209,7 +208,7 @@ _NO_CONSTS = {}
 
 class KernelRoles:
     """A driver Context's kernel resolution, written once (every driver inherits it): the
-    role table above under the device's properties (ctx.props, LIMIT_FIELDS). A driver
+    role table above under the device's properties (ctx.props). A driver
     turns the record _kernel_record returns into its API's pipeline or function."""
 
     def _kernel_record(self, name, n, consts=None):

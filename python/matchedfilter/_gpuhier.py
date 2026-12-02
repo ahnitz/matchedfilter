@@ -8,7 +8,7 @@ host between them:
             (inplace_feed); else a pack (packCoarse) writes each tier's band first, the fp16
             tier's scaled and packed. Or, when this call claims the deferred forward of these
             spectra
-            (Executor._exec_pending), that forward is replaced by one that writes only what
+            (Executor._exec_claim), that forward is replaced by one that writes only what
             the tiers read -- the fp16 tier-0 band packed and scaled (forwardTier0) for an
             fp16 first tier, else the widest band in fp32 (seriesForwardBands, read in place)
             -- and the
@@ -44,16 +44,17 @@ from . import _core
 from ._coarse import coarse_launch, forced_layout, shortlist, layout_label, screen, tile_offer
 from . import _settings
 
-#: Where the fp16 coarse tier's operands are put (_c16_scales): the packed templates' largest
+#: Where the fp16 coarse tier's operands are put (c16_template_exp): the packed templates' largest
 #: component in [2^C16_TEMPLATE_EXP, 2^(C16_TEMPLATE_EXP+1)), leaving fp16's lower 18 octaves
-#: for a template's own dynamic range, and the tier's threshold at 2^_c16_threshold_exp(band).
+#: for a template's own dynamic range, and the tier's threshold at 2^c16_threshold_exp(band).
 C16_TEMPLATE_EXP = 3
 C16_THRESHOLD_EXP = 2
 #: The threshold over the band, at least 2^C16_BAND_EXP: a band-B transform's values at
 #: threshold are sums of B products, each ~thr/B, and those must stay well inside fp16's
 #: normal range. Measured on the Iris Xe (flushes subnormals): at band 2048 a threshold of 4
 #: left the bound 0.24% under the exact maximum and 8 used 72% of its margin; 16 and above
-#: pass (tests/test_gpu_c16_bound.py). Set one octave past that: thr/band >= 2^-6.
+#: pass (measured with a test since removed; tests/test_coarse_conformance.py runs the
+#: transient family at bands up to 1024). Set one octave past that: thr/band >= 2^-6.
 C16_BAND_EXP = -6
 #: Hierarchical calls that claimed the deferred forward of their spectra (tests and benches).
 CLAIMS = [0]

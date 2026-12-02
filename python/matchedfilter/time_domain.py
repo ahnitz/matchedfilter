@@ -1517,8 +1517,6 @@ class TimeDomainFilterBank:
             self.effective_data_counts,
             max_batch=self.max_batch_size,
             candidate_ns=candidate_ns,
-            engine=self.engine,
-            device=self.device,
         )
         # Block size by cost. A stated peak granularity fixes the peak bins on each
         # window's grid, whatever the block size (bin phases). The first

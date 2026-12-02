@@ -341,9 +341,6 @@ class _Recording:
     def dispatch(self, groups):
         self.vk.vkCmdDispatch(self.cmd, groups, 1, 1)
 
-    def dispatch_indirect(self, buf):
-        self.vk.vkCmdDispatchIndirect(self.cmd, buf.handle, getattr(buf, "offset", 0))
-
     def barrier(self, src_stage=_STAGE_COMPUTE_BIT, dst_stage=_STAGE_COMPUTE_BIT,
                 src_access=_ACCESS_SHADER_WRITE, dst_access=_ACCESS_SHADER_READ, buffer=None):
         """A memory barrier, or one on `buffer` alone (its whole range)."""

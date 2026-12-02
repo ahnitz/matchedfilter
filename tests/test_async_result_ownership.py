@@ -1,6 +1,6 @@
 """An async result owns the output buffers it reads until it is collected, on every backend:
 a later call that reuses the same record (same shapes, new inputs) collects it first
-(_gpu_cache.InputUploads._claim; CUDA: _dispatch_result). Before, on Vulkan, the first
+(_gpu_cache.InputUploads._claim). Before, on Vulkan, the first
 result read after a same-shaped call returned that call's peaks."""
 import numpy as np
 import pytest

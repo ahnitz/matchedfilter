@@ -186,19 +186,12 @@ def _ptx_for_driver(ptx, cuda):
 _BOUND = threading.local()
 
 
-_PREFETCH = True
-# CUDA graphs for the hierarchical launch sequences.
-_GRAPHS = True
 
 # cuMemAdvise enums
 _ADVISE_PREFERRED_LOCATION = 3
 _ADVISE_ACCESSED_BY = 5
 _CPU_DEVICE = -1
 
-
-#: The per-row window table argument every fusedTierB and refineListedBounded launch ends with
-#: (tierb.slang ROWWIN_PARAM): read only under a window start of ROWWIN_ON, so null otherwise.
-_NOROW = ctypes.c_void_p(0)
 
 
 def _u32(x):
@@ -973,7 +966,7 @@ class Context(KernelRoles, Executor, InputUploads):
 
         Host-written managed pages would otherwise be faulted in page by page by the
         kernel itself; already-resident pages make this nearly free."""
-        if (_PREFETCH and isinstance(buf, _Borrowed) and getattr(buf.owner.buffer, "managed", False)
+        if (isinstance(buf, _Borrowed) and getattr(buf.owner.buffer, "managed", False)
                 and not getattr(buf.owner.buffer, "host_input", False) and nbytes > 0 and hasattr(self.cuda, "cuMemPrefetchAsync")):
             self.cuda.cuMemPrefetchAsync(buf.dptr.value + offset, nbytes, self.device.value, stream)
 
@@ -1225,7 +1218,7 @@ class Context(KernelRoles, Executor, InputUploads):
                 v = binds[name].dptr.value + off
                 _PACK_U64(block, at, v)
             values.append(v)
-        if not graph or self._timing or not _GRAPHS or len(native.ops) < 4:
+        if not graph or self._timing or len(native.ops) < 4:
             self._issue(native.ops, stream)
             return
         if native.graphs is None:

@@ -76,13 +76,11 @@ _SPLIT = np.linspace(0.05, 0.95, 9)
 
 
 # The cost model lives in _costmodel; callers and tests reach it through these names.
-_LOG_TABLES = _costmodel._LOG_TABLES
 _log_table = _costmodel._log_table
 _interp_clamped = _costmodel._interp_clamped
 band_forward_wanted = _costmodel.band_forward_wanted
 CostModel = _costmodel.CostModel
 _COSTS = _costmodel._COSTS
-_PLAN_DIAGNOSTICS = _costmodel._PLAN_DIAGNOSTICS
 _internal_plans = _costmodel._internal_plans
 cpu_gate_kind = _costmodel.cpu_gate_kind
 _cost_sig = _costmodel._cost_sig
@@ -91,7 +89,6 @@ gpu_kernel_id = _costmodel.gpu_kernel_id
 _cost_model_ok = _costmodel._cost_model_ok
 _stored_cost_model = _costmodel._stored_cost_model
 _CAL_TEMPLATES = _costmodel._CAL_TEMPLATES
-_Q15_BAND = _costmodel._Q15_BAND
 _q15_band = _costmodel._q15_band
 default_series_group = _costmodel.default_series_group
 _run_ms = _costmodel._run_ms
