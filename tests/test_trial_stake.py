@@ -85,8 +85,7 @@ def test_waiting_stores_nothing(monkeypatch, tmp_path):
 
 def _bank_in_trial(life, setup0):
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     assert bank._in_trial
     bank._life_calls = life
     bank._arm_setup = {0: setup0}                      # the default's measured setup

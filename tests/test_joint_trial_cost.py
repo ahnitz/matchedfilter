@@ -138,8 +138,7 @@ def test_a_lock_judged_on_calls_alone_is_not_read(monkeypatch, tmp_path):
     path = str(tmp_path / "costs.json")
     monkeypatch.setenv("MF_COST_FILE", path)
     bank, _ = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     key = td._trial_key(bank)
     assert key.startswith("bank-cost|")
     old = "choice|joint|bank|" + key[len("bank-cost|"):]
@@ -158,8 +157,7 @@ def test_a_lock_judged_on_calls_alone_is_not_read(monkeypatch, tmp_path):
 def test_a_bank_on_its_own_counts_the_calls_it_has_had(monkeypatch):
     """With no search to say how many calls it gets, a bank's life is the calls it has had."""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     assert td._life(bank) == 1                                         # before its first call
     data = _data(rng, 1 << 15)
     for k in range(1, 4):
@@ -191,8 +189,7 @@ def test_a_sampled_bank_measures_the_setup_of_every_layout(monkeypatch):
     ticks = iter(np.arange(0.0, 1e6, 1.0))
     monkeypatch.setattr(time, "thread_time", lambda: float(next(ticks)))
     bank, _ = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     ranks = range(len(bank._candidate_sig))
     assert set(bank._arm_setup) == {0}
     bank._prepare_arms()

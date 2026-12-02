@@ -319,8 +319,7 @@ def _data(rng, L=1 << 16):
 
 def test_a_bank_proposes_sizes_chains_and_the_screen_and_starts_on_the_default():
     bank, _ = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     bank._prepare_arms()
     arms = bank._joint_arms()
     assert arms[0] == _trial.DEFAULT
@@ -347,8 +346,7 @@ def test_a_banks_trial_runs_without_a_cost_file_switches_exactly_and_locks(monke
     same triggering templates as an untrialled bank; the trial locks, and a later bank
     builds only the winner's layout."""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     plain, _ = _inspiral_bank()
     plain._in_trial = False
     data = _data(rng)
@@ -371,8 +369,7 @@ def test_a_bank_adopts_a_persisted_lock_without_pricing(monkeypatch, tmp_path):
     fixes no block size, no block-size pricing -- the default (smallest) size alone."""
     monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
     bank, _ = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     key = td._trial_key(bank)
     smallest = bank._trial_cands[0]
     for k in ("choice|joint|" + key, "choice|joint|%s|q15=0" % key):          # a finished search
@@ -545,8 +542,7 @@ def test_unsampled_banks_defer_non_default_layouts_and_pricing(monkeypatch):
 
     banks_and_rngs = [_inspiral_bank(seed=20 + i) for i in range(6)]
     banks = [b for b, _ in banks_and_rngs]
-    if not getattr(banks[0], "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(banks[0], "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
 
     assert not priced, "set_reference must not run price_block_sizes before trial sampling"
     for b in banks:
@@ -590,8 +586,7 @@ def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
 
     banks_and_rngs = [_inspiral_bank(seed=100 + i) for i in range(16)]
     banks = [b for b, _ in banks_and_rngs]
-    if not getattr(banks[0], "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(banks[0], "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
 
     data = _data(banks_and_rngs[0][1], 1 << 15)
     warmup_rounds = td._TRIAL_SAMPLE_BANKS // td._ROUND_BANKS
@@ -659,8 +654,7 @@ def test_a_call_that_ends_the_trial_leaves_the_bank_as_its_results_were_made(mon
     switch from 1024 to 2048 the hook's signal-consistency tests read 2048-sample filters
     against peaks found in 1024-sample blocks."""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     other = next(a for a in bank._joint_arms() if a.startswith("n="))
     real = td._arm_cost
 
@@ -708,8 +702,7 @@ def test_a_size_dropped_in_one_pass_is_built_again_when_a_later_pass_offers_it(m
     builds their layouts again and plays on to a lock. (It raised a TypeError on every later
     call: the reference the layouts are built from had been let go once all were built.)"""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     screen = next((a for a in bank._joint_arms() if a.startswith("q15=")), None)
     if screen is None:
         pytest.skip("no screen arm on this device")
@@ -736,8 +729,7 @@ def test_a_candidate_layout_that_fails_to_build_leaves_the_bank_filtering_as_bef
     part-way (out of memory) raises to the caller, and the bank then filters exactly as
     before. (It was left on the half-built layout and returned no peaks, without an error.)"""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     data = _data(rng)
     before = _peaks(bank.filter_series(data))
     real = td._TemplateGroup
@@ -762,8 +754,7 @@ def test_a_lock_whose_layout_fails_to_build_leaves_the_bank_filtering(monkeypatc
     bank is back on the default size, filtering as a bank that never left it does. (It was
     left without groups and raised on every later call.)"""
     bank, rng = _inspiral_bank()
-    if not getattr(bank, "_layouts", None):
-        pytest.skip("the model offered one block size only")
+    assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
     plain, _ = _inspiral_bank()
     plain._in_trial = False
     data = _data(rng)
