@@ -97,9 +97,31 @@ def _collect_ancestors(search, inputs, windows=None):
     return got
 
 
-def _same_ancestors(a, b):
+def _why_no_peaks(search, got):
+    """What a run that found no peak at all ran on, for a failure seen only in CI (the arm64
+    sanitizer Nightly, 2026-11-29 on): the kernels' target, each leaf bank's block sizes,
+    chains and gate thresholds, and whether the leaves' parent series hold values."""
+    import matchedfilter as mf
+    lines = ["no peaks in %d (leaf, chunk, channel) results; backend %s of %s"
+             % (len(got), mf.backend(), ",".join(mf.targets()))]
+    for bank in list(search._leaf_banks.values())[:3]:
+        for g in bank._groups:
+            if g.is_hier:
+                r = g.plan._resolve()
+                lines.append("bank n=%d chain=%s thresholds=%s" % (
+                    g.n, tuple(r.chain), np.round(np.asarray(r.thresholds, float), 4).tolist()))
+    for leaf, chunk, ch, _, series in got[:4]:
+        if series:
+            name, support, values = series[0]
+            lines.append("%s chunk %d %s: parent %s support %s max|x| %.3g nan %d zero %d of %d" % (
+                leaf, chunk, ch, name, support[:2], float(np.nanmax(np.abs(values))),
+                int(np.isnan(values).sum()), int((values == 0).sum()), values.size))
+    return "\n".join(lines)
+
+
+def _same_ancestors(a, b, search=None):
     assert len(a) == len(b) and len(a) > 0
-    assert sum(len(x[3][0]) for x in a) > 0
+    assert sum(len(x[3][0]) for x in a) > 0, _why_no_peaks(search, a) if search is not None else ""
     for x, y in zip(a, b):
         assert x[:3] == y[:3]
         for u, v in zip(x[3], y[3]):
@@ -144,7 +166,7 @@ def test_a_nested_search_runs_one_table_a_chunk_and_gives_the_walk(monkeypatch):
     n_compiled = len(compiled)
     third = _collect_ancestors(search, inputs, windows)
     assert len(compiled) == n_compiled    # every chunk shape kept
-    _same_ancestors(first, again)
+    _same_ancestors(first, again, search)
     _same_ancestors(first, third)
     monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", lambda self, root: False)
     walked = _nested_search(np.random.default_rng(11))
