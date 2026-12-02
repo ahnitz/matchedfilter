@@ -4,6 +4,7 @@ and the 4 MB held-spectra cap change the group a hierarchical plan runs; the cal
 used to be keyed by the requested group, so a model measured at a forced group was adopted
 by later processes at the default."""
 import json
+import pytest
 
 from matchedfilter import _core, _costmodel, gatechain
 from matchedfilter import _calibration
@@ -19,6 +20,7 @@ def test_the_effective_group_follows_the_plan(monkeypatch):
     assert h.series_group() == _core.series_group(1024, 32)
 
 
+@pytest.mark.real_costs      # the calibration's store key
 def test_a_calibration_under_mf_dgroup_is_stored_under_the_group_that_ran(monkeypatch, tmp_path):
     cost = tmp_path / "costs.json"
     monkeypatch.setenv("MF_COST_FILE", str(cost))
@@ -29,12 +31,14 @@ def test_a_calibration_under_mf_dgroup_is_stored_under_the_group_that_ran(monkey
     assert keys and all(k.split(",")[2] == "8" for k in keys), keys
 
 
+@pytest.mark.real_costs      # the library's own entry point, not the fixed one
 def test_gatechain_calibrate_costs_is_the_calibration_plans_call():
     """One entry point, one set of defaults: gatechain's public name was a wrapper that
     measured 256-block calls where plans, tools and tests measured 32."""
     assert gatechain.calibrate_costs is _calibration.calibrate_costs
 
 
+@pytest.mark.real_costs      # the calibration's keys for other calls
 def test_a_model_measured_with_other_calls_is_kept_apart(monkeypatch, tmp_path):
     """Keyed by (n, templates, group) alone, a model measured with 16-block calls was the one
     every later default call returned, in the process and from MF_COST_FILE. The default

@@ -164,6 +164,7 @@ def test_hierarchical_results_with_screen_are_flat_peaks(chain, monkeypatch):
     assert found[0][0, 3, loud] and found[1][0, 3, loud]
 
 
+@pytest.mark.real_costs      # what a calibration measures for the screen
 def test_cost_model_prices_the_screen():
     cm = _calibration.calibrate_costs(2048, 64)
     if not cm.screen:

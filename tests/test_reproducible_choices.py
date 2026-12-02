@@ -12,6 +12,10 @@ from pathlib import Path
 import pytest
 from conftest import scaled
 
+# About the measured choices themselves, made in subprocesses (which never run on the
+# suite's fixed costs) that share a cost file.
+pytestmark = pytest.mark.real_costs
+
 # The package under test, wherever it is installed. The source tree's python/ has no built
 # extension when the suite runs against an installed wheel or sdist, so it cannot stand in.
 import matchedfilter as _mf

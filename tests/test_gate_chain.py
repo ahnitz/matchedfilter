@@ -605,6 +605,7 @@ def _recorded_model():
     return _costmodel.CostModel.from_dict(rec["model"])
 
 
+@pytest.mark.real_costs      # a live calibration's structure
 def test_cost_calibration_is_sane():
     """A live calibration's structure (every band priced, finite and positive); the cost
     relations are checked on the recorded model, not on this host's timing."""
@@ -617,6 +618,7 @@ def test_cost_calibration_is_sane():
     assert rec.refine(0.05) > rec.dense[256]           # a refine costs more than a coarse evaluation
 
 
+@pytest.mark.real_costs      # measures a model and reloads it from MF_COST_FILE
 def test_cost_file_reproduces_the_measured_models(monkeypatch, tmp_path):
     gc = mf.gatechain
     path = tmp_path / "costs.json"
@@ -815,6 +817,7 @@ def test_price_block_sizes_stops_at_the_first_dearer_size(monkeypatch):
     gc._PRICE_CACHE.clear()
 
 
+@pytest.mark.real_costs      # the calibration's shared band costs
 @pytest.mark.parametrize("order", [(512, 2048), (1024, 2048), (2048, 1024), (4096, 8192), (1024, 4096, 8192)])
 def test_calibrations_sharing_band_costs_in_any_order(monkeypatch, order):
     """Sizes on one series group share their band costs, so a later size measures only the

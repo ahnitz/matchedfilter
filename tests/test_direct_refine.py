@@ -266,6 +266,7 @@ def test_padded_one_bin_rows_refine_directly(monkeypatch):
     np.testing.assert_array_equal(v1[..., 1], v0[..., 0])
 
 
+@pytest.mark.real_costs      # the direct-refine prices timed once per process
 def test_plans_of_one_size_compare_the_same_direct_prices(monkeypatch):
     """Every plan of a size refines a survivor directly or by transform on prices timed once
     per process (_prices._direct_pair_prices), not on its own timing: two plans otherwise

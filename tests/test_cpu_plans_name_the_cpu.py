@@ -5,6 +5,7 @@ built two of its own CPU plans with device=None -- the CPU plan of a single-temp
 on a GPU group, and the correlation price probe -- so MF_DEVICE moved those too (or, for a
 device that does not exist, made them fail)."""
 import numpy as np
+import pytest
 
 from matchedfilter import TimeDomainFilterBank
 
@@ -19,6 +20,7 @@ def test_a_single_template_cpu_plan_ignores_mf_device(monkeypatch):
     assert plan.device.kind == "cpu"
 
 
+@pytest.mark.real_costs      # times the correlation prices
 def test_the_correlation_price_probe_ignores_mf_device(monkeypatch):
     monkeypatch.delenv("MF_COST_FILE", raising=False)
     from matchedfilter import _layout

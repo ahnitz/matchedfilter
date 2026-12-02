@@ -158,6 +158,36 @@ def _clean_autotune_cache():
     mf.clear_autotune_cache()
 
 
+# --- fixed costs: no test's choices depend on this machine's timing ---------
+@pytest.fixture(autouse=True)
+def _fixed_costs(request, monkeypatch, _clean_autotune_cache):
+    """Every test runs on the fixed CPU cost models and prices of tests/data/fixed_costs.json
+    (tests/fixed_costs.py): the same block sizes, chains and screens on every machine and in
+    every run, whatever ran before and however loaded the machine is.
+
+    A test marked ``@pytest.mark.real_costs`` (one about calibration or pricing itself) times
+    them for real instead, on emptied caches that are restored after it, so its numbers reach
+    no other test. Function scope: the marker is read per test, and a test that monkeypatches
+    a calibration function or _costmodel._COSTS itself overrides these for itself only. After
+    _clean_autotune_cache, which clears the direct-refine prices this fixture's memo shares."""
+    import fixed_costs
+    if request.node.get_closest_marker("real_costs") is None:
+        fixed_costs.apply(monkeypatch)
+        yield
+        return
+    from matchedfilter import _calibration
+    held = [(cache, dict(cache)) for cache, _ in fixed_costs.timed_caches()]
+    for cache, _ in held:
+        cache.clear()
+    monkeypatch.setattr(_calibration, "MEASURED", [])
+    try:
+        yield
+    finally:
+        for cache, items in held:
+            cache.clear()
+            cache.update(items)
+
+
 # --- the session leaves the developer's environment alone -------------------
 #: MF_* variables the suite keeps from the environment: the forced CPU target MF_ISA (CI's
 #: per-target jobs) and the registry's "tools" section, the tool locations and inputs that

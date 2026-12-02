@@ -133,7 +133,8 @@ backend, its build and its manifest; `build_spirv.py` and `build_ptx.py` run it 
 Metal, and for CUDA); `precompile_metal.sh` (Metal libraries); `kernel_build_id.py` (restamps
 the kernel identities after an external compile); `coarse_layout.py` (the fp16 coarse kernel's build-time layout);
 `gen_environment_doc.py` (docs/environment.md); `check_wheels.py` (release wheels);
-`make_bank_subset.py` (the test bank slice).
+`make_bank_subset.py` (the test bank slice); `record_fixed_costs.py` (the fixed cost models
+and prices the test suite runs on, tests/data/fixed_costs.json).
 
 **Merge gate and CI**: `gate.py` (every pre-merge check), `ci_status.py` (Actions
 verdicts), `sanitize.sh` and `sanitize_report.py` (ASan/UBSan runs and their

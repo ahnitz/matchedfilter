@@ -740,6 +740,7 @@ def test_q15_direct_band_and_pairs_batch_exact_parity(target, m, k0, win_kind):
             lib.ap_destroy(plan)
 
 
+@pytest.mark.real_costs      # the calibration's own FP16 cache key
 def test_gate16_sparse_later_tiers_and_calibration_key(monkeypatch):
     """Verify calibration cache tag bumps to g16s for FP16 CPU gates and exercise
     sparse later-tier gate16 execution when available on ARM64."""

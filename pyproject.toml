@@ -70,7 +70,8 @@ matchedfilter = ["*.h", "*.txt", "execution-policy.json", "spirv/*.spv", "spirv/
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-markers = ["performance: opt-in warm-call performance regression checks"]
+markers = ["performance: opt-in warm-call performance regression checks",
+           "real_costs: time the CPU cost models and prices for real instead of using tests/data/fixed_costs.json (tests about calibration or pricing; tests/fixed_costs.py)"]
 # An unknown marker or ini key fails collection; a test that passes against its
 # xfail fails; a test still running after 600 s has every thread's stack dumped,
 # so a hang (a driver compile, a deadlock) names where it is.
