@@ -2012,7 +2012,15 @@ class TimeDomainFilterBank:
                 profiles = {}
                 for n in hier_ns:
                     ref_g = gatechain.rebin_profile(ref_arr, fine_df, self.data_sample_rate, n)
-                    profiles[n] = ProfileClass(ref_g.astype(np.float32), n) if ref_g is not None else None
+                    if ref_g is None:
+                        # no power, or not finite, on this block size's grid (an array that
+                        # passed the check above and was then changed in place gets here):
+                        # the calibration in force would silently stay
+                        raise ValueError(
+                            "the reference holds no power or is not finite on the grid of block "
+                            "size %d: the noise spectrum it was made from is not positive and "
+                            "finite anywhere in the band" % n)
+                    profiles[n] = ProfileClass(ref_g.astype(np.float32), n)
             else:
                 # A per-bin profile without delta_f must cover every block size.
                 wrong = [n for n in hier_ns if n != len(ref_arr)]
@@ -2023,7 +2031,7 @@ class TimeDomainFilterBank:
             hit = _REF_BINNED_CACHE.put(cache_key, (reference,), profiles)
             ref_key = (cache_key, hit[0]) if hit is not None else None
         for g in self._groups:
-            if g.is_hier and profiles[g.n] is not None:
+            if g.is_hier:
                 g.plan.set_reference(profiles[g.n])
 
         self._load_templates()

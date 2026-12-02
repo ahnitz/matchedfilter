@@ -244,3 +244,23 @@ def test_a_reference_with_no_power_is_refused_by_name(fill):
     import gc
     gc.collect()
     assert key not in time_domain._REFERENCES_WITH_POWER
+
+
+@pytest.mark.parametrize("fill", [0.0, np.nan])
+def test_a_fine_grid_reference_emptied_in_place_is_refused(fill):
+    """A reference given on a fine grid (with delta_f), set, then overwritten in place with
+    zeros or NaN and set again: it is refused. (The array had been found to hold power once
+    and was not checked again, and a grid with no power was skipped without a word, so the
+    earlier calibration stayed in force for data it no longer described.)"""
+    rate, df = 2048.0, 1.0 / 16
+    f = np.arange(int(rate / 2 / df) + 1) * df
+    power = np.where((f > 20) & (f < 900), np.maximum(f, 1.0) ** (-7.0 / 3), 0.0)
+    rng = np.random.default_rng(4)
+    counts = [300, 420, 610]
+    taps = [rng.standard_normal(c).astype(np.float32) for c in counts]
+    bank = TimeDomainFilterBank(taps, tap_counts=counts, engine="hier", threshold=5.5,
+                                false_dismissal=1e-3, binsize=256)
+    bank.set_reference(power, delta_f=df, profile="H1")
+    power[:] = fill
+    with pytest.raises(ValueError, match="holds no power or is not finite"):
+        bank.set_reference(power, delta_f=df, profile="H1")
