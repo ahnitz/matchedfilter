@@ -58,6 +58,25 @@ def test_an_argument_out_of_range_is_refused_by_name(kw, name):
         TimeDomainFilterBank(_taps(), engine="flat", **kw)
 
 
+@pytest.mark.parametrize("engine,lengths", [
+    ("flat", [1000]), ("flat", [1023]), ("flat", [3072]), ("flat", [64]), ("flat", []),
+    ("flat", [2048.5]), ("corr", [64]), ("hier", [1023]), ("hier", [64]), ("hier", [131072]),
+    ("hier", [2048, 3000]),
+])
+def test_block_sizes_no_engine_runs_are_refused_by_name(engine, lengths):
+    """A block size that is not a power of two, is below 128, or (hierarchical engine) is
+    above 65536 failed at the first call, in the kernel or the gate model, with an error
+    that did not name it."""
+    with pytest.raises(ValueError, match="fft_lengths"):
+        TimeDomainFilterBank(_taps(), engine=engine, fft_lengths=lengths)
+
+
+def test_the_smallest_and_largest_block_sizes_are_accepted():
+    TimeDomainFilterBank(_taps(), engine="hier", fft_lengths=[128, 65536])
+    TimeDomainFilterBank(_taps(), engine="flat", fft_lengths=(128, 1 << 20))
+    TimeDomainFilterBank(_taps(), engine="corr", fft_lengths=np.array([128, 131072]))
+
+
 def test_arguments_at_the_edge_of_their_range_are_accepted():
     """What the checks must not refuse: no first-stage threshold, an unpinned band given as
     zero, one template per group, a bin of one sample, and a bin size given as a numpy

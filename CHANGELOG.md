@@ -164,6 +164,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
     is identical. The golden's entry-point cases changed inputs (their hierarchical bank
     has templates of the reference's spectrum), so records made before and after this
     change differ in those cases.
+- `fft_lengths` no engine can run are refused when the bank is made: block sizes are powers
+  of two from 128, up to 65536 for the hierarchical engine. Others failed at the first call
+  with an error that did not name them (a broadcast error for an odd size, a `TypeError`
+  from the gate simulation above 65536).
 - A bank's joint trial (block size, gate chain, screen) no longer moves the bank between
   computing a call's results and returning them. The call whose round decides the trial
   returns results made on the arm the bank stays on; the bank takes the winner at its next

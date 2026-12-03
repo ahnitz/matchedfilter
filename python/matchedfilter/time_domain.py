@@ -720,8 +720,9 @@ class TimeDomainFilterBank:
     max_batch_size : int, optional
         The most templates one group holds. Default None: no limit.
     fft_lengths : sequence of int, optional
-        The block sizes the bank may use. Default None: powers of two from 1024 or 2048
-        up to 65536.
+        The block sizes the bank may use: powers of two from 128, and no more than 65536
+        for the hierarchical engine. Default None: powers of two from 1024 or 2048 up to
+        65536.
     reference : ndarray or dict, optional
         A reference profile, set as :meth:`set_reference` sets it. Default None.
     analytic : bool, optional
@@ -880,6 +881,15 @@ class TimeDomainFilterBank:
             else:
                 candidate_ns = (2048, 4096, 8192, 16384, 32768, 65536)
         else:
+            # Block sizes are powers of two from 128; the hierarchical engine's gates run up
+            # to 65536. (Anything else failed later, in the kernel or the gate model.)
+            largest = 65536 if self.engine == 'hier' else None
+            if (len(fft_lengths) == 0 or any(n != int(n) for n in fft_lengths)
+                    or any(n < 128 or int(n) & (int(n) - 1) or (largest and n > largest)
+                           for n in fft_lengths)):
+                raise ValueError("fft_lengths must be powers of two from 128%s; got %r"
+                                 % (" to 65536 for engine 'hier'" if largest else "",
+                                    fft_lengths))
             candidate_ns = tuple(sorted(int(n) for n in fft_lengths))
 
         # Peak granularity the caller asks for (samples); None keeps one peak per block.
