@@ -682,7 +682,8 @@ def test_reference_caches_never_serve_a_recycled_id():
         bank.set_reference(prof, delta_f=df)
         got = bank._groups[0].plan._pending_ref
         from matchedfilter.gatechain import rebin_profile
-        want = rebin_profile(prof, df, bank.data_sample_rate, n).astype(np.float32)
+        # (the bank's taps are real: its profile is the reference mirrored)
+        want = rebin_profile(prof, df, bank.data_sample_rate, n, mirrored=True).astype(np.float32)
         np.testing.assert_allclose(np.asarray(got, np.float64), want / want.sum(), rtol=1e-6)
         del prof
 

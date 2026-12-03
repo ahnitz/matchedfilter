@@ -363,6 +363,20 @@ def _chirps(n_templates, counts, complex_taps, seed):
     return taps, counts
 
 
+def _shaped_taps(counts, power, delta_f, rng):
+    """Unit-norm real taps of the given lengths whose power spectrum is `power` (on a grid of
+    spacing delta_f) with random phases: templates that a reference of that shape describes."""
+    counts = np.asarray(counts, dtype=np.int64)
+    f = np.arange(len(power)) * delta_f
+    taps = np.zeros((len(counts), int(counts.max())), dtype=np.float32)
+    for i, c in enumerate(counts.tolist()):
+        ff = np.fft.rfftfreq(c, 1.0 / 2048.0)
+        spectrum = np.sqrt(np.interp(ff, f, power)) * np.exp(2j * np.pi * rng.random(ff.size))
+        row = np.fft.irfft(spectrum, c)
+        taps[i, :c] = row / np.linalg.norm(row)
+    return taps, counts
+
+
 def _synthetic_search_case(rec, device):
     """A small search (one root, four inner nodes, a 12-template leaf under each, two
     channels, two chunks) with an envelope and follow-ups: small enough that every
@@ -489,7 +503,12 @@ def _entry_point_cases(rec, device):
     w, df = _reference()
     S = 1 << 17
     x = rng.standard_normal(S).astype(np.float32)
-    ftaps, fcounts = _chirps(24, rng.integers(150, 900, size=24), False, 1)
+    # The hierarchical bank's templates have the reference's spectrum (their gates are
+    # calibrated for it; chirps under this reference were found or lost by which band the
+    # cost model happened to choose).
+    # (their phases from a generator of their own: the draws below stay as they were)
+    ftaps, fcounts = _shaped_taps(rng.integers(150, 900, size=24), w, df,
+                                  np.random.default_rng(2027))
     x[40000:40000 + int(fcounts[5])] += 9.0 * ftaps[5, :fcounts[5]]
     xc = (rng.standard_normal(S) + 1j * rng.standard_normal(S)).astype(np.complex64)
 

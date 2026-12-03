@@ -656,13 +656,15 @@ def device_costs(n, device=None, ntemplates=_costmodel._CAL_TEMPLATES, group=Non
 
 
 def price_block_sizes(fine, delta_f, data_rate, longest, margin, ntemplates, snr, fd, candidates,
-                      max_tiers=3, device=None, ahead=0):
+                      max_tiers=3, device=None, ahead=0, mirrored=False):
     """Rank block sizes for one bank by modelled cost per valid output sample and template.
 
     For each n the bank would run one plan over blocks advancing n - longest + 1 samples; a
     block costs its fixed work (calibrated) spread over the templates, plus every pair's cost
     under the best chain at that n (gate model with the reference rebinned to n, calibrated
-    tier costs). Returns [(cost, n, chain)] sorted, cheapest first.
+    tier costs). Returns [(cost, n, chain)] sorted, cheapest first. `mirrored` is
+    gatechain.rebin_profile's: True for a bank whose output power lies at both signs of
+    frequency (TimeDomainFilterBank.two_sided_output).
 
     Candidates are priced in ascending order and the search stops at the first that
     costs more than the best so far: a pair's cost grows faster than n (every tier and
@@ -680,10 +682,10 @@ def price_block_sizes(fine, delta_f, data_rate, longest, margin, ntemplates, snr
         lo = (int(margin) // q) * q
         feed_nt = int(ntemplates) if _costmodel._is_gpu(device) else None
         key = (sig, float(delta_f), float(data_rate), n, lo, float(snr), float(fd), int(max_tiers), str(device),
-               _costmodel.cpu_gate_kind(), feed_nt)
+               _costmodel.cpu_gate_kind(), feed_nt, bool(mirrored))
         hit = _gc._PRICE_CACHE.get(key)
         if hit is None:
-            ref = _gc.rebin_profile(fine, delta_f, data_rate, n)
+            ref = _gc.rebin_profile(fine, delta_f, data_rate, n, mirrored=mirrored)
             hit = (None, None, None)
             if ref is not None:
                 ref = ref.astype(np.float32, copy=False)

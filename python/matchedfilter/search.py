@@ -815,6 +815,9 @@ class HierarchicalSearch:
             t0 = time.perf_counter()
             opts = dict(self.leaf_options)
             opts["threshold"] = self.threshold * self.envelope_floor
+            # A leaf with real taps below a quadrature filter reads an analytic series.
+            if not np.iscomplexobj(leaf.taps) and not self._real_output(self._parent[id(leaf)]):
+                opts.setdefault("analytic", True)
             bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.taps, leaf.counts, **opts)
             bank._life_calls = self._life_calls.get(key)
             self.timings["setup"] += time.perf_counter() - t0

@@ -802,7 +802,7 @@ def test_price_block_sizes_stops_at_the_first_dearer_size(monkeypatch):
         return _Cost()
 
     monkeypatch.setattr(_calibration, "device_costs", fake_costs)
-    monkeypatch.setattr(gc, "rebin_profile", lambda fine, df, rate, n: np.ones(n))
+    monkeypatch.setattr(gc, "rebin_profile", lambda fine, df, rate, n, mirrored=False: np.ones(n))
     monkeypatch.setattr(gc, "choose_chain",
                         lambda ref, n, snr, fd, **kw: ({"cost": pair[n] * (n - 99), "chain": (n // 8,)}, []))
     gc._PRICE_CACHE.clear()

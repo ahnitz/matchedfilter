@@ -171,7 +171,10 @@ analytic version of a real filter) turn a real series into the complex SNR.
 The hierarchical engine's gates place their bands in the lower half of each
 block's spectrum (bins 0 to n/2 - 1, the positive frequencies). A real filter
 has about half its power there, and a quadrature filter or a filter of an
-analytic series all of it. A signal with most of its power in the upper half,
+analytic series all of it; the gates are calibrated for whichever the bank is.
+A bank with real taps takes its series to have power at both signs of frequency
+(a real series) unless it is made with `analytic=True`: declare an analytic
+series, or the gates expect half the power they get and pass nearly every pair. A signal with most of its power in the upper half,
 as complex taps at negative frequencies give, is gated on the little of its
 power that is left: the gates pass most pairs, so the bank stays within its
 false-dismissal budget (when the reference describes every template) but runs

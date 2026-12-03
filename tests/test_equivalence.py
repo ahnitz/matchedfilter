@@ -23,10 +23,10 @@ several standard deviations of the coarse statistic above every tier's gate. 8.0
 is also the floor of the suite's other equivalence checks (test_peak_contract,
 test_joint_trials). The injected signals are 9 to 40 (one unit of noise above the floor).
 
-The data are what the gates are calibrated for (TimeDomainFilterBank.filter_series): an
-analytic series for real taps (positive frequencies only), a real one for analytic taps.
-(On a two-sided complex series, real taps lose a fifth of their own signals at SNR 10 to
-12.) The series' first samples, before the longest template's centre, are not compared: a
+The data are an analytic series for real taps (positive frequencies only; the bank is
+told so, analytic=True) and a real one for analytic taps. Real taps on a real series, or on
+a complex one with power at both signs of frequency, have a test of their own
+(test_real_filters_find_their_own_signals). The series' first samples, before the longest template's centre, are not compared: a
 bank searches a group of templates from the group's longest template's centre on, so how
 far into the start a template is searched depends on the layout, which differs between the
 engines.
@@ -138,8 +138,14 @@ def _subset_taps(rng, ntemplates):
     return [taps[r] for r in rows], np.mean([power[r] for r in rows], axis=0)
 
 
-def _bank(taps, engine, threshold, binsize, reference=None, fft_lengths=None, fd=1e-3):
-    options = dict(engine=engine, threshold=threshold, binsize=binsize, fft_lengths=fft_lengths)
+def _bank(taps, engine, threshold, binsize, reference=None, fft_lengths=None, fd=1e-3,
+          analytic=None):
+    """A bank of `taps`. One with real taps is told its series is analytic, as this module's
+    series for real taps are, unless `analytic` says otherwise."""
+    if analytic is None:
+        analytic = not np.iscomplexobj(taps[0])
+    options = dict(engine=engine, threshold=threshold, binsize=binsize, fft_lengths=fft_lengths,
+                   analytic=analytic)
     if engine == "hier":
         options["false_dismissal"] = fd
     bank = TimeDomainFilterBank(taps, tap_counts=[len(h) for h in taps], **options)
@@ -159,8 +165,8 @@ def _analytic(x):
 
 def _noise(rng, length, analytic):
     """White noise whose filter output, for a unit-norm filter, has unit variance: real, or
-    analytic (complex, positive frequencies only), the series the hierarchical gates are
-    calibrated for (TimeDomainFilterBank.filter_series)."""
+    analytic (complex, positive frequencies only), which a bank with real taps is told of
+    (analytic=True)."""
     if analytic:
         return _analytic(rng.standard_normal(length)).astype(np.complex64)
     return rng.standard_normal(length).astype(np.float32)
@@ -688,3 +694,57 @@ def test_a_loud_signal_does_not_depend_on_the_reference(monkeypatch):
         bank = hier(reference)
         _assert_owed(bank.filter_series(series), flat, signals, [(0, len(series))], binsize,
                      _edge(taps), _exact(bank), name)
+
+
+@pytest.mark.parametrize("fft_lengths", [[2048], None], ids=["n=2048", "priced-size"])
+@pytest.mark.parametrize("series_kind", ["real", "two-sided", "analytic"])
+def test_real_filters_find_their_own_signals(monkeypatch, series_kind, fft_lengths):
+    """Real taps on a real series, or on a complex one with power at both signs of
+    frequency: half of a signal's output power is at negative frequencies, where the gates
+    do not look, so the gates are calibrated for the half they see. On an analytic series
+    the bank was told of, they see all of it. Either way every signal of the bank's own
+    templates at nearly twice the threshold is found as the flat engine finds it, at a
+    given block size and at the size the bank prices as cheapest. At the given size the
+    gates also dismiss most pairs (0.26 to 0.43 refined; a bank that expects half the
+    power it gets finds everything by refining 0.99 of them). With a real bank's reference taken as lying wholly in the positive half,
+    19 to 22 of these 120 signals were dismissed."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    rng = np.random.default_rng(5)
+    taps = _synthetic_taps(rng, sorted(int(c) for c in rng.integers(300, 800, 8)), False)
+    analytic = series_kind == "analytic"
+    hier = _bank(taps, "hier", 5.5, 256, _inspiral_power(), fft_lengths=fft_lengths,
+                 analytic=analytic)
+    flat = _bank(taps, "flat", 5.5, 256, analytic=analytic)
+    draw = np.random.default_rng(9)
+
+    def near(results, t, at):
+        keep = (results.template_indices == t) & (abs(results.sample_indices - at) <= 3)
+        return np.abs(results.snr[keep]).max() if keep.any() else None
+
+    found = 0
+    for _ in range(6):
+        x = draw.standard_normal(100000)
+        if series_kind == "two-sided":
+            x = (x + 1j * draw.standard_normal(100000)) / np.sqrt(2)
+        signals = []
+        for k in range(20):
+            t, at, amplitude = int(draw.integers(8)), 2000 + 4800 * k, float(draw.uniform(10, 12))
+            h = taps[t]
+            phase = np.exp(2j * np.pi * draw.random()) if series_kind == "two-sided" else 1.0
+            x[at - len(h) // 2:at - len(h) // 2 + len(h)] += amplitude * phase * h
+            signals.append((t, at))
+        if analytic:
+            x = _analytic(x)
+        x = x.astype(np.complex64 if np.iscomplexobj(x) else np.float32)
+        got, want = hier.filter_series(x), flat.filter_series(x)
+        for t, at in signals:
+            loud = near(want, t, at)
+            assert loud is not None and loud >= 8.0, (t, at, loud)
+            assert near(got, t, at) == pytest.approx(loud, rel=1e-4), (t, at, loud)
+            found += 1
+    assert found == 120
+    rates = [group.plan.refine_rate for group in hier._groups if group.is_hier]
+    if fft_lengths:
+        # (at the priced size the blocks are long enough that each holds a loud signal)
+        rates = [group.plan.refine_rate for group in hier._groups if group.is_hier]
+        assert rates and max(rates) < 0.6, rates

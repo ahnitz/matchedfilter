@@ -30,7 +30,8 @@ def _profile(bank):
 
 
 def _expected(reference, rate=2048, df=1):
-    p = rebin_profile(reference, df, rate, 2048).astype(np.float32)
+    # the bank's taps are real: its profile is the reference mirrored at negative frequencies
+    p = rebin_profile(reference, df, rate, 2048, mirrored=True).astype(np.float32)
     return p / p.sum()
 
 

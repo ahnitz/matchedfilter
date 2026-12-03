@@ -39,9 +39,12 @@ def _trial_key(bank):
     key was judged on timed calls alone, and named the device as given (None for MF_DEVICE's,
     so a CPU job and a GPU job shared it): it is not read. The device is the one the bank
     runs on (_device_name)."""
-    return "bank-cost|%s|%s|%g|%g" % (_device_name(bank.device),
-                                      ",".join(str(n) for n in bank._trial_cands),
-                                      float(bank.threshold), float(bank.false_dismissal))
+    key = "bank-cost|%s|%s|%g|%g" % (_device_name(bank.device),
+                                     ",".join(str(n) for n in bank._trial_cands),
+                                     float(bank.threshold), float(bank.false_dismissal))
+    # A bank whose gates see half its output power (two_sided_output) runs other chains at
+    # other costs: its arms are a trial of their own.
+    return key + "|two-sided" if bank.two_sided_output else key
 
 
 def _device_name(device):

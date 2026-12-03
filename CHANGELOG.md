@@ -143,6 +143,27 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Fixed
 
+- The gates of a hierarchical bank with real taps, on a series not declared analytic, are
+  calibrated for the half of each template's power they see. A reference on a fine frequency
+  grid was placed wholly at positive frequencies, so the gates expected twice the signal a
+  real filter gives them on a real series and dismissed about a fifth of a bank's own
+  signals at nearly twice the threshold (19 to 22 of the 120 in
+  `tests/test_equivalence.py::test_real_filters_find_their_own_signals`), far over the
+  false-dismissal budget. The reference is now mirrored for such a bank
+  (`gatechain.rebin_profile(mirrored=True)`, `TimeDomainFilterBank.two_sided_output`), in
+  its calibration and in the pricing of its block sizes, and its joint trial is kept apart
+  from that of banks whose power is one-sided. What changes for callers:
+  - Real taps on a real series: gate chains and thresholds change, and more pairs are
+    refined (0.03 to 0.43 of them in that test). That is the cost of meeting the budget;
+    quadrature taps avoid it.
+  - Real taps on an analytic series: make the bank with `analytic=True`. Without it the
+    bank is correct but slow (its gates pass nearly every pair). The tutorial and the docs,
+    which described the gates as calibrated for an analytic series, now say so. A
+    `HierarchicalSearch` declares it for a leaf with real taps below a quadrature filter.
+  - Quadrature (complex) taps: unchanged. Every captured PyCBC case of `tools/golden.py`
+    is identical. The golden's entry-point cases changed inputs (their hierarchical bank
+    has templates of the reference's spectrum), so records made before and after this
+    change differ in those cases.
 - A bank's joint trial (block size, gate chain, screen) no longer moves the bank between
   computing a call's results and returning them. The call whose round decides the trial
   returns results made on the arm the bank stays on; the bank takes the winner at its next

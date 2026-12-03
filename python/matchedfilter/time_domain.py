@@ -725,7 +725,11 @@ class TimeDomainFilterBank:
     reference : ndarray or dict, optional
         A reference profile, set as :meth:`set_reference` sets it. Default None.
     analytic : bool, optional
-        Whether the series is analytic (positive frequencies only). Default False.
+        Whether the series is analytic (positive frequencies only). Default False: a bank
+        with real taps then takes its output to have half its power at negative
+        frequencies, which the hierarchical gates do not see, and calibrates them for the
+        half they do. Real taps on an analytic series without this run correctly but
+        slowly (the gates pass nearly every pair).
     bandlimited : bool, optional
         Run flat filtering as two-channel decimation in frequency (``engine`` becomes
         ``"dif"``). Default False.
@@ -822,6 +826,12 @@ class TimeDomainFilterBank:
         self._raw_taps = None
         tdt = _tap_dtype(taps)
         self.complex_taps = tdt is np.complex64
+        # Real taps on a series not declared analytic give an output with half its power at
+        # the positive frequencies and half, mirrored, at the negative ones. The hierarchical
+        # gates' bands lie in the positive half, so such a bank's reference profile and its
+        # block-size prices describe both halves. Quadrature (complex) taps and an analytic
+        # series put all the power in the positive half.
+        self.two_sided_output = not self.complex_taps and not self.analytic
         if isinstance(taps, (list, tuple)):
             n_templates = len(taps)
             if tap_counts is None:
@@ -1141,7 +1151,8 @@ class TimeDomainFilterBank:
             ranked = _calibration.price_block_sizes(
                 fine, delta_f, self.data_sample_rate, longest, margin, j - i,
                 self.threshold, self.false_dismissal, [n for n in self._choice_ns if n > longest],
-                max_tiers=_max_tiers(self.device), device=self.device)
+                max_tiers=_max_tiers(self.device), device=self.device,
+                mirrored=self.two_sided_output)
             n_sorted[i:j] = ranked[0][1] if ranked else n0
             _log_autotune("BLOCK templates=%d longest=%d legacy n=%d -> n=%d  %s", j - i, longest, n0,
                           int(n_sorted[i]), " ".join("%d:%.3g" % (n, c) for c, n, _ in ranked))
@@ -1240,7 +1251,11 @@ class TimeDomainFilterBank:
         reference : ndarray or dict
             One of: a dict mapping block length to a 1-D reference of that length; the power
             spectrum w(f) on a fine frequency grid of spacing ``delta_f``; or a 1-D reference
-            when every group has one block length.
+            when every group has one block length. w(f) covers the positive frequencies;
+            for a bank with real taps on a series not declared analytic it is mirrored to
+            the negative ones, where half of such a filter's output power lies. A reference
+            of a block's length is used as given, bin for bin: it holds a template's power
+            in each of the block's n bins, negative frequencies (bins above n/2) included.
         delta_f : float, optional
             The fine grid's frequency spacing in Hz. Required when ``reference`` is w(f).
         profile : hashable, optional
@@ -1356,7 +1371,10 @@ class TimeDomainFilterBank:
         fine_df = float(delta_f) if delta_f is not None and float(delta_f) > 0 else None
         # All block sizes share one snapshot/comparison of the fine-grid input.
         # The sample rate matters: a frequency maps to different bins at another rate.
-        cache_key = (id(reference), fine_df, self.data_sample_rate, tuple(hier_ns))
+        # A fine-grid reference describes the positive frequencies; a bank whose output power
+        # lies at both signs of frequency has it mirrored (two_sided_output).
+        mirrored = self.two_sided_output
+        cache_key = (id(reference), fine_df, self.data_sample_rate, tuple(hier_ns), mirrored)
         hit = _REF_BINNED_CACHE.get(cache_key, (reference,))
         ref_key = (cache_key, hit[0]) if hit is not None else None
         if (ref_key is not None and getattr(self, '_current_ref_key', None) == ref_key
@@ -1371,7 +1389,8 @@ class TimeDomainFilterBank:
             if fine_df is not None:
                 profiles = {}
                 for n in hier_ns:
-                    ref_g = gatechain.rebin_profile(ref_arr, fine_df, self.data_sample_rate, n)
+                    ref_g = gatechain.rebin_profile(ref_arr, fine_df, self.data_sample_rate, n,
+                                                    mirrored=mirrored)
                     if ref_g is None:
                         # no power, or not finite, on this block size's grid (an array that
                         # passed the check above and was then changed in place gets here):
@@ -1813,8 +1832,9 @@ class TimeDomainFilterBank:
         Parameters
         ----------
         series : ndarray
-            The continuous series. The hierarchical gates are calibrated for an analytic
-            (positive-frequency) series, which is what pycbc passes.
+            The continuous series. The hierarchical gates of a bank with real taps are
+            calibrated for a series with power at both signs of frequency (a real one), or
+            for an analytic one when the bank was made with ``analytic=True``.
         windows : slice, sequence or ndarray, optional
             Analysis windows in series coordinates: None (the whole series), a slice, a
             sequence of slices or (start, stop) pairs, or a (K, 2) integer array. Python slice

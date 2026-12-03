@@ -223,6 +223,7 @@ class _KeyBank:
 
     def __init__(self, device):
         self.device = device
+        self.two_sided_output = False
 
 
 def test_the_trial_key_names_the_device_the_bank_runs_on(monkeypatch):

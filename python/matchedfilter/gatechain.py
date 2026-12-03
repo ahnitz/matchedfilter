@@ -1433,8 +1433,30 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_gatedraws
     return out_val
 
 
-def rebin_profile(fine, delta_f, data_rate, n):
-    """A fine-grid output-power profile (spacing delta_f) on block size n's bins, normalised."""
+def rebin_profile(fine, delta_f, data_rate, n, mirrored=False):
+    """A fine-grid output-power profile (spacing delta_f) on block size n's bins, normalised.
+
+    Parameters
+    ----------
+    fine : array_like
+        The power at the non-negative frequencies 0, delta_f, 2 delta_f, ...
+    delta_f : float
+        The grid's spacing.
+    data_rate : float
+        The sample rate of the series the blocks are cut from.
+    n : int
+        The block size.
+    mirrored : bool, optional
+        Whether the power is also present, mirrored, at the negative frequencies: the output
+        of a real filter on a series that is not analytic. Default False: all of it lies at
+        the non-negative frequencies (a quadrature filter, or an analytic series).
+
+    Returns
+    -------
+    ndarray or None
+        The length-n profile of unit sum, bins 0 to n/2 the non-negative frequencies and the
+        rest the negative ones; None if it holds no power or is not finite.
+    """
     fine = np.asarray(fine, np.float64)
     ratio = max(int(round((data_rate / n) / float(delta_f))), 1)
     keep = (len(fine) // ratio) * ratio
@@ -1442,6 +1464,8 @@ def rebin_profile(fine, delta_f, data_rate, n):
     out = np.zeros(n)
     k = min(len(binned), n // 2 + 1)
     out[:k] = binned[:k]
+    if mirrored:
+        out[n // 2 + 1:] = out[1:n // 2][::-1]
     tot = out.sum()
     return out / tot if tot > 0 else None
 

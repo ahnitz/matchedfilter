@@ -278,7 +278,8 @@ def filter_bank():
         taps.append((h / np.linalg.norm(h)).astype(np.float32))
 
     # A minute of unit-variance noise with template 7 at sample 50,000, made analytic
-    # (positive frequencies only), which is what the gates are calibrated for.
+    # (positive frequencies only); the bank is told so (analytic=True), and calibrates its
+    # gates for a signal with all its power there.
     x = rng.standard_normal(1 << 17)
     x[50000 - len(taps[7]) // 2:][:len(taps[7])] += 20 * np.sqrt(2) * taps[7]
     spectrum = np.fft.fft(x)
@@ -286,7 +287,7 @@ def filter_bank():
     series = (np.fft.ifft(spectrum) * np.sqrt(2)).astype(np.complex64)
 
     bank = mf.TimeDomainFilterBank(taps, engine="hier", threshold=6.5,
-                                   false_dismissal=1e-3, binsize=256)
+                                   false_dismissal=1e-3, binsize=256, analytic=True)
     bank.set_reference(profile, delta_f=delta_f)
     peaks = bank.filter_series(series, windows=slice(4096, x.size - 4096))
 
