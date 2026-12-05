@@ -1,7 +1,7 @@
 """TimeDomainFilterBank: Ingest raw time-domain filters, dynamically partition by length,
 automatically select optimal FFT block sizes, and filter continuous series."""
 
-from collections import OrderedDict, deque as collections_deque
+from collections import OrderedDict
 import itertools
 import collections.abc as _abc
 from typing import Any, Optional, Sequence, Union, Tuple, List, Dict
@@ -18,6 +18,7 @@ from ._windows import MAX_BINSIZE, _normalize_windows, _window_layout, _window_b
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from . import _core
+from . import _held
 # The bank's joint trial and its batches' device trials live in _banktrial.
 from . import _banktrial
 from ._results import _CallParts, _PeaksJob, _Deferred
@@ -305,125 +306,12 @@ def _single_plan_blocks(n):
     return int(max(4, min(32, (1 << 15) // int(n))))
 
 
-def _held_bytes(root):
-    """The bytes bank root holds: the data buffer of every NumPy array it reaches through its
-    own attributes (each buffer once, however many views reach it) and the heap bytes of every
-    compiled object of its own (each ``_core`` object's ``nbytes``, once).
-
-    The walk follows dicts, sequences, sets, the attributes of this package's objects and the
-    closures, defaults and arguments of functions and partials. A bank's own template groups,
-    plans and compiled objects are those it reaches without its compiled call steps
-    (_compiled_steps): the first leaf bank of a batch (the first correlation bank of one
-    without leaf calls) keeps the steps of the whole batch, which name the other banks'
-    groups and plans, correlation banks' included, and those are the other banks' to count. What the
-    steps hold of their own (their tables' layouts and arrays) is counted here, in the bank
-    that keeps them.
-
-    What the package's modules hold -- their caches and registries, and whatever those reach
-    (the plans every bank of one block length shares, a device's context and buffer pools,
-    the profile classes every plan given one reference shares) -- is the process's, shared by
-    every bank that reaches it, and is counted by none. The walk does not enter another bank,
-    _gatedraws.ProfileClass objects, modules, classes, or objects of other packages."""
-    import functools
-    import types
-    from ._filter import MatchedFilter
-    package = __name__.split(".")[0]
-
-    def walk(start, visit, enter, skip=frozenset()):
-        # visit(obj) for each array and compiled object reached; enter(obj) says whether to
-        # walk into obj; nothing in skip is visited or entered
-        seen = {id(root)}
-        stack = list(start)
-        while stack:
-            obj = stack.pop()
-            if id(obj) in seen or id(obj) in skip:
-                continue
-            seen.add(id(obj))
-            if isinstance(obj, np.ndarray) or type(obj).__module__ == _core.__name__:
-                visit(obj)
-            elif not enter(obj):
-                continue
-            elif isinstance(obj, dict):
-                stack.extend(obj.values())
-            elif isinstance(obj, (list, tuple, set, frozenset, _abc.ValuesView,
-                                  collections_deque)):
-                stack.extend(obj)
-            elif isinstance(obj, (TimeDomainFilterBank, ProfileClass, types.ModuleType, type,
-                                  weakref.ReferenceType)):
-                continue
-            elif isinstance(obj, types.FunctionType):
-                for cell in obj.__closure__ or ():
-                    try:
-                        stack.append(cell.cell_contents)
-                    except ValueError:                # an empty cell
-                        pass
-                stack.extend(obj.__defaults__ or ())
-                stack.extend((obj.__kwdefaults__ or {}).values())
-            elif isinstance(obj, types.MethodType):
-                stack.append(obj.__self__)
-            elif isinstance(obj, functools.partial):
-                stack.append(obj.func)
-                stack.extend(obj.args)
-                stack.extend(obj.keywords.values())
-            elif type(obj).__module__.split(".")[0] == package:
-                stack.extend(getattr(obj, "__dict__", {}).values())
-                for name in getattr(type(obj), "__slots__", ()):
-                    if isinstance(name, str) and hasattr(obj, name):
-                        stack.append(getattr(obj, name))
-
-    # What the package's modules hold: the process's, not the bank's.
-    shared = set()
-
-    def held_by_process(obj):
-        shared.add(id(obj))
-        return True
-    walk([v for name, mod in list(sys.modules.items())
-          if name == package or name.startswith(package + ".")
-          for v in list(vars(mod).values())
-          if not isinstance(v, (types.ModuleType, type, types.FunctionType))],
-         held_by_process, held_by_process)
-
-    # The bank's own groups, plans and compiled objects: what it reaches without its steps.
-    owned = set()
-
-    def note(obj):
-        if isinstance(obj, (_TemplateGroup, MatchedFilter)):
-            owned.add(id(obj))
-        return True
-    walk([v for k, v in root.__dict__.items() if k != "_compiled_steps"],
-         lambda obj: owned.add(id(obj)), note, shared)
-
-    total = [0]
-    buffers = set()                 # the objects whose memory an array counted is
-
-    def count(obj):
-        if isinstance(obj, np.ndarray):
-            base = obj
-            while isinstance(base.base, np.ndarray):
-                base = base.base
-            owner = base if base.base is None else base.base
-            if id(owner) not in buffers:
-                buffers.add(id(owner))
-                try:
-                    total[0] += base.nbytes if owner is base else memoryview(owner).nbytes
-                except (TypeError, ValueError):       # not a buffer, or a closed one
-                    total[0] += base.nbytes
-        elif id(obj) in owned:
-            total[0] += int(getattr(obj, "nbytes", 0) or 0)
-
-    # Everything again, the steps included, without entering another bank's groups and plans
-    walk(list(root.__dict__.values()), count,
-         lambda obj: not isinstance(obj, (_TemplateGroup, MatchedFilter)) or id(obj) in owned,
-         shared)
-    return total[0]
-
-
 class _TemplateGroup:
     """Internal container for a homogeneous batch of templates sharing an FFT size."""
 
     def __init__(self, plan, n, template_indices, c_bad, n_valid, orig_taps_max, device=None,
                  plan_factory=None, kind=None, spectra_source=None, row_source=None,
-                 stored_bins=None, group_taps=None):
+                 stored_bins=None, group_taps=None, group_counts=None):
         # A hierarchical plan is made up front (references and templates load into it); a flat or
         # correlation plan only when something first filters with it, so a bank kept for its
         # spectra and layout alone costs no plan memory.
@@ -434,6 +322,7 @@ class _TemplateGroup:
         self._spectra_source = spectra_source
         self._row_source = row_source
         self._group_taps = group_taps
+        self._group_counts = group_counts
         self.n = int(n)
         self._stored_bins = int(n if stored_bins is None else stored_bins)
         self.template_indices = np.asarray(template_indices, dtype=np.int64)
@@ -447,6 +336,29 @@ class _TemplateGroup:
         self._serial = next(_GROUP_SERIAL)       # this group's name in shared plans' records
         self._flat_plan: Optional[Any] = None
         self._corr_plan: Optional[Any] = None
+
+    #: Attributes holding arrays, or containers of them: the group's taps and indices, its
+    #: block layouts, bin phases and correlation window layouts, and its fast-call records.
+    _HELD_ARRAYS = ("_group_taps", "_group_counts", "template_indices", "_cached_layout",
+                    "_cached_single_layout", "_phase_memo", "_windows_layouts", "_fast_calls")
+    #: Attributes holding the group's plans.
+    _HELD_PLANS = ("_plan", "_flat_plan", "_corr_plan", "_single_gpu_plan")
+
+    def _count_held(self, tally):
+        """Add to tally (_held.Tally) what this group holds: the arrays of _HELD_ARRAYS, its
+        plans (each counts its own), and its follow-up step: the arrays it names and the
+        spectra store (_followup_cpu._single_step). The CPU single-template plans every group
+        of one block length shares are the process's (_SINGLE_CPU_PLANS), not the group's."""
+        d = self.__dict__
+        for name in self._HELD_ARRAYS:
+            tally.arrays(d.get(name))
+        for name in self._HELD_PLANS:
+            tally.owned(d.get(name))
+        step = d.get("_single_step")
+        if step is not None:
+            tally.arrays(step)
+            for item in step:
+                tally.compiled(item)
 
     @property
     def spectra(self):
@@ -1215,6 +1127,7 @@ class TimeDomainFilterBank:
                 row_source=lambda rows, s=src: _group_spectra(rows=rows, **s),
                 stored_bins=chosen_N // 2 if pack else chosen_N,
                 group_taps=group_taps,
+                group_counts=group_counts,
             )
             grp.templates_loaded = False
             self._built.append(grp)
@@ -1295,38 +1208,80 @@ class TimeDomainFilterBank:
         good = sorted(int(n) for n in self._choice_ns if int(n) - longest >= int(n) // 2)
         return good or sorted(int(n) for n in self._choice_ns if int(n) > longest)
 
+    #: Attributes holding arrays, or containers of them, a bank keeps: its tap counts and
+    #: layout tables, its window memo, and the staging and output buffers it reuses.
+    _HELD_ARRAYS = ("tap_counts", "effective_data_counts", "_block_lengths_arr", "_legacy_layout",
+                    "_taps_list", "_window_memo", "_ser_stagings", "_corr_out_pool",
+                    "_l3_tile_pool", "_l3_tile_state")
+
+    def _count_held(self, tally):
+        """Add to tally (_held.Tally) what this bank holds (see nbytes)."""
+        d = self.__dict__
+        # the references the caller gave, kept as given: the caller's (a search hands every
+        # bank of a root the same one)
+        for ref in d.get("_refs", {}).values():
+            reference = ref[0] if isinstance(ref, tuple) else ref
+            for a in (reference.values() if isinstance(reference, dict) else (reference,)):
+                tally.array(a, count=False)
+        for name in self._HELD_ARRAYS:
+            tally.arrays(d.get(name))
+        tally.array(d.get("_raw_taps"))
+        lazy = d.get("_lazy_trial_ref")
+        if lazy:
+            tally.array(lazy[0])
+        # the groups of the layout in use and of the trial's other layouts
+        for g in d.get("_built") or ():
+            tally.owned(g)
+        for snap in d.get("_layouts") or ():
+            if snap:
+                tally.array(snap.get("_block_lengths_arr"))
+                for g in snap.get("_built") or ():
+                    tally.owned(g)
+        # the compiled steps of the batches this bank was first in: their own arrays (the
+        # groups and plans they name are their banks', counted there)
+        for steps in (d.get("_compiled_steps") or {}).values():
+            tally.arrays(steps.steps)
+            tally.arrays(steps.merges)
+            tally.arrays(steps.corr_work)
+
     @property
     def nbytes(self) -> int:
-        """The bytes this bank holds now.
+        """The bytes this bank holds now, counted by ownership.
 
-        The sum of two parts. The data buffers of the NumPy arrays the bank reaches through its
-        own attributes: its groups' taps, its block-length and layout tables, its references,
-        and each plan's shared screeners and the caches it keeps, every buffer counted once.
-        And the heap bytes of every compiled object it reaches, as the object counts them
-        (``nbytes`` of each ``_core`` object: the allocator's size of every block it owns,
-        buffers made on first use once they exist): the hierarchical plan of each profile,
-        the ungated and correlation plans the bank has made, and the follow-up spectra its
-        groups store. It changes as the bank works: a profile adds its plans, the first
-        calls make buffers, and a configured plan frees the tier copies its shared screeners
-        make unread. The compiled call steps of a batch of banks (``filter_series_many``,
-        ``correlate_and_filter_many``, a search's chunk) are kept by the batch's first leaf
-        bank (its first correlation bank when it has no leaf call), which counts their own
-        arrays; the other banks' groups and plans the steps name, a correlation bank's among
-        them, are counted by those banks, so the banks of a batch add up to what they hold
-        together.
+        Each holder names what it holds: the bank its tap counts and layout tables, the
+        buffers and memos it reuses, and its template groups (those of the layout in use and
+        of a trial's other layouts); a group its taps, indices, layout and phase memos and
+        follow-up step, and its plans; a plan its compiled plan (one per profile, with the one
+        holding the templates every profile reads), the arrays it keeps (data, templates,
+        taps, outputs, statistics) and each profile's shared screeners. A compiled object
+        counts itself (``nbytes`` of each ``_core`` object: the allocator's size of every
+        block it owns, buffers made on first use once they exist). Each buffer and compiled
+        object is counted once. The compiled call steps of a batch of banks
+        (``filter_series_many``, ``correlate_and_filter_many``, a search's chunk) are kept by
+        the batch's first leaf bank (its first correlation bank when it has no leaf call),
+        which counts their own arrays; the groups and plans the steps name are counted by
+        their banks, so the banks of a batch add up to what they hold together.
 
-        Not counted: the Python objects' own overhead (dicts, lists, small objects); what
-        every plan given one reference shares (its _gatedraws.ProfileClass, held by a module
-        cache); the CPU single-template plans every bank of one block length shares; the
-        index arrays of compiled call tables; and device memory. An array the bank shares
-        with another bank (a reference passed to both) is counted in each.
+        Not counted: the reference arrays the caller gave (set_reference) and the bank keeps as
+        given, which are the caller's to count, so the reference a search hands every bank of
+        a root is counted by none of them (a copy the bank made of one, in another dtype, is
+        the bank's); taps and tap counts the bank was given are counted while it holds them;
+        what the package's modules hold for every bank (the profile classes every plan given
+        one reference shares, the CPU single-template plans of a block length, a device's
+        context and pools); the Python objects' own overhead; the index arrays of compiled
+        call tables; and device memory.
+
+        The count names attributes and adds them up: it walks no object graph and evaluates
+        no property, and it costs O(groups x profiles) plus the size of the memos it lists.
 
         Returns
         -------
         int
             Bytes.
         """
-        return _held_bytes(self)
+        tally = _held.Tally()
+        self._count_held(tally)
+        return tally.total
 
     @property
     def filters_f(self) -> Sequence[np.ndarray]:

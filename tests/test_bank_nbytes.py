@@ -85,8 +85,8 @@ def test_a_plan_holds_what_its_nbytes_says():
 @needs_mallinfo
 def test_deleting_a_bank_frees_what_its_nbytes_says():
     """With the module caches a first bank fills already full, a bank built, filtered with two
-    profiles and deleted gives the heap back to within a few percent of its nbytes, less the
-    references: arrays the caller holds too, which the bank counts and which stay when it
+    profiles and deleted gives the heap back to within a few percent of its nbytes. The
+    references are the caller's arrays: the bank does not count them, and they stay when it
     goes."""
     def make():
         bank = _bank()
@@ -98,7 +98,7 @@ def test_deleting_a_bank_frees_what_its_nbytes_says():
     before = _heap()
     bank = make()
     built = _heap() - before
-    own = bank.nbytes - POWER.nbytes - OTHER_POWER.nbytes
+    own = bank.nbytes
     del bank
     freed = before + built - _heap()
     assert abs(own - freed) <= 0.03 * own, (own, built, freed)
@@ -131,27 +131,24 @@ def test_a_bank_does_not_count_the_banks_its_compiled_steps_name(monkeypatch):
 
 @needs_mallinfo
 def test_the_banks_of_a_batch_count_what_deleting_them_frees(monkeypatch):
-    """The nbytes of a batch's banks add up to the heap deleting them gives back, less the one
-    reference they all hold, which each counts and which stays."""
+    """The nbytes of a batch's banks add up to the heap deleting them gives back. The one
+    reference they all hold is the caller's, counted by none of them."""
     _batched_banks(monkeypatch)                      # a first batch fills the module caches
     before = _heap()
     banks = _batched_banks(monkeypatch)
     built = _heap() - before
-    held = sum(b.nbytes for b in banks) - len(banks) * POWER.nbytes
+    held = sum(b.nbytes for b in banks)
     del banks
     freed = before + built - _heap()
     assert abs(held - freed) <= 0.02 * freed, (held, freed)
 
 
-def test_what_the_package_holds_for_every_bank_is_counted_by_none(monkeypatch):
-    """An object the package's modules hold (a device context, a buffer pool, the plans every
-    bank of one block length shares) is the process's: a bank that reaches it does not count
-    it. Here a stand-in context holding 8 MB, held by a module and reached from two banks."""
-    from matchedfilter import time_domain
-
-    class Context:                                   # one of the package's objects
-        __module__ = "matchedfilter._stand_in"
-
+def test_what_no_owner_names_is_counted_by_none():
+    """A bank counts what its holders name. An object the package keeps for every bank (a
+    device context, a buffer pool, the plans every bank of one block length shares) is named
+    by none of them, so a bank that reaches it does not count it: here a stand-in context
+    holding 8 MB, reached from two banks."""
+    class Context:
         def __init__(self):
             self.pool = np.zeros(1 << 20)
     banks = [_bank(seed=s) for s in (1, 2)]
@@ -159,13 +156,43 @@ def test_what_the_package_holds_for_every_bank_is_counted_by_none(monkeypatch):
         bank.filter_series(_series(), profile="H1")
     alone = [bank.nbytes for bank in banks]
     context = Context()
-    monkeypatch.setattr(time_domain, "_STAND_IN_CONTEXTS", {"cpu": context}, raising=False)
     for bank in banks:
         bank._context = context
+        bank._groups[0]._context = context
     assert [bank.nbytes for bank in banks] == alone
-    # held by the banks alone, it is theirs: each counts it
-    monkeypatch.delattr(time_domain, "_STAND_IN_CONTEXTS")
-    assert [bank.nbytes for bank in banks] == [b + context.pool.nbytes for b in alone]
+
+
+def test_the_count_walks_nothing_and_evaluates_no_property(monkeypatch):
+    """nbytes adds up what each holder names. It enters no object it was not told about and
+    reads no property: an object that fails when anything is read from it, left on the bank,
+    a group and a plan, is never touched, and neither is any property of the classes it
+    counts (one that computed or allocated would change what it measures)."""
+    from matchedfilter import _filter, _gatedraws, _hierarchical, time_domain
+    bank = _bank()
+    bank.set_reference(OTHER_POWER, delta_f=DELTA_F, profile="L1")
+    for profile in ("H1", "L1"):
+        bank.filter_series(_series(), profile=profile)
+    want = bank.nbytes
+
+    class Tripwire:
+        def __getattribute__(self, name):
+            raise AssertionError("nbytes read %s of an object no holder names" % name)
+    group = bank._groups[0]
+    for holder in (bank, group, group.plan):
+        holder.__dict__["_tripwire"] = Tripwire()
+    called = []
+
+    def tripped(self):
+        called.append(type(self).__name__)
+        raise AssertionError("nbytes evaluated a property")
+    for cls in (_filter.MatchedFilter, _hierarchical.HierarchicalFilter,
+                time_domain._TemplateGroup, time_domain.TimeDomainFilterBank,
+                _gatedraws.ProfileClass):
+        for name, value in list(vars(cls).items()):
+            if isinstance(value, property) and name != "nbytes":
+                monkeypatch.setattr(cls, name, property(tripped))
+    assert bank.nbytes == want
+    assert not called
 
 
 def test_a_correlation_and_leaf_batch_is_counted_by_its_banks(monkeypatch):
@@ -198,3 +225,31 @@ def test_a_correlation_and_leaf_batch_is_counted_by_its_banks(monkeypatch):
     for r in range(2):
         single.filter_series(out[r], profile="H1")
     assert abs(leaf.nbytes - single.nbytes) <= 0.02 * single.nbytes, (leaf.nbytes, single.nbytes)
+
+
+@needs_mallinfo
+def test_a_bank_that_has_done_everything_frees_what_its_nbytes_says(monkeypatch):
+    """Against a holder nbytes misses: a bank taken through its setup, its joint trial to a
+    lock, two profiles, batches of calls, a follow-up (one template) and a call below its
+    threshold (its ungated plan) gives the heap back on deletion to within 2% of its nbytes."""
+    monkeypatch.delenv("MF_AUTOTUNE", raising=False)
+
+    def make():
+        bank = _bank()
+        bank.set_reference(OTHER_POWER, delta_f=DELTA_F, profile="L1")
+        x = _series()
+        for _ in range(6):
+            TimeDomainFilterBank.filter_series_many(
+                [(bank, x, dict(profile=p)) for p in ("H1", "L1")])
+        bank.filter_series(x, profile="H1", template_index=5)
+        bank.filter_series(x, profile="L1", threshold=3.0)
+        assert not bank._in_trial                    # the trial has locked
+        return bank
+    make()                                           # a first bank fills the module caches
+    before = _heap()
+    bank = make()
+    built = _heap() - before
+    held = bank.nbytes
+    del bank
+    freed = before + built - _heap()
+    assert abs(held - freed) <= 0.02 * freed, (held, built, freed)

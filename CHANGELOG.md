@@ -58,9 +58,15 @@ Alpha releases may change the API. Pin a version for reproducible work.
   the allocator's size of every block they own, buffers made on first use once they exist,
   so it is what the heap gives up for them, not a size worked out from their dimensions. A
   leaf bank of the 171,828-template search (group 49: 4,594 filters, two profiles) held
-  130.26 MB by it; building it took 130.41 MB of the heap and deleting it gave 130.21 MB back. A
-  bank counts only its own groups and plans: the compiled steps the first bank of a batch
-  keeps name the other banks' plans, which those banks count.
+  130.00 MB by it; building it took 130.43 MB of the heap and deleting it gave 130.23 MB back.
+  It is counted by ownership: the bank, each template group and each plan name what they
+  hold (`_count_held`, `_held.Tally`), and a buffer or compiled object is counted once. No
+  object graph is walked and no property is read, so a call costs 0.17 ms on that bank and
+  0.4 ms on one of 10,673 filters (a reflective walk took 0.11 and 0.20 s). A bank counts
+  its own groups and plans (the compiled steps the first bank of a batch keeps name the
+  other banks', which those banks count), not the reference arrays it was given (the
+  caller's: a search hands every bank of a root the same one), nor what the package keeps
+  for every bank.
 - `tools/gpu_alloc_trace.py` runs a program with every Vulkan device allocation traced by
   role, whether a kernel or the host ever touched it, and the breakdown at the peak of live
   device memory; a search's arena shows as its blocks, with the largest lease's sections by

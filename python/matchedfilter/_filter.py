@@ -954,6 +954,23 @@ class MatchedFilter:
         return _format_result(None, None, raw=False, counts=cnt.reshape(nd, nt) if counts else None,
                               out=peaks)
 
+    #: Attributes holding arrays, or containers of them, that a filter keeps between calls:
+    #: its data and templates, its reusable outputs and peak tables, its statistics and
+    #: work counters, and its layout and continuous-correlation caches (_count_held).
+    _HELD_ARRAYS = ("_held_templates", "_held", "_step_stats", "_gwork", "_buf", "_pbuf",
+                    "_sbuf", "_spbuf", "_sbuf_dif", "_spbuf_dif", "_continuous_output",
+                    "_continuous_workspaces", "_continuous_fwd_offsets", "_layout_cache",
+                    "_batch_cache", "_live_templates")
+
+    def _count_held(self, tally):
+        """Add to tally (_held.Tally) what this filter holds: its compiled plan and the arrays
+        of _HELD_ARRAYS. A GPU filter's device memory, and the host buffers its device maps,
+        are the device's and are not counted."""
+        d = self.__dict__
+        tally.compiled(d.get("_mf"))
+        for name in self._HELD_ARRAYS:
+            tally.arrays(d.get(name))
+
     def _raw_buffers(self, attr, shape):
         """The flat arrays a CPU call writes a raw result of shape (rows..., bins) into:
         (index, value, an empty magnitude, an int32 count per row). They are kept on this

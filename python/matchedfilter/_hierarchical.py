@@ -356,6 +356,29 @@ class HierarchicalFilter(MatchedFilter):
         if profile not in order:
             order.append(profile)
 
+    #: Per-profile attributes holding compiled plans (or a tuple whose first item is one).
+    _HELD_PLANS = ("_mf", "_applied_plan", "_ep_real")
+    #: Per-profile attributes holding arrays or containers of them: the shared screeners
+    #: chosen and the candidates a chain choice keeps.
+    _HELD_PROFILE_ARRAYS = ("_tier0_clusters", "_tier1_clusters", "_tier0_cand_cache")
+
+    def _count_held(self, tally):
+        """Add to tally (_held.Tally) what this filter holds: MatchedFilter's, the taps it
+        refines with, the compiled plan holding the templates every profile reads, and per
+        profile (the one in use and those held in _profiles) its compiled plans and shared
+        screeners."""
+        super()._count_held(tally)
+        d = self.__dict__
+        tally.arrays(d.get("_taps"))
+        tally.compiled(d.get("_template_owner"))
+        states = [d] + list(d.get("_profiles", {}).values())
+        for state in states:
+            for name in self._HELD_PLANS:
+                v = state.get(name)
+                tally.compiled(v[0] if isinstance(v, tuple) and v else v)
+            for name in self._HELD_PROFILE_ARRAYS:
+                tally.arrays(state.get(name))
+
     @property
     def profiles(self):
         """The names of the profiles this plan holds a calibration for, in the order they
