@@ -645,16 +645,17 @@ def test_under_a_budget_peaks_come_block_by_block_in_walk_order():
 
 
 def test_after_a_trial_locks_the_losing_layouts_plans_are_freed_without_the_collector(
-        monkeypatch):
+        monkeypatch, tmp_path):
     """Without a budget: the compiled steps a batch's banks keep must not hold the plans of
     the layouts their joint trial lost. From the first call after the trial locks, every
-    plan the banks no longer hold is unreachable, with the collector off."""
-    import matchedfilter as mf
+    plan the banks no longer hold is unreachable, with the collector off. The trial is
+    afforded whatever the machine and earlier tests: an empty cost file of its own, a
+    call's wall time fixed (_trials_on) and every step affordable."""
+    from matchedfilter import _choice
     from test_leaf_steps import _bank
-    monkeypatch.delenv("MF_AUTOTUNE", raising=False)      # joint trials on
-    monkeypatch.setenv("MF_TRIAL_ROUNDS", "2")
-    monkeypatch.setattr(mf._trial, "_TRIALS", {})
-    monkeypatch.setattr(mf._chains, "_CHAIN_CHOICE", {})
+    _trials_on(monkeypatch)
+    monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
     rng = np.random.default_rng(23)
     banks = [_bank(rng, binsize=500), _bank(rng, complex_taps=True, binsize=500)]
     S = 1 << 17
@@ -894,15 +895,18 @@ def test_several_roots_under_a_budget_give_the_peaks_of_no_budget_run_after_run(
     assert all(len(budgeted._blocks[id(r)]) > 1 for r in roots)
 
 
-def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch):
-    """With joint trials on, the leaf banks of the first blocks run in the trial's rounds
-    (the walk, not one table) and later blocks' banks adopt its lock. Every leaf is searched
-    once a chunk and channel, and no bank is alive after the run, with the collector off."""
-    import matchedfilter as mf
-    monkeypatch.delenv("MF_AUTOTUNE", raising=False)
-    monkeypatch.setenv("MF_TRIAL_ROUNDS", "2")
-    monkeypatch.setattr(mf._trial, "_TRIALS", {})
-    monkeypatch.setattr(mf._chains, "_CHAIN_CHOICE", {})
+def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch, tmp_path):
+    """With joint trials on and more rounds to play than the first block has chunks, the
+    first block's leaf banks run in the trial's rounds (the walk, not one table) and the
+    trial is still open when it ends: the run settles it (RunTrials), so later blocks'
+    banks are built out of trial. Every leaf is searched once a chunk and channel, and no
+    bank is alive after the run, with the collector off. Whether the trial is afforded
+    does not depend on the machine or on earlier tests: an empty cost file of its own, a
+    call's wall time fixed (_trials_on) and every step affordable."""
+    from matchedfilter import _choice
+    _trials_on(monkeypatch, rounds="50")
+    monkeypatch.setenv("MF_COST_FILE", str(tmp_path / "costs.json"))
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
     rng = np.random.default_rng(42)
     root = _three_levels(rng, ("A", "B"))
     inputs = _inputs(rng, ("A", "B"), nblocks=6)
@@ -911,14 +915,15 @@ def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch):
     in_trial, calls = [], {}
 
     def on_peaks(ctx):
-        in_trial.append(sum(1 for b in search._leaf_banks.values()
-                            if getattr(b, "_in_trial", False)))
+        in_trial.append((len(search._blocks[id(root)]),
+                         sum(1 for b in search._leaf_banks.values()
+                             if getattr(b, "_in_trial", False))))
         calls[(ctx.leaf.node_id, ctx.chunk)] = calls.get((ctx.leaf.node_id, ctx.chunk), 0) + 1
     gc.collect()
     gc.disable()
     try:
         search.run(inputs, on_peaks=on_peaks)
-        assert max(in_trial) > 0, "no bank ran in a trial's rounds"
+        assert {block for block, n in in_trial if n} == {1}, in_trial
         assert set(calls.values()) == {1} and len(calls) == 8 * 6
         assert all(r() is None for r in refs)
     finally:

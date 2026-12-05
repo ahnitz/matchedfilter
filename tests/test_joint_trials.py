@@ -358,7 +358,7 @@ def _calls_to_lock(bank):
     return (len(moves) + 1) * 2 * _choice.rounds()[1] + 1
 
 
-def test_a_banks_trial_runs_without_a_cost_file_switches_exactly_and_locks(monkeypatch):
+def test_a_banks_trial_runs_without_a_cost_file_switches_exactly_and_locks(monkeypatch, affordable):
     """Without MF_COST_FILE a bank's real calls are the trial's rounds; every arm reports the
     same triggering templates as an untrialled bank; the trial locks, and a later bank
     builds only the winner's layout."""
@@ -440,7 +440,7 @@ def _run(p, series, starts, raw=False):
 
 
 @pytest.mark.parametrize("raw", [False, True])
-def test_a_plans_rounds_return_the_defaults_results(raw):
+def test_a_plans_rounds_return_the_defaults_results(raw, affordable):
     """The screen changes no result, so a pinned plan's rounds (its only arms: the screen) give
     the same peaks as an untrialled run; raw results, which reuse buffers, are copies."""
     if not mf._hierarchical._q15_available(256):
@@ -547,7 +547,7 @@ def test_held_playing_flag_is_thread_local():
     assert _choice.playing() is False
 
 
-def test_unsampled_banks_defer_non_default_layouts_and_pricing(monkeypatch):
+def test_unsampled_banks_defer_non_default_layouts_and_pricing(monkeypatch, affordable):
     """During set_reference, banks in an open trial build only DEFAULT's layout (rank 0), free
     raw taps immediately, and defer block-size pricing and extra HMF builds to the _ROUND_BANKS
     sampled banks in _joint_round."""
@@ -591,7 +591,7 @@ def _holds_live_layouts(bank):
     return all(bank._layouts[bank._arm_rank(a)] is not None for a in tr.live())
 
 
-def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch):
+def test_multi_round_batch_bounds_sampled_banks_and_locks_all(monkeypatch, affordable):
     """Across an entire multi-round trial on a large batch, at most _TRIAL_SAMPLE_BANKS banks
     ever materialize non-default layouts (zero after the cohort warmup rounds), and locking
     locks every bank in the batch."""
