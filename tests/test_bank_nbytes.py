@@ -166,3 +166,35 @@ def test_what_the_package_holds_for_every_bank_is_counted_by_none(monkeypatch):
     # held by the banks alone, it is theirs: each counts it
     monkeypatch.delattr(time_domain, "_STAND_IN_CONTEXTS")
     assert [bank.nbytes for bank in banks] == [b + context.pool.nbytes for b in alone]
+
+
+def test_a_correlation_and_leaf_batch_is_counted_by_its_banks(monkeypatch):
+    """A batch of correlation and leaf calls (correlate_and_filter_many, as a search's chunk
+    runs them) keeps its compiled steps on its first leaf bank. The correlation bank counts
+    what it holds alone, not the leaf plans the steps name, and the leaf bank counts its own
+    plans once."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    rng = np.random.default_rng(6)
+    rows = rng.standard_normal((2, 301)).astype(np.float32)
+    rows /= np.linalg.norm(rows, axis=1, keepdims=True)
+
+    def corr_bank():
+        return TimeDomainFilterBank(rows, engine="corr", device="cpu")
+
+    corr, leaf = corr_bank(), _bank(seed=7)
+    x = _series()
+    for _ in range(2):
+        out = np.zeros((2, len(x)), np.complex64)
+        TimeDomainFilterBank.correlate_and_filter_many(
+            [(corr, x, dict(out=out))], [(leaf, out[r], dict(profile="H1")) for r in range(2)])
+    assert leaf.__dict__.get("_compiled_steps")
+    assert not corr.__dict__.get("_compiled_steps")
+    alone = corr_bank()
+    alone_out = np.zeros((2, len(x)), np.complex64)
+    for _ in range(2):
+        alone.correlate_series(x, out=alone_out)
+    assert abs(corr.nbytes - alone.nbytes) <= 0.01 * alone.nbytes, (corr.nbytes, alone.nbytes)
+    single = _bank(seed=7)
+    for r in range(2):
+        single.filter_series(out[r], profile="H1")
+    assert abs(leaf.nbytes - single.nbytes) <= 0.02 * single.nbytes, (leaf.nbytes, single.nbytes)

@@ -313,8 +313,9 @@ def _held_bytes(root):
     The walk follows dicts, sequences, sets, the attributes of this package's objects and the
     closures, defaults and arguments of functions and partials. A bank's own template groups,
     plans and compiled objects are those it reaches without its compiled call steps
-    (_compiled_steps): the first bank of a batch keeps the steps of the whole batch, which
-    name the other banks' groups and plans, and those are the other banks' to count. What the
+    (_compiled_steps): the first leaf bank of a batch (the first correlation bank of one
+    without leaf calls) keeps the steps of the whole batch, which name the other banks'
+    groups and plans, correlation banks' included, and those are the other banks' to count. What the
     steps hold of their own (their tables' layouts and arrays) is counted here, in the bank
     that keeps them.
 
@@ -1307,10 +1308,12 @@ class TimeDomainFilterBank:
         the ungated and correlation plans the bank has made, and the follow-up spectra its
         groups store. It changes as the bank works: a profile adds its plans, the first
         calls make buffers, and a configured plan frees the tier copies its shared screeners
-        make unread. The compiled call steps of a batch of banks (``filter_series_many``, a
-        search's leaf batch) are kept by the batch's first bank, which counts their own
-        arrays; the other banks' groups and plans the steps name are counted by those banks,
-        so the banks of a batch add up to what they hold together.
+        make unread. The compiled call steps of a batch of banks (``filter_series_many``,
+        ``correlate_and_filter_many``, a search's chunk) are kept by the batch's first leaf
+        bank (its first correlation bank when it has no leaf call), which counts their own
+        arrays; the other banks' groups and plans the steps name, a correlation bank's among
+        them, are counted by those banks, so the banks of a batch add up to what they hold
+        together.
 
         Not counted: the Python objects' own overhead (dicts, lists, small objects); what
         every plan given one reference shares (its _gatedraws.ProfileClass, held by a module
