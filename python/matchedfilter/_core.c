@@ -535,11 +535,16 @@ static PyObject *MF_keep_series(MFObject *self,PyObject *arg){
     PyErr_SetString(PyExc_ValueError,"keep_series: a non-empty 1-D float32 or complex64 series");
     return NULL;
   }
-  if(!self->kept && !(self->kept=PyList_New(0))){ PyBuffer_Release(&b); return NULL; }
+  /* the reference first: the plan never names a series it does not hold */
+  if((!self->kept && !(self->kept=PyList_New(0))) || PyList_Append(self->kept,arg)){
+    PyBuffer_Release(&b); return NULL;
+  }
   const int r=ap_mf_keep_series(self->p,(const float*)b.buf,(size_t)b.len/(real?4:8),real);
   PyBuffer_Release(&b);
-  if(r){ PyErr_NoMemory(); return NULL; }
-  if(PyList_Append(self->kept,arg)) return NULL;
+  if(r){
+    PySequence_DelItem(self->kept,PyList_GET_SIZE(self->kept)-1);
+    PyErr_NoMemory(); return NULL;
+  }
   Py_RETURN_NONE;
 }
 /* release_series(): forget every kept series and free their spectra. */
@@ -606,6 +611,7 @@ static PyObject *MF_keep_series_g(MFObject *self,PyObject *arg){
   return MF_keep_series(self,arg);
 }
 GUARDED(MFObject,MF_release_series)
+GUARDED(MFObject,MF_kept_bytes)
 GUARDED(MFObject,MF_set_template)
 GUARDED(MFObject,MF_set_data_batch)
 GUARDED(MFObject,MF_set_template_batch)
@@ -636,7 +642,7 @@ static PyMethodDef MF_methods[]={
   {"q15_lanes",(PyCFunction)MF_q15_lanes_g,METH_NOARGS,"q15_lanes() -> pairs per Q15 screen call, 0 if none"},
   {"keep_series",(PyCFunction)MF_keep_series_g,METH_O,"keep_series(series): keep its block spectra for later correlations"},
   {"release_series",(PyCFunction)MF_release_series_g,METH_NOARGS,"release_series(): free the kept spectra"},
-  {"kept_bytes",(PyCFunction)MF_kept_bytes,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
+  {"kept_bytes",(PyCFunction)MF_kept_bytes_g,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
   {NULL}
 };
 BUSY_GETTER(MFObject)

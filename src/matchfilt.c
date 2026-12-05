@@ -123,6 +123,8 @@ struct ap_mf_plan {
      none unless a caller asks. */
   mf_kept_series *kept;
   int nkept, kept_cap;
+  const float **bptr;         /* [bptr_cap] per-block spectrum pointers of a cached correlation */
+  size_t bptr_cap;
 };
 
 /* Set the rows' bin phases for the calls that follow ([nd], or NULL): for a plan another
@@ -237,6 +239,7 @@ ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl){
 void ap_mf_destroy(ap_mf_plan *p){
   if(!p) return;
   ap_mf_release_series(p);
+  free((void *)p->bptr);
   if(p->fft) ap_destroy(p->fft);
   ap_mf_destroy(p->pair_alt);
   free(p->alt_dready); free(p->alt_tready);
@@ -1280,9 +1283,14 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
     const uint64_t qsig = corr_quick_sig(series, nseries, p->real_series, s_first, s_last, n);
     int slot = -1, hit = 0;
     float *cdr = NULL, *cdi = NULL;
-    /* each block's spectrum: in the transient cache's rows, or kept */
-    const float **bdr = malloc(2 * (size_t)nblocks * sizeof(*bdr));
-    if(!bdr) return -1;
+    /* each block's spectrum, in the transient cache's rows or kept: pointers in the plan's
+       own array, grown when a call has more blocks (no allocation per call) */
+    if(p->bptr_cap < 2 * (size_t)nblocks){
+      const float **np_ = realloc(p->bptr, 2 * (size_t)nblocks * sizeof(*np_));
+      if(!np_) return -1;
+      p->bptr = np_; p->bptr_cap = 2 * (size_t)nblocks;
+    }
+    const float **bdr = p->bptr;
     const float **bdi = bdr + nblocks;
     if(!kept){
     pthread_mutex_lock(&corr_fwd_mu);
@@ -1345,9 +1353,11 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         int nmiss = 0;
         if(!miss) err = -1;
         for(int b = 0; b < nblocks && !err; b++)
-          if(starts[b] < nseries && !kept_block(kept, starts[b])
-             && (nmiss == 0 || miss[nmiss - 1] != starts[b]))
-            miss[nmiss++] = starts[b];
+          if(starts[b] < nseries && !kept_block(kept, starts[b])){
+            int dup = 0;                  /* a start the call names twice, anywhere */
+            for(int m = 0; m < nmiss && !dup; m++) dup = miss[m] == starts[b];
+            if(!dup) miss[nmiss++] = starts[b];
+          }
         const int step = use_fb ? W_fb : 1;
         for(int j = 0; j < nmiss && !err; j += step){
           const int g = nmiss - j < step ? nmiss - j : step;
@@ -1539,10 +1549,8 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         corr_fwd_tab[slot].busy--;
         pthread_mutex_unlock(&corr_fwd_mu);
       }
-      free(bdr);
       return err;
     }
-    free(bdr);
   }
   if(!W && p->gmajor){
     const size_t spec_bytes=2*n*sizeof(float);

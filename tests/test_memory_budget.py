@@ -747,3 +747,22 @@ def test_every_cpu_target_keeps_a_series_spectra_and_reads_them_exactly(n):
     finally:
         _core.set_target(None)
 
+
+
+def test_a_block_a_call_names_twice_is_kept_once():
+    """A correlation whose block layout names a start twice, not next to each other, keeps
+    that block once."""
+    rng = np.random.default_rng(40)
+    rows = np.stack([_real_taps(rng, 101) for _ in range(3)])
+    bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(1024,))
+    group = bank._groups[0]
+    cplan = group.get_correlation_plan()
+    plan = cplan._continuous_plan()
+    lo, hi = cplan.valid
+    x = rng.standard_normal(1 << 14).astype(np.float32)
+    plan.keep_series(x)
+    starts = np.array([0, 4096, 0], dtype=np.uintp)
+    out = np.zeros((1, len(x)), np.complex64)
+    plan.correlate_series_continuous_real(x, starts, lo, hi, 1, 1, out)
+    assert plan.kept_bytes() == 2 * 8 * group.n
+    plan.release_series()
