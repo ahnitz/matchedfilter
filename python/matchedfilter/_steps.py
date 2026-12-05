@@ -1158,6 +1158,36 @@ def _steps_valid(compiled):
     return True
 
 
+def _steps_stale(compiled):
+    """Whether compiled steps name a plan that no longer exists, so that keeping them would
+    keep it: a bank of theirs is gone, a plan of theirs is not a plan of any layout its bank
+    holds (the current one or a candidate a trial may run again), or a plan's compiled plan
+    has been replaced. Steps of a layout their bank is not running now, but may run again,
+    are not stale: they are not valid for a call now (_steps_valid) but are reused when the
+    bank is on that layout again."""
+    plans = set()
+    for ref, _ in compiled.banks:
+        bank = ref()
+        if bank is None:
+            return True
+        d = bank.__dict__
+        for groups in [d.get("_built")] + [snap.get("_built") for snap in (d.get("_layouts") or ())
+                                           if snap is not None]:
+            for g in groups or ():
+                # the plans a template group holds (time_domain._TemplateGroup._HELD_PLANS)
+                for name in ("_plan", "_flat_plan", "_corr_plan", "_single_gpu_plan"):
+                    plans.add(id(g.__dict__.get(name)))
+    for plan, profile, ep, _ in compiled.plans:
+        d = plan.__dict__
+        state = d if d.get("_profile") == profile else d.get("_profiles", {}).get(profile)
+        if id(plan) not in plans or state is None or state.get("_mf") is not ep:
+            return True
+    for plan, ep in list(compiled.flat_plans) + list(compiled.corr_plans):
+        if id(plan) not in plans or plan.__dict__.get("_mf") is not ep:
+            return True
+    return False
+
+
 def _run_steps(compiled, series, outs=None, scales=None, tiles=None):
     """Run compiled steps on bound series (one per slot), outputs and scale vectors (one per
     correlation call, None or an empty vector for a call without) and, for a table with a
@@ -1277,13 +1307,14 @@ def _memo_steps(memo, key, compile_args):
     A kept entry no longer valid would keep its plans, and all they allocated, alive until
     eight later compilations in its memo evicted it: on a 24-middle production search about
     1.5 GiB of the layouts the trials lost. After a bank lets plans go (plans_released), the
-    next call drops every entry no longer valid from every memo; otherwise a call checks only
-    the entry it reuses."""
+    next call drops from every memo the entries that name a plan no longer held
+    (_steps_stale; an entry of a layout its bank may run again stays); otherwise a call checks
+    only the entry it reuses."""
     if _RELEASES[1] != _RELEASES[0]:
         _RELEASES[1] = _RELEASES[0]
         for ref in list(_MEMOS.values()):
             kept = ref()
-            for stale in ([k for k, c in kept.items() if not _steps_valid(c)]
+            for stale in ([k for k, c in kept.items() if _steps_stale(c)]
                           if kept is not None else ()):
                 del kept[stale]
     compiled = memo.get(key)

@@ -651,3 +651,40 @@ def test_under_a_budget_windows_is_asked_about_a_chunk_when_the_first_block_reac
         hooks = [i for i, e in enumerate(events) if e[0] == "peaks" and e[1] == 1]
         assert all(i < first_ask for i in hooks if events[i][2] < k)
         assert all(i > first_ask for i in hooks if events[i][2] >= k)
+
+
+def test_freeing_layouts_without_a_plan_notes_no_release():
+    """Only a plan actually let go makes the next call sweep every memo of compiled steps:
+    freeing layouts whose groups made no plan (or none at all) notes nothing."""
+    from matchedfilter import _steps, time_domain
+    from test_leaf_steps import _bank
+    bank = _bank(np.random.default_rng(37))
+    before = _steps._RELEASES[0]
+    time_domain._free_layouts([])
+    time_domain._free_layouts([{"_built": [g for g in bank._groups
+                                            if g.__dict__.get("_plan") is None]}])
+    assert _steps._RELEASES[0] == before
+
+
+def test_compiled_steps_of_a_layout_the_bank_may_run_again_are_not_stale():
+    """Steps whose bank is on another layout now are not valid for a call, but they name
+    only plans the bank still holds (a candidate its trial may run again), so a sweep keeps
+    them; once the bank lets that layout go they are stale."""
+    from matchedfilter import _steps
+    from test_leaf_steps import _bank
+    rng = np.random.default_rng(38)
+    bank = _bank(rng)
+    bank.filter_series(rng.standard_normal(1 << 17).astype(np.float32))
+    compiled = next(iter(bank.__dict__["_compiled_steps"].values()))
+    assert _steps._steps_valid(compiled) and not _steps._steps_stale(compiled)
+    d = bank.__dict__
+    saved = d.get("_built"), d.get("_layouts")
+    try:
+        d["_layouts"] = [{"_built": saved[0]}]        # the layout kept as a candidate
+        d["_built"] = []                             # the bank on another one now
+        assert not _steps._steps_valid(compiled)
+        assert not _steps._steps_stale(compiled)
+        d["_layouts"] = None                         # the candidate let go
+        assert _steps._steps_stale(compiled)
+    finally:
+        d["_built"], d["_layouts"] = saved

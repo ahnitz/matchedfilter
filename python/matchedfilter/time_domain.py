@@ -178,19 +178,22 @@ def _free_layouts(snapshots):
     used drain and evict their caches, which LRU would evict only under pressure. A group
     whose plan was never made is left alone (reading its plan would make one)."""
     ctxs = {}
+    released = False
     for snap in snapshots:
         for g in snap.get('_built') or []:
             plan = g.__dict__.get('_plan')
             ctx = getattr(plan, '_gpu', None)
             if ctx is not None:
                 ctxs[id(ctx)] = ctx
+            released = released or plan is not None
             g._plan = None
     for ctx in ctxs.values():
         ctx._drain()
         ctx._evict_all()
-    # compiled steps kept anywhere may still hold the plans let go here
-    from . import _steps
-    _steps.plans_released()
+    if released:
+        # compiled steps kept anywhere may still hold the plans let go here
+        from . import _steps
+        _steps.plans_released()
 
 
 def _max_tiers(device) -> int:
@@ -1674,6 +1677,7 @@ class TimeDomainFilterBank:
                 # never holds two layouts simultaneously on unsampled banks.
                 donor_map = layouts[0]['_template_map']
                 ctxs = {}
+                released = False
                 for snap in layouts:
                     if snap is None:
                         continue
@@ -1682,13 +1686,15 @@ class TimeDomainFilterBank:
                         ctx = getattr(p, '_gpu', None)
                         if ctx is not None:
                             ctxs[id(ctx)] = ctx
+                        released = released or p is not None
                         g._plan = None
                 for ctx in ctxs.values():
                     ctx._drain()
                     ctx._evict_all()
-                # compiled steps kept anywhere may still hold the plans let go here
-                from . import _steps
-                _steps.plans_released()
+                if released:
+                    # compiled steps kept anywhere may still hold the plans let go here
+                    from . import _steps
+                    _steps.plans_released()
                 self._layouts = None
                 self._lazy_trial_ref = None
                 self._built = None
