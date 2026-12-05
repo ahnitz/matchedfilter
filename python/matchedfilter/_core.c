@@ -1366,6 +1366,8 @@ static PyObject *SpectrumStore_get_held(SpectrumStoreObject *self,void *closure)
 /* nbytes: the spectra the store holds, as the allocator sizes them, and its slot tables. */
 static PyObject *SpectrumStore_get_nbytes(SpectrumStoreObject *self,void *closure){
   (void)closure;
+  if(self->busy){ PyErr_SetString(PyExc_RuntimeError,"matchedfilter: spectrum store in use by "
+                                  "a run; read nbytes when it returns"); return NULL; }
   size_t total=(size_t)self->cap*(sizeof(int)+sizeof(int64_t)+1+sizeof(float*));
   if(self->spec) for(int k=0;k<self->nalloc;k++) total+=ap_block_bytes(self->spec[k]);
   return PyLong_FromSize_t(total);

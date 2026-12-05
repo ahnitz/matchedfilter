@@ -313,22 +313,26 @@ def _held_bytes(root):
     (_compiled_steps): the first bank of a batch keeps the steps of the whole batch, which
     name the other banks' groups and plans, and those are the other banks' to count. What the
     steps hold of their own (their tables' layouts and arrays) is counted here, in the bank
-    that keeps them. The walk does not enter another bank, the objects shared between every
-    plan given one reference (_gatedraws.ProfileClass, which a module cache holds), modules,
-    classes, or objects of other packages."""
+    that keeps them.
+
+    What the package's modules hold -- their caches and registries, and whatever those reach
+    (the plans every bank of one block length shares, a device's context and buffer pools,
+    the profile classes every plan given one reference shares) -- is the process's, shared by
+    every bank that reaches it, and is counted by none. The walk does not enter another bank,
+    _gatedraws.ProfileClass objects, modules, classes, or objects of other packages."""
     import functools
     import types
     from ._filter import MatchedFilter
     package = __name__.split(".")[0]
 
-    def walk(start, visit, enter):
+    def walk(start, visit, enter, skip=frozenset()):
         # visit(obj) for each array and compiled object reached; enter(obj) says whether to
-        # walk into obj
+        # walk into obj; nothing in skip is visited or entered
         seen = {id(root)}
         stack = list(start)
         while stack:
             obj = stack.pop()
-            if id(obj) in seen:
+            if id(obj) in seen or id(obj) in skip:
                 continue
             seen.add(id(obj))
             if isinstance(obj, np.ndarray) or type(obj).__module__ == _core.__name__:
@@ -363,6 +367,18 @@ def _held_bytes(root):
                     if isinstance(name, str) and hasattr(obj, name):
                         stack.append(getattr(obj, name))
 
+    # What the package's modules hold: the process's, not the bank's.
+    shared = set()
+
+    def held_by_process(obj):
+        shared.add(id(obj))
+        return True
+    walk([v for name, mod in list(sys.modules.items())
+          if name == package or name.startswith(package + ".")
+          for v in list(vars(mod).values())
+          if not isinstance(v, (types.ModuleType, type, types.FunctionType))],
+         held_by_process, held_by_process)
+
     # The bank's own groups, plans and compiled objects: what it reaches without its steps.
     owned = set()
 
@@ -371,7 +387,7 @@ def _held_bytes(root):
             owned.add(id(obj))
         return True
     walk([v for k, v in root.__dict__.items() if k != "_compiled_steps"],
-         lambda obj: owned.add(id(obj)), note)
+         lambda obj: owned.add(id(obj)), note, shared)
 
     total = [0]
     buffers = set()                 # the objects whose memory an array counted is
@@ -386,14 +402,15 @@ def _held_bytes(root):
                 buffers.add(id(owner))
                 try:
                     total[0] += base.nbytes if owner is base else memoryview(owner).nbytes
-                except TypeError:
+                except (TypeError, ValueError):       # not a buffer, or a closed one
                     total[0] += base.nbytes
         elif id(obj) in owned:
             total[0] += int(getattr(obj, "nbytes", 0) or 0)
 
     # Everything again, the steps included, without entering another bank's groups and plans
     walk(list(root.__dict__.values()), count,
-         lambda obj: not isinstance(obj, (_TemplateGroup, MatchedFilter)) or id(obj) in owned)
+         lambda obj: not isinstance(obj, (_TemplateGroup, MatchedFilter)) or id(obj) in owned,
+         shared)
     return total[0]
 
 

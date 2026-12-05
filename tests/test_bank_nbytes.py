@@ -141,3 +141,28 @@ def test_the_banks_of_a_batch_count_what_deleting_them_frees(monkeypatch):
     del banks
     freed = before + built - _heap()
     assert abs(held - freed) <= 0.02 * freed, (held, freed)
+
+
+def test_what_the_package_holds_for_every_bank_is_counted_by_none(monkeypatch):
+    """An object the package's modules hold (a device context, a buffer pool, the plans every
+    bank of one block length shares) is the process's: a bank that reaches it does not count
+    it. Here a stand-in context holding 8 MB, held by a module and reached from two banks."""
+    from matchedfilter import time_domain
+
+    class Context:                                   # one of the package's objects
+        __module__ = "matchedfilter._stand_in"
+
+        def __init__(self):
+            self.pool = np.zeros(1 << 20)
+    banks = [_bank(seed=s) for s in (1, 2)]
+    for bank in banks:
+        bank.filter_series(_series(), profile="H1")
+    alone = [bank.nbytes for bank in banks]
+    context = Context()
+    monkeypatch.setattr(time_domain, "_STAND_IN_CONTEXTS", {"cpu": context}, raising=False)
+    for bank in banks:
+        bank._context = context
+    assert [bank.nbytes for bank in banks] == alone
+    # held by the banks alone, it is theirs: each counts it
+    monkeypatch.delattr(time_domain, "_STAND_IN_CONTEXTS")
+    assert [bank.nbytes for bank in banks] == [b + context.pool.nbytes for b in alone]
