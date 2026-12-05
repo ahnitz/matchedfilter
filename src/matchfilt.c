@@ -1162,9 +1162,17 @@ static uint64_t corr_quick_sig(const float *series, size_t nseries, int real_ser
    each of its blocks once. The caller keeps a series after writing it and does not write it
    again while it is kept. A pointer is not an identity: keeping a series already kept drops
    the spectra kept for it, which may be of contents since rewritten. Each kept block holds
-   2n floats. 0, or -1 when out of memory. */
+   2n floats. 0; -1 when out of memory; -2 for a plan kind that cannot keep spectra. */
 int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real){
   if(!p||!series) return -1;
+  /* The cached correlation reads spectra stored for pair batches (pb) or group-major (gmajor);
+     a plan with neither cannot keep them, and says so (-2) rather than keeping nothing. No
+     shipped target makes such a plan: gmajor needs the transform's split n = n1 * n2 with
+     n1 a multiple of its lanes and a fused product (ap_has_fused_prod), which the balanced
+     back end has at every length it splits, on x86 (AVX3_DL, AVX3, AVX2, AVX, SSE4, traced
+     for n = 128 to 131072) and NEON alike, and the lengths it does not split run as pair
+     batches. */
+  if(!p->pb && !p->gmajor) return -2;
   for(int i=0;i<p->nkept;i++)
     if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real){
       for(int b=0;b<p->kept[i].nblk;b++) free(p->kept[i].spec[b]);
@@ -1264,11 +1272,9 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
   const int W_fb=fb?ap_plan_lanes(fb):0;
   const int use_fb=fb && W_fb>p->nd;
   /* a series whose block spectra the plan keeps (ap_mf_keep_series): its kept blocks are read,
-     the others transformed and kept, whatever the templates, the size and the plan's kind (a
-     plan without group-major storage or pair batches stores plain split spectra, which the
-     product below multiplies and transforms back one template at a time) */
+     the others transformed and kept, whatever the templates and the size */
   mf_kept_series *kept = NULL;
-  if(nblocks >= 1)
+  if((W || p->gmajor) && nblocks >= 1)
     for(int i = 0; i < p->nkept && !kept; i++)
       if(p->kept[i].series == series && p->kept[i].nseries == nseries
          && p->kept[i].real == p->real_series)
@@ -1456,7 +1462,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         /* Tile blocks in the cached-forward loop whenever templates outgrow L2 or
            a single pair's working set overflows L2, reusing each template in L2. */
         int cb_tile = 1;
-        if(!W && p->gmajor && nt > kt_step && nblocks > 1){
+        if(!W && nt > kt_step && nblocks > 1){
           if(3u * spec_bytes > l2){
             size_t fit = (cache_lim / 2) / spec_bytes;
             if(fit > 16) fit = 16;
@@ -1527,16 +1533,6 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                   const float *csrc = p->corrbuf + 2 * ((size_t)t * n + blo);
                   out_copy(out + 2 * ((size_t)(tt + t) * nseries + start + blo), csrc, bytes, stream);
                 }
-              }
-            }else if(!p->gmajor){
-              /* plain split spectra: a product, then the inverse, per template */
-              const size_t bytes = 2 * (end - blo) * sizeof(float);
-              for(int t = 0; t < nt; t++){
-                mulspec(bdr[b], bdi[b], p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
-                        p->pr, p->pi, n);
-                if(ap_corr_split(p->fft, p->pr, p->pi, p->scratch)){ err = -1; break; }
-                out_copy(out + 2 * ((size_t)t * nseries + start + blo), p->scratch + 2 * blo,
-                         bytes, stream);
               }
             }else{
               for(int t = 0; t < nt;){

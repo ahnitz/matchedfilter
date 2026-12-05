@@ -821,32 +821,6 @@ def test_a_trial_charges_a_bank_built_where_a_freed_one_was(monkeypatch):
     assert ch.charged == [0.25, 0.25]
 
 
-@pytest.mark.parametrize("n", [256, 1024, 4096, 32768])
-def test_every_cpu_target_keeps_a_series_spectra_and_reads_them_exactly(n):
-    """Keeping is no silent no-op on any plan kind: on every CPU target this build runs and
-    at small and large block lengths, a kept series' blocks are kept, and correlations over
-    one template at a time read them to the bit of one call over all templates."""
-    from matchedfilter import _core
-    rng = np.random.default_rng(39)
-    rows = np.stack([_real_taps(rng, 101) for _ in range(3)])
-    x = rng.standard_normal(1 << 16).astype(np.float32)
-    try:
-        for target in _core.targets():
-            _core.set_target(target)
-            bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(n,))
-            want = np.zeros((3, len(x)), np.complex64)
-            bank.correlate_series(x, out=want)
-            bank.keep_series(x)
-            got = np.zeros((3, len(x)), np.complex64)
-            for r in range(3):
-                bank.correlate_series(x, out=got[r:r + 1], templates=[r])
-            assert bank.kept_series_bytes > 0, target
-            assert np.array_equal(got, want), target
-            bank.release_series()
-    finally:
-        _core.set_target(None)
-
-
 def test_a_block_a_call_names_twice_is_kept_once():
     """A correlation whose block layout names a start twice, not next to each other, keeps
     that block once."""

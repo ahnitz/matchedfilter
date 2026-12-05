@@ -543,7 +543,12 @@ static PyObject *MF_keep_series(MFObject *self,PyObject *arg){
   PyBuffer_Release(&b);
   if(r){
     PySequence_DelItem(self->kept,PyList_GET_SIZE(self->kept)-1);
-    PyErr_NoMemory(); return NULL;
+    if(r==-2)
+      PyErr_SetString(PyExc_ValueError,"keep_series: this plan kind (neither pair batches nor "
+                      "group-major storage) cannot keep a series' spectra");
+    else
+      PyErr_NoMemory();
+    return NULL;
   }
   Py_RETURN_NONE;
 }

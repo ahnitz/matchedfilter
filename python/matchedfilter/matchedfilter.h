@@ -102,7 +102,8 @@ int ap_mf_correlate_series_continuous_real(ap_mf_plan *p, const float *series,
 
 /* Keep the block spectra correlations compute of a series (pointer, length, kind: real for a
    float32 series) on plan p for every later correlation of it, until ap_mf_release_series;
-   the caller does not write the series meanwhile. 0, or -1 when out of memory. */
+   the caller does not write the series meanwhile. 0; -1 when out of memory; -2 for a plan
+   kind that cannot keep spectra (neither pair batches nor group-major storage). */
 int ap_mf_keep_series(ap_mf_plan *p, const float *series, size_t nseries, int real);
 /* Forget every kept series and free their spectra. */
 void ap_mf_release_series(ap_mf_plan *p);
