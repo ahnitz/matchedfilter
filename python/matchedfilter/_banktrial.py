@@ -76,11 +76,12 @@ class RunTrials:
     def end_block(self):
         """Settle, for the rest of the run, every key whose trial began in the block and has
         not decided: a later block's banks are new, and joining the rounds would prepare
-        their candidate layouts again."""
+        their candidate layouts again. They take the trial's current base (_trial.Trial.base):
+        DEFAULT in its first pass, else the arm an earlier pass locked."""
         for key in self.started:
             tr = _trial._TRIALS.get(key)
             if key not in self.settled and (tr is None or tr.winner is None):
-                self.settled[key] = _trial.DEFAULT
+                self.settled[key] = tr.base if tr is not None else _trial.DEFAULT
 
     def later_calls(self, bank):
         """The calls the run's later leaves of bank's trial key get (bank stands for the

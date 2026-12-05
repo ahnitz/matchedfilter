@@ -318,6 +318,22 @@ def _data(rng, L=1 << 16):
     return x
 
 
+def test_a_run_settles_an_undecided_trial_on_the_base_it_has_reached(clock):
+    """A budgeted run's block that ends with its key's trial undecided settles the key for
+    the run (RunTrials.end_block) on the trial's current base -- the arm an earlier pass
+    locked, which its banks were running -- not on DEFAULT."""
+    conf = {_trial.DEFAULT: "a", "n=4096": "b", "n=4096,q15=0": "d"}
+    s = _Subject(clock, conf, {"a": 1.0, "b": 0.8, "d": 0.6})
+    tr = _trial.trial("t|unit", lambda: ["n=4096", "q15=0"])
+    while tr.base == _trial.DEFAULT:
+        _trial.run_round(tr, [s], s.replay, 1.0)
+    assert tr.winner is None and tr.base == "n=4096"
+    run = _banktrial.RunTrials()
+    run.started.add("t|unit")
+    run.end_block()
+    assert run.settled == {"t|unit": "n=4096"}
+
+
 def test_a_bank_proposes_sizes_chains_and_the_screen_and_starts_on_the_default():
     bank, _ = _inspiral_bank()
     assert getattr(bank, "_layouts", None), "a new bank with block sizes to choose from holds its candidate layouts"
