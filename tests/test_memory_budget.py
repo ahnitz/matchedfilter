@@ -937,3 +937,27 @@ def test_a_hook_running_the_same_budgeted_search_again_is_refused():
             with pytest.raises(RuntimeError, match="memory budget"):
                 search.run(inputs, on_peaks=on_peaks)
             search.run(inputs)                        # usable again afterwards
+
+
+def test_a_middle_without_series_is_told_apart_from_another_blocks_middle():
+    """Under a budget a hook asking for a middle's series is told why there is none: the
+    middle's own leaves have no window in the chunk (the same as without a budget), or it is
+    a middle of another block."""
+    rng = np.random.default_rng(49)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    by_id = {c.node_id: c for c in root.children if isinstance(c, Inner)}
+
+    def windows(leaf, chunk, channel, extra):
+        return [] if leaf.node_id == ("leaf", 111) else None    # 111 pairs with 131
+
+    def read(node):
+        def on_peaks(ctx):
+            if ctx.leaf.node_id == ("leaf", 131):
+                ctx.series("A", node=node)
+        return on_peaks
+    for budget in (None, FLOOR):
+        with pytest.raises(ValueError, match="none of its leaves has a window"):
+            _search(root, budget).run(inputs, windows=windows, on_peaks=read(by_id[111]))
+    with pytest.raises(ValueError, match="another block"):
+        _search(root, FLOOR).run(inputs, windows=windows, on_peaks=read(by_id[251]))

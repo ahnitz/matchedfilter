@@ -317,12 +317,18 @@ a unit alone above the budget runs alone (a budget below the smallest unit runs 
 time). Identical units make identical blocks. Outside it are the caller's own
 data and what the run keeps so that nothing is computed twice: the root's output for every
 chunk, and the block spectra of it that the middles' correlations read (two to four times
-the root output's size for each block-size group of the middles). The peaks are those without a budget, bit for bit. `on_peaks` is called block by
+the root output's size for each block-size group of the middles). Nor does it cover the search's read-only copies of the roots'
+profiles (a fine-grid reference per root and profile, about 4 MB each in production). The
+peaks are those without a budget, bit for bit, for a `windows` and hooks whose answers do
+not depend on the order in which hooks have run. `on_peaks` is called block by
 block, each block over every chunk, and `on_series` and `on_chunk` once per chunk (see
 `HierarchicalSearch.run` for the order). A hook reads the root's series and those of the
 middles of its leaf's block (`PeaksContext.series` raises `ValueError` for another
 block's middle), and `windows` is asked about a chunk once, when the first block reaches
-it, so a `windows` that depends on what hooks found sees only the first block's findings.
+it. A `windows` whose answers depend on what hooks did gives other results under a budget,
+and the search cannot tell: about chunk k it has seen only the first block's `on_peaks`
+for earlier chunks, and no `on_chunk` at all (`on_chunk` runs after a chunk's last block,
+when every chunk has been asked about).
 
 A leaf's taps may be a loader, so a caller need not hold every leaf's taps either:
 `Leaf(lambda: read_rows(group), counts, complex_taps=True)`. The search calls it when it

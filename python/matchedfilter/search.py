@@ -306,15 +306,17 @@ class PeaksContext:
             return self._held[channel][id(node)]
         except KeyError:
             pass
-        if self._search.memory_budget is not None:
+        name = getattr(node, "node_id", node)
+        if (self._search.memory_budget is not None
+                and id(node) not in self._search._block_nodes):
             raise ValueError(
-                "node %r has no series in this chunk: under a memory budget a hook reads the "
-                "root's series and those of the inner nodes of the leaf's own block of "
-                "middles (the leaf's ancestors among them), not those of other blocks"
-                % (getattr(node, "node_id", node),))
-        raise ValueError("node %r has no series in this chunk: a hook reads the root's series "
-                         "and those of the inner nodes the chunk computed (every ancestor of "
-                         "a leaf with a window in it)" % (getattr(node, "node_id", node),))
+                "node %r has no series in this chunk: it is a middle of another block, and "
+                "under a memory budget a hook reads the root's series and those of the inner "
+                "nodes of the leaf's own block of middles (the leaf's ancestors among them)"
+                % (name,))
+        raise ValueError("node %r has no series in this chunk: none of its leaves has a window "
+                         "in it (a chunk computes the inner nodes its leaves need: every "
+                         "ancestor of a leaf with a window in the chunk)" % (name,))
 
     def support(self, channel, node=None):
         """The intervals of a node's output that were computed in a channel for this chunk.
@@ -806,8 +808,13 @@ class HierarchicalSearch:
         keeps of it (TimeDomainFilterBank.keep_series: per channel and chunk, for each
         block-size group of the middles, the blocks of length n the series' searched span
         covers x 8n bytes, about 8 N n / (n - taps + 1) bytes, two to four times the root
-        output for each group). Nor does it cover the caller's own data. The results are
-        those without a budget, bit for bit. CPU searches only.
+        output for each group), the search's read-only copies of the roots' profiles (one per
+        root and profile: a fine-grid reference, about 4 MB each in production), nor the
+        caller's own data. The results are those without a budget, bit for bit, for
+        ``windows`` and hooks whose answers do not depend on the order in which hooks have
+        run; :meth:`run` says what a ``windows`` that depends on earlier hooks sees under a
+        budget (for example on ``on_chunk``: no call before the last block). CPU searches
+        only.
 
     Raises
     ------
@@ -885,6 +892,7 @@ class HierarchicalSearch:
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
         self._running = False            # a run is in progress (a nested run is refused
         #                                  under a budget)
+        self._block_nodes = set()        # the inner nodes of the block running (a budget)
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
         #                                  block's end, the allowance over the budget)
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
@@ -1169,9 +1177,14 @@ class HierarchicalSearch:
         leaf's block of middles (the leaf's ancestors among them); asking for another block's
         middle raises ValueError (:meth:`PeaksContext.series`). ``windows`` is asked about a
         chunk when the first block reaches it -- after that block's hooks for earlier chunks,
-        before its hooks for this one -- and its answers serve every later block: a
-        ``windows`` that depends on what hooks found sees, for a chunk, the findings of
-        earlier chunks in the first block only, not in every block as without a budget.
+        before its hooks for this one -- and its answers serve every later block. So a
+        ``windows`` whose answers depend on what hooks did earlier gives other results under
+        a budget, and the search cannot tell: about chunk k it sees the first block's
+        ``on_peaks`` for earlier chunks only (not every block's, as without a budget), no
+        ``on_chunk`` at all before the last block (``on_chunk`` runs after a chunk's last
+        block, by which time every chunk has been asked about), and every ``on_series`` up
+        to chunk k. The peaks equal those without a budget, bit for bit, for ``windows`` and
+        hooks whose answers do not depend on the order in which hooks have run.
         An inner series is computed where the leaves of the block need it, so its support
         (:meth:`PeaksContext.support`) holds what the leaf's own windows, widened by
         ``context`` and its bank's longest block, need in each channel, but may be smaller
@@ -1377,6 +1390,8 @@ class HierarchicalSearch:
                 block = [child for unit in units[start:stop] for child in unit]
                 block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
                 blocks.append(block)
+                self._block_nodes = {id(node) for c in block if isinstance(c, Inner)
+                                     for node in self._inner_nodes(c)}
                 last = stop == len(units)
                 for k in range(nchunks):
                     if k not in chunks:
@@ -1478,6 +1493,13 @@ class HierarchicalSearch:
                 self._inner[id(root)].bank.release_series()
                 self._inner[id(root)]._chan.clear()
             self._chunk_plans.clear()
+            self._block_nodes = set()
+
+    def _inner_nodes(self, node):
+        """node (an Inner) and every inner node below it."""
+        yield node
+        for c in self._kids[id(node)][0]:
+            yield from self._inner_nodes(c)
 
     def _unit_owners(self, unit, leaves):
         """What a unit of a root's children holds memory through: its leaves' banks (every
