@@ -9,14 +9,18 @@ Alpha releases may change the API. Pin a version for reproducible work.
 - `HierarchicalSearch(memory_budget=bytes)` runs a CPU search within a memory budget: each
   root's direct children run in consecutive blocks (packed pairs of middles kept whole),
   each block's leaf banks built just before it runs over every chunk and released after,
-  with nothing left for the garbage collector. Blocks are sized from the bytes the first
-  block's banks held (`TimeDomainFilterBank.nbytes`); a budget below one smallest block
-  runs one at a time. Each chunk's root output is computed once and kept for the run; each
-  middle is correlated once per chunk and channel, paired as without a budget, and the
-  peaks are those without a budget, bit for bit. `on_series` and `on_chunk` run once per
-  chunk; `on_peaks` comes block by block. Without a budget (the default) nothing changes:
-  every bank is built once and kept, as low-latency callers want. A GPU search refuses a
-  budget.
+  with nothing left for the garbage collector, also when a hook or an interrupt stops the
+  run. A block's units are built one at a time and measured by ownership; a unit joins if
+  the block's measured bytes and its prediction (the mean bytes a template so far), grown
+  by the growth measured from build to end, fit with the middles' correlation bank and
+  rows. A block exceeds the budget only by what its last unit exceeded its prediction; a
+  budget below one unit runs one at a time. Each chunk's root output is computed once and
+  kept for the run; each middle is correlated once per chunk and channel, paired as
+  without a budget, and the peaks are those without a budget, bit for bit, for `windows`
+  and hooks whose answers do not depend on the order hooks ran in. `on_series` and
+  `on_chunk` run once per chunk; `on_peaks` comes block by block; a hook may not run the
+  same search again. Without a budget (the default) nothing changes: every bank is built
+  once and kept, as low-latency callers want. A GPU search refuses a budget.
 - `TimeDomainFilterBank.keep_series(series)` keeps the block spectra the bank's CPU
   correlations compute of a series for every later correlation of it, until
   `release_series()` (`kept_series_bytes` counts them): one series correlated in several
