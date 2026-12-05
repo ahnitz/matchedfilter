@@ -1156,13 +1156,18 @@ static uint64_t corr_quick_sig(const float *series, size_t nseries, int real_ser
    on, for every later call on the same series (the same pointer, length and kind) until
    ap_mf_release_series: a caller that correlates one series in several calls over different
    templates -- a search under a memory budget, one call per block of middles -- transforms
-   each of its blocks once. The caller guarantees the series is not written meanwhile. Each
-   kept block holds 2n floats. 0, or -1 when out of memory. */
+   each of its blocks once. The caller keeps a series after writing it and does not write it
+   again while it is kept. A pointer is not an identity: keeping a series already kept drops
+   the spectra kept for it, which may be of contents since rewritten. Each kept block holds
+   2n floats. 0, or -1 when out of memory. */
 int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real){
   if(!p||!series) return -1;
   for(int i=0;i<p->nkept;i++)
-    if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real)
+    if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real){
+      for(int b=0;b<p->kept[i].nblk;b++) free(p->kept[i].spec[b]);
+      p->kept[i].nblk=0;
       return 0;
+    }
   if(p->nkept==p->kept_cap){
     const int cap=p->kept_cap ? 2*p->kept_cap : 8;
     mf_kept_series *k=realloc(p->kept,(size_t)cap*sizeof(*k));

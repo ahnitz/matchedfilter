@@ -1259,88 +1259,96 @@ class HierarchicalSearch:
         held_bytes = held_templates = 0     # what the blocks so far held, for the next's size
         self._blocks[id(root)] = blocks = []
         start = 0
-        while start < len(units):
-            # the block: one unit, or as many as the budget holds at the measured bytes
-            stop = start + 1
-            if held_templates:
-                per_template = held_bytes / held_templates
-                predicted = per_template * unit_templates[start] + unit_series[start]
-                while stop < len(units):
-                    more = per_template * unit_templates[stop] + unit_series[stop]
-                    if predicted + more > self.memory_budget:
-                        break
-                    predicted += more
-                    stop += 1
-            block = [child for unit in units[start:stop] for child in unit]
-            block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
-            blocks.append(block)
-            last = stop == len(units)
-            # the block's inner batches and leaf banks (every profile), and their pads
-            self._batches(root, length, below=[c for c in block if isinstance(c, Inner)])
-            pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
-                    for lf in block_leaves}
-            for k, (active, all_win, all_need) in chunks.items():
-                tags = {c: inputs[c].tags[k] for c in active}
-                win = {key: w for key, w in all_win.items() if key[0] in pads}
-                if any(win.values()):
-                    # the chunk's root output and on_series, at the first block that searches it
-                    if k not in root_outs:
-                        held, _ = self._roots(root, inputs, k, active)
-                        root_outs[k] = {c: held[c][id(root)] for c in active}
-                        # Each block correlates the root's output over its own middles: the
-                        # middle bank keeps the output's block spectra, so that they are
-                        # transformed once per chunk and channel, as without a budget.
-                        if inner:
-                            for c in active:
-                                self._inner[id(root)].bank.keep_series(root_outs[k][c])
-                        envelopes[k] = {}
-                        if on_series is not None:
-                            t0 = time.perf_counter()
-                            envelopes[k] = on_series(SeriesContext(
-                                root, k, active, tags, dict(root_outs[k]))) or {}
-                            self.timings["hooks"] += time.perf_counter() - t0
-                    need = {key: w for key, w in all_need.items() if key[0] in pads}
-                    held = {c: {id(root): root_outs[k][c]} for c in active}
-                    support = {c: {id(root): [(0, len(root_outs[k][c]))]} for c in active}
-                    step = _Step(root, k, active, tags, held, support, need, win, envelopes[k],
-                                 pads, self._live(root, block_leaves, win, active), on_peaks,
-                                 [], [], {})
-                    self._finish_leaves(step, self._search_chunk(step))
-                    step = held = None
-                if last and on_chunk is not None:
-                    on_chunk(ChunkContext(k, active, tags))
-            # what the block's banks held, then release them, the batches below its middles
-            # and the chunk plans that name either
-            released = [key for key in self._leaf_banks
-                        if (key[0] if isinstance(key, tuple) else key) in pads]
-            t0 = time.perf_counter()
-            held_bytes += sum(_bank_nbytes(self._leaf_banks[key]) for key in released)
-            self.timings["setup"] += time.perf_counter() - t0
-            held_templates += sum(unit_templates[start:stop])
-            for key in released:
+        try:
+            while start < len(units):
+                # the block: one unit, or as many as the budget holds at the measured bytes
+                stop = start + 1
+                if held_templates:
+                    per_template = held_bytes / held_templates
+                    predicted = per_template * unit_templates[start] + unit_series[start]
+                    while stop < len(units):
+                        more = per_template * unit_templates[stop] + unit_series[stop]
+                        if predicted + more > self.memory_budget:
+                            break
+                        predicted += more
+                        stop += 1
+                block = [child for unit in units[start:stop] for child in unit]
+                block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
+                blocks.append(block)
+                last = stop == len(units)
+                # the block's inner batches and leaf banks (every profile), and their pads
+                self._batches(root, length, below=[c for c in block if isinstance(c, Inner)])
+                pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
+                        for lf in block_leaves}
+                for k, (active, all_win, all_need) in chunks.items():
+                    tags = {c: inputs[c].tags[k] for c in active}
+                    win = {key: w for key, w in all_win.items() if key[0] in pads}
+                    if any(win.values()):
+                        # the chunk's root output and on_series, at the first block that searches it
+                        if k not in root_outs:
+                            held, _ = self._roots(root, inputs, k, active)
+                            root_outs[k] = {c: held[c][id(root)] for c in active}
+                            # Each block correlates the root's output over its own middles: the
+                            # middle bank keeps the output's block spectra, so that they are
+                            # transformed once per chunk and channel, as without a budget.
+                            if inner:
+                                for c in active:
+                                    self._inner[id(root)].bank.keep_series(root_outs[k][c])
+                            envelopes[k] = {}
+                            if on_series is not None:
+                                t0 = time.perf_counter()
+                                envelopes[k] = on_series(SeriesContext(
+                                    root, k, active, tags, dict(root_outs[k]))) or {}
+                                self.timings["hooks"] += time.perf_counter() - t0
+                        need = {key: w for key, w in all_need.items() if key[0] in pads}
+                        held = {c: {id(root): root_outs[k][c]} for c in active}
+                        support = {c: {id(root): [(0, len(root_outs[k][c]))]} for c in active}
+                        step = _Step(root, k, active, tags, held, support, need, win, envelopes[k],
+                                     pads, self._live(root, block_leaves, win, active), on_peaks,
+                                     [], [], {})
+                        self._finish_leaves(step, self._search_chunk(step))
+                        step = held = None
+                    if last and on_chunk is not None:
+                        on_chunk(ChunkContext(k, active, tags))
+                # what the block's banks held, then release them, the batches below its middles
+                # and the chunk plans that name either
+                released = [key for key in self._leaf_banks
+                            if (key[0] if isinstance(key, tuple) else key) in pads]
+                t0 = time.perf_counter()
+                held_bytes += sum(_bank_nbytes(self._leaf_banks[key]) for key in released)
+                self.timings["setup"] += time.perf_counter() - t0
+                held_templates += sum(unit_templates[start:stop])
+                for key in released:
+                    del self._leaf_banks[key]
+                for key in [key for key in self._ready_banks if key[0] in pads]:
+                    del self._ready_banks[key]
+                for child in block:
+                    if isinstance(child, Inner):
+                        for node in self._inner_below(child):
+                            del self._inner[id(node)]
+                self._chunk_plans.clear()
+                start = stop
+        finally:
+            # Whether the run ended or a hook, windows or an interrupt stopped it, nothing of
+            # it is kept: the root's outputs and the spectra kept of them, its batch's slots,
+            # every leaf bank below it (a hook may have built one outside its block), the
+            # batches below its middles and the chunk plans that name any of them. A later
+            # run starts as a fresh search would.
+            below = {id(lf) for lf in leaves}
+            for key in [key for key in self._leaf_banks
+                        if (key[0] if isinstance(key, tuple) else key) in below]:
                 del self._leaf_banks[key]
-            for key in [key for key in self._ready_banks if key[0] in pads]:
+            for key in [key for key in self._ready_banks if key[0] in below]:
                 del self._ready_banks[key]
-            for child in block:
-                if isinstance(child, Inner):
-                    for node in self._inner_below(child):
-                        del self._inner[id(node)]
+            for child in self._kids[id(root)][0]:
+                for node in self._inner_below(child):
+                    self._inner.pop(id(node), None)
+            for key in [key for key in self._root_outs if key[0] == id(root)]:
+                del self._root_outs[key]
+            if id(root) in self._inner:
+                self._inner[id(root)].bank.release_series()
+                self._inner[id(root)]._chan.clear()
             self._chunk_plans.clear()
-            start = stop
-        # The root's outputs and its batch's slots go with the root, and any leaf bank a hook
-        # had built outside its block.
-        below = {id(lf) for lf in leaves}
-        for key in [key for key in self._leaf_banks
-                    if (key[0] if isinstance(key, tuple) else key) in below]:
-            del self._leaf_banks[key]
-        for key in [key for key in self._ready_banks if key[0] in below]:
-            del self._ready_banks[key]
-        for key in [key for key in self._root_outs if key[0] == id(root)]:
-            del self._root_outs[key]
-        if id(root) in self._inner:
-            self._inner[id(root)].bank.release_series()
-            self._inner[id(root)]._chan.clear()
-        self._chunk_plans.clear()
 
     def _chunk_windows(self, leaves, inputs, k, active, windows):
         """Chunk k's leaf windows (searched) and the spans their parents must hold, per

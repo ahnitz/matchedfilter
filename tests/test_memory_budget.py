@@ -527,3 +527,57 @@ def test_after_a_trial_locks_the_losing_layouts_plans_are_freed_without_the_coll
                              for p in kept]
     finally:
         gc.enable()
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("error", [_Stop, KeyboardInterrupt], ids=["exception", "interrupt"])
+def test_a_run_a_hook_stops_leaves_nothing_and_a_rerun_gives_fresh_peaks(error):
+    """A hook raises in the second block of a run under a budget. With the collector off,
+    nothing of the run is held after it -- no leaf bank, no root output, no kept spectra --
+    and the same search run again on other data gives the peaks of a fresh search."""
+    rng = np.random.default_rng(31)
+    root = _two_levels(rng, ("A", "B"))
+    first, second = _inputs(rng, ("A", "B")), _inputs(np.random.default_rng(32), ("A", "B"))
+    want, _ = _peaks(_search(root, None), second)
+    search = _search(root, FLOOR)
+    banks = []
+
+    def on_peaks(ctx):
+        banks.extend(weakref.ref(b) for b in search._leaf_banks.values())
+        if ctx.leaf.node_id == ("leaf", 171) and ctx.chunk == 1:
+            raise error("stop")
+    gc.collect()
+    gc.disable()
+    try:
+        with pytest.raises(error):
+            search.run(first, on_peaks=on_peaks)
+        assert banks and all(b() is None for b in banks)
+        assert not search._leaf_banks and not search._root_outs
+        assert search._inner[id(root)].bank.kept_series_bytes == 0
+    finally:
+        gc.enable()
+    got, _ = _peaks(search, second)
+    assert len(want) > 20 and got == want
+
+
+def test_keeping_a_series_again_drops_what_was_kept_of_it():
+    """A series rewritten in place and kept again is transformed anew: the bank never reads
+    spectra kept of contents it no longer holds."""
+    rng = np.random.default_rng(33)
+    rows = np.stack([_real_taps(rng, c) for c in (301, 301, 301)])
+    bank = TimeDomainFilterBank(rows, engine="corr", device="cpu")
+    x = rng.standard_normal(N).astype(np.float32)
+    out = np.zeros((1, N), np.complex64)
+    bank.keep_series(x)
+    bank.correlate_series(x, out=out, templates=[1])
+    x[:] = rng.standard_normal(N).astype(np.float32)       # rewritten, as a next run would
+    bank.keep_series(x)
+    bank.correlate_series(x, out=out, templates=[1])
+    fresh = TimeDomainFilterBank(rows, engine="corr", device="cpu")
+    want = np.zeros((1, N), np.complex64)
+    fresh.correlate_series(x, out=want, templates=[1])
+    assert np.array_equal(out, want)
+    bank.release_series()

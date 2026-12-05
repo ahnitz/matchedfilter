@@ -2852,8 +2852,9 @@ class TimeDomainFilterBank:
         ----------
         series : ndarray
             The array the correlation calls are given: 1-D, C-contiguous, float32 or
-            complex64. The bank holds a reference to it, and the caller does not write to it
-            until the bank releases it.
+            complex64. The bank holds a reference to it. The caller keeps a series after
+            writing it and does not write it again while it is kept; keeping one already kept
+            drops the spectra kept for it (its contents may have been rewritten since).
         """
         if not (isinstance(series, np.ndarray) and series.ndim == 1
                 and series.dtype in (np.float32, np.complex64) and series.flags.c_contiguous):
