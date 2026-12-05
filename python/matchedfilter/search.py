@@ -985,9 +985,7 @@ class HierarchicalSearch:
             t0 = time.perf_counter()
             opts = dict(self.leaf_options)
             opts["threshold"] = self.threshold * self.envelope_floor
-            # A leaf with real taps below a quadrature filter reads an analytic series.
-            if not leaf.complex_taps and not self._real_output(self._parent[id(leaf)]):
-                opts.setdefault("analytic", True)
+            opts["analytic"] = self._leaf_analytic(leaf)
             # (a leaf given a loader has its taps read here, for the bank alone to hold)
             bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.read_taps(), leaf.counts,
                                                                 **opts)
@@ -1408,7 +1406,8 @@ class HierarchicalSearch:
                     stop += 1
                 # the leaves of later blocks, whose calls a trial of this block stakes
                 self._trial_run.later = [
-                    (lf.counts, self._two_sided(lf), self._life_calls.get(id(lf), 0))
+                    (lf.counts, self._leaf_analytic(lf), lf.complex_taps,
+                     self._life_calls.get(id(lf), 0))
                     for ul in unit_leaves[stop:] for lf in ul]
                 block = [child for unit in units[start:stop] for child in unit]
                 block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
@@ -1538,16 +1537,14 @@ class HierarchicalSearch:
         for c in self._kids[id(node)][0]:
             yield from self._inner_nodes(c)
 
-    def _two_sided(self, leaf):
-        """Whether leaf's bank takes its output to be two-sided (TimeDomainFilterBank
-        .two_sided_output): real taps on a series not declared analytic, as leaf_bank builds
-        it."""
-        if leaf.complex_taps:
-            return False
-        analytic = self.leaf_options.get("analytic")
-        if analytic is None:
-            analytic = not self._real_output(self._parent[id(leaf)])
-        return not analytic
+    def _leaf_analytic(self, leaf):
+        """Whether leaf's bank reads an analytic series: as leaf_options say (None counting
+        as False, as the bank takes it), else True for a leaf with real taps below a
+        quadrature filter, False otherwise."""
+        if ("analytic" not in self.leaf_options and not leaf.complex_taps
+                and not self._real_output(self._parent[id(leaf)])):
+            return True
+        return bool(self.leaf_options.get("analytic", False))
 
     def _unit_owners(self, unit, leaves):
         """What a unit of a root's children holds memory through: its leaves' banks (every

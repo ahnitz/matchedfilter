@@ -172,6 +172,25 @@ def _gpu_small_blocks(device, engine, binsize):
     return engine == 'hier' and binsize is not None
 
 
+def _default_block_sizes(data_sample_rate, analytic, engine, binsize, device):
+    """The block sizes a bank built without fft_lengths may take: from 1024 at or below
+    1024 Hz, for an analytic series, or where 1024-sample blocks fit the device
+    (_small_blocks_fit, _gpu_small_blocks); else from 2048."""
+    if (data_sample_rate <= 1024.0 or analytic
+            or ((engine == 'flat' or (engine == 'hier' and binsize is not None))
+                and _small_blocks_fit(device))
+            or _gpu_small_blocks(device, engine, binsize)):
+        return (1024, 2048, 4096, 8192, 16384, 32768, 65536)
+    return (2048, 4096, 8192, 16384, 32768, 65536)
+
+
+def _choice_sizes(candidate_ns, legacy_layout, max_block_length):
+    """The candidates a bank may choose by cost: those up to max_block_length, or up to the
+    largest size its valid-fraction layout (legacy_layout) already needs."""
+    legacy_max = max(g[2] for g in legacy_layout[0]) if legacy_layout[0] else 0
+    return tuple(n for n in candidate_ns if n <= max(int(max_block_length), legacy_max))
+
+
 def _free_layouts(snapshots):
     """Free the plans of these candidate layouts (TimeDomainFilterBank snapshots no arm runs
     any more), on the device too: each group's plan is let go, and the GPU contexts they
@@ -904,13 +923,8 @@ class TimeDomainFilterBank:
         self.effective_data_counts = np.ceil(self.tap_counts / self.rate_ratio).astype(np.int64)
 
         if fft_lengths is None:
-            if (self.data_sample_rate <= 1024.0 or self.analytic
-                    or ((self.engine == 'flat' or (self.engine == 'hier' and binsize is not None))
-                        and _small_blocks_fit(device))
-                    or _gpu_small_blocks(device, self.engine, binsize)):
-                candidate_ns = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
-            else:
-                candidate_ns = (2048, 4096, 8192, 16384, 32768, 65536)
+            candidate_ns = _default_block_sizes(self.data_sample_rate, self.analytic, self.engine,
+                                                binsize, device)
         else:
             # Block sizes are powers of two from 128; the hierarchical engine's gates run up
             # to 65536. (Anything else failed later, in the kernel or the gate model.)
@@ -940,8 +954,8 @@ class TimeDomainFilterBank:
         # guards its windows by the longest block, costs the model does not price.
         self._choose_n = (self.engine == 'hier' and self.binsize is not None and fft_lengths is None
                           and not (isinstance(coarse_band_hz, (tuple, list)) or (coarse_band_hz or 0) > 0))
-        legacy_max = max(g[2] for g in self._legacy_layout[0]) if self._legacy_layout[0] else 0
-        self._choice_ns = tuple(n for n in candidate_ns if n <= max(int(max_block_length), legacy_max))
+        self._max_block_cap = int(max_block_length)
+        self._choice_ns = _choice_sizes(candidate_ns, self._legacy_layout, self._max_block_cap)
         self._built: Optional[List[_TemplateGroup]] = None
         if self.engine == 'corr' and fft_lengths is None:
             self._legacy_layout = self._corr_bank_layout(candidate_ns)
@@ -1201,18 +1215,39 @@ class TimeDomainFilterBank:
         return _partition_templates(self.effective_data_counts, max_batch=self.max_batch_size,
                                     candidate_ns=self._candidate_ns, n_sorted=n_sorted)
 
-    def _single_sizes(self, longest=None):
+    def _single_sizes(self, tap_counts=None, analytic=None):
         """The block sizes every batch of the bank can run at (keeping at least half the block
         valid where possible, else above its longest data count), smallest first: the joint
-        trial's block-size arms besides the model's layout. longest: another longest data
-        count to answer for (a bank of the same options with other templates: a search under
-        a memory budget pricing its later leaves' trial, _banktrial.RunTrials)."""
-        if longest is None:
-            groups, order = self._legacy_layout
-            counts = self.effective_data_counts[order]
-            longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
-        good = sorted(int(n) for n in self._choice_ns if int(n) - longest >= int(n) // 2)
-        return good or sorted(int(n) for n in self._choice_ns if int(n) > longest)
+        trial's block-size arms besides the model's layout.
+
+        Parameters
+        ----------
+        tap_counts : array of int, optional
+            Answer instead for a bank of the same options with these templates' tap counts
+            (a search under a memory budget pricing its later leaves' trial,
+            _banktrial.RunTrials): its candidates, layout and choice sizes are derived from
+            these counts as its constructor derives them. Default: this bank's.
+        analytic : bool, optional
+            With tap_counts, whether that bank reads an analytic series.
+
+        Returns
+        -------
+        list of int
+            The sizes, smallest first.
+        """
+        legacy, counts, choice = self._legacy_layout, self.effective_data_counts, self._choice_ns
+        if tap_counts is not None:
+            counts = np.ceil(np.asarray(tap_counts, dtype=np.int64) / self.rate_ratio).astype(np.int64)
+            candidate_ns = _default_block_sizes(self.data_sample_rate, bool(analytic), self.engine,
+                                                self.binsize, self.device)
+            legacy = _partition_templates(counts, max_batch=self.max_batch_size,
+                                          candidate_ns=candidate_ns)
+            choice = _choice_sizes(candidate_ns, legacy, self._max_block_cap)
+        groups, order = legacy
+        counts = counts[order]
+        longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
+        good = sorted(int(n) for n in choice if int(n) - longest >= int(n) // 2)
+        return good or sorted(int(n) for n in choice if int(n) > longest)
 
     #: Attributes holding arrays, or containers of them, a bank keeps: its tap counts and
     #: layout tables, its window memo, and the staging and output buffers it reuses.

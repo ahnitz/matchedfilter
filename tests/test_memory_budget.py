@@ -1067,6 +1067,54 @@ def test_a_budgets_trial_stakes_the_calls_of_the_whole_run(monkeypatch):
     assert _first_stake(monkeypatch, root, inputs, FLOOR) == unbudgeted
 
 
+def test_a_later_leafs_calls_count_under_the_key_its_own_bank_joins(monkeypatch):
+    """RunTrials.later_calls counts a later leaf's calls under the trial key the leaf's own
+    bank reports: its block sizes from its own tap counts (taps longer than the largest
+    block a bank may choose widen its choice) and its own series, whichever bank stands for
+    the key."""
+    from matchedfilter import _banktrial
+    _trials_on(monkeypatch)
+    rng = np.random.default_rng(56)
+    reference = _profile(("A",))[0]
+    leaves, banks = [], []
+    for counts in ((61, 91), (700,), (3000, 3100), (5000,), (9000,)):
+        for analytic in (False, True):
+            for complex_taps in (False, True):
+                taps = (_complex_taps(rng, counts) if complex_taps else
+                        np.stack([np.pad(_real_taps(rng, c), (0, max(counts) - c))
+                                  for c in counts]))
+                bank = TimeDomainFilterBank(taps, counts, threshold=1.0, analytic=analytic,
+                                            **LEAF)
+                bank.set_reference(reference, delta_f=1.0)
+                leaves.append((np.asarray(counts), analytic, complex_taps, 1))
+                banks.append(bank)
+    keys = [_banktrial._trial_key(b) for b in banks]
+    assert len(set(keys)) > 2, keys                  # the spread reaches several keys
+    run = _banktrial.RunTrials()
+    run.later = leaves
+    for bank, key in zip(banks, keys):
+        assert run.later_calls(bank) == keys.count(key), key
+
+
+@pytest.mark.parametrize("analytic", ["absent", None, False, True])
+def test_the_run_takes_a_leafs_series_as_its_bank_does(analytic):
+    """Whether a leaf's bank reads an analytic series, as the run counts its later leaves
+    (_leaf_analytic), is what the bank is built with: leaf_options' value where it gives one
+    (None as False), else analytic for real taps below a quadrature filter."""
+    rng = np.random.default_rng(57)
+
+    def real_leaf(name):
+        return Leaf(np.stack([_real_taps(rng, 61)]), (61,), lags=[0], node_id=name)
+    below_quadrature, below_real = real_leaf("q"), real_leaf("r")
+    root = Root(_spec(rng), BAND, profile=_profile(("A",)), node_id="root", children=[
+        Inner(_complex_taps(rng, (151,))[0], children=[below_quadrature], node_id="quad"),
+        Inner(_real_taps(rng, 131), children=[below_real], node_id="real")])
+    options = dict(LEAF) if analytic == "absent" else dict(LEAF, analytic=analytic)
+    search = HierarchicalSearch([root], threshold=2.5, context=64, leaf_options=options)
+    for leaf in (below_quadrature, below_real):
+        assert search._leaf_analytic(leaf) == search.leaf_bank(root, leaf).analytic
+
+
 def _record_tables_and_trials(monkeypatch, search, root):
     """Per block (numbered from 1): whether each chunk ran as one table, and whether each
     leaf bank was built in its trial (a block's banks are built before it is numbered: the

@@ -69,7 +69,7 @@ class RunTrials:
     the process store, as it does without a budget."""
 
     def __init__(self):
-        self.later = []         # (tap counts, two-sided, calls in the run) of later leaves
+        self.later = []         # (tap counts, analytic, complex taps, calls in the run) of later leaves
         self.settled = {}       # trial key -> the arm the run's later banks take
         self.started = set()    # trial keys whose rounds began in this run
 
@@ -88,10 +88,10 @@ class RunTrials:
         from .time_domain import _BLOCK_TRIAL_RANKS     # (time_domain imports this module)
         key = _trial_key(bank)
         total = 0
-        for counts, two_sided, calls in self.later:
-            longest = int(np.max(np.ceil(np.asarray(counts) / bank.rate_ratio))) if len(counts) else 0
-            cands = tuple(bank._single_sizes(longest)[:_BLOCK_TRIAL_RANKS - 1]) + ("model",)
-            if _key_of(bank, cands, two_sided) == key:
+        for counts, analytic, complex_taps, calls in self.later:
+            # the key the leaf's bank will join, its sizes derived as its constructor does
+            cands = tuple(bank._single_sizes(counts, analytic)[:_BLOCK_TRIAL_RANKS - 1]) + ("model",)
+            if _key_of(bank, cands, not complex_taps and not analytic) == key:
                 total += int(calls)
         return total
 
