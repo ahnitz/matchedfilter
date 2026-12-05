@@ -24,9 +24,11 @@ Alpha releases may change the API. Pin a version for reproducible work.
   budget keeps each chunk's root output this way for its blocks of middles, which
   transformed it again in every block (about twice the middle stage's time at one pair a
   block on the real slice).
-- A batch's compiled steps are kept by its first leaf bank, not by its first correlation
-  bank: they hold the leaf plans, and a correlation bank that outlived its leaves kept the
-  dead banks' plans until eight later compilations evicted them.
+- A batch's compiled steps no longer keep plans their banks have let go. They are kept by
+  the batch's first leaf bank, not its first correlation bank (one that outlived its leaves
+  kept the dead banks' plans), and every call drops the kept steps that are no longer
+  valid: after a joint trial locks, the losing layouts' plans were held by the steps of the
+  trial's rounds (about 1.5 GiB on a 24-middle production search).
 - `Leaf` takes a loader in place of its taps array (a callable returning the rows, with
   `complex_taps` saying their type), called when the search builds the leaf's bank.
 

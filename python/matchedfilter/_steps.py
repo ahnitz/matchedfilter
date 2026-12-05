@@ -1257,9 +1257,19 @@ def _call_steps(calls, corr_calls=(), corr_scales=None, lanes=()):
 def _memo_steps(memo, key, compile_args):
     """The compiled steps kept in memo (an OrderedDict a bank owns) under key, checked before
     reuse (_steps_valid), or compiled from compile_args (_compile_steps) and kept, the eight
-    most recent at most. None where nothing compiles."""
+    most recent at most. None where nothing compiles.
+
+    Compiled steps hold the plans they were compiled with (_Steps.plans and the table's
+    references to their C plans). An entry no longer valid -- a plan its bank has replaced or
+    dropped, a layout its joint trial lost after the lock, a bank released -- would keep
+    those plans, and all they allocated, alive until eight later compilations evicted it: on
+    a 24-middle production search about 1.5 GiB of losing layouts' plans after the lock. So
+    every call drops each entry that is no longer valid before it looks the key up."""
+    # (the reuse check of every entry: a few hundred attribute reads, against a call's work)
+    for stale in [k for k, c in memo.items() if not _steps_valid(c)]:
+        del memo[stale]
     compiled = memo.get(key)
-    if compiled is not None and _steps_valid(compiled):
+    if compiled is not None:
         memo.move_to_end(key)
         for _, bank_ref, profile in compiled.calls:
             if profile is not _SAME_PROFILE:

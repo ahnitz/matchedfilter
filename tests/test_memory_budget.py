@@ -14,6 +14,7 @@ import pytest
 
 from matchedfilter import search as search_module
 from matchedfilter.search import BlockInput, HierarchicalSearch, Inner, Leaf, Root
+from matchedfilter.time_domain import TimeDomainFilterBank
 
 N = 1 << 14
 VALID = (2048, N - 2048)
@@ -473,3 +474,50 @@ def test_under_a_budget_peaks_come_block_by_block_in_walk_order():
     blocks = [["direct"], [("leaf", 111), ("leaf", 131)], [("leaf", 171), ("leaf", 201)],
               [("leaf", 251)]]
     assert order == [(name, k) for block in blocks for k in range(3) for name in block]
+
+
+def test_after_a_trial_locks_the_losing_layouts_plans_are_freed_without_the_collector(
+        monkeypatch):
+    """Without a budget: the compiled steps a batch's banks keep must not hold the plans of
+    the layouts their joint trial lost. From the first call after the trial locks, every
+    plan the banks no longer hold is unreachable, with the collector off."""
+    import matchedfilter as mf
+    from test_leaf_steps import _bank
+    monkeypatch.delenv("MF_AUTOTUNE", raising=False)      # joint trials on
+    monkeypatch.setenv("MF_TRIAL_ROUNDS", "2")
+    monkeypatch.setattr(mf._trial, "_TRIALS", {})
+    monkeypatch.setattr(mf._chains, "_CHAIN_CHOICE", {})
+    rng = np.random.default_rng(23)
+    banks = [_bank(rng, binsize=500), _bank(rng, complex_taps=True, binsize=500)]
+    S = 1 << 17
+    seen = []
+
+    def note_plans():
+        for bank in banks:
+            snaps = [s for s in (bank.__dict__.get("_layouts") or ()) if s is not None]
+            for groups in [bank._groups] + [s.get("_built") or () for s in snaps]:
+                for g in groups:
+                    plan = g.__dict__.get("_plan")
+                    if plan is not None and not any(r() is plan for r in seen):
+                        seen.append(weakref.ref(plan))
+    gc.collect()
+    gc.disable()
+    try:
+        # calls until the trial has locked, and one more
+        after = None
+        for _ in range(200):
+            x = rng.standard_normal(S).astype(np.float32)
+            note_plans()
+            TimeDomainFilterBank.filter_series_many(
+                [(b, x, dict(windows=slice(3001, S - 2999), binsize=500)) for b in banks])
+            if after is not None:
+                break
+            if not any(getattr(b, "_in_trial", False) for b in banks):
+                after = True
+        assert after, "no trial locked"
+        held = {id(g.__dict__.get("_plan")) for b in banks for g in b._groups}
+        alive = [r() for r in seen if r() is not None]
+        assert len(seen) > len(held), "the trial built no other layout"
+        assert [p for p in alive if id(p) not in held] == []
+    finally:
+        gc.enable()
