@@ -1,0 +1,448 @@
+"""A search under a memory budget (HierarchicalSearch(memory_budget=...)): the root's direct
+children run in consecutive blocks, each block's leaf banks built just before it runs over
+every chunk and released after. These tests check that the results are, to the bit, those
+without a budget; that the hooks keep their contract; that no more banks are alive than the
+block holds and none after the run, with the garbage collector off; that nothing is computed
+twice; that blocks keep packed pairs of middles whole; that a leaf's taps may be a loader;
+and that without a budget the search works as it did. Equivalence runs with MF_AUTOTUNE=0,
+so that every bank makes the same choices in both runs."""
+import gc
+import weakref
+
+import numpy as np
+import pytest
+
+from matchedfilter import search as search_module
+from matchedfilter.search import BlockInput, HierarchicalSearch, Inner, Leaf, Root
+
+N = 1 << 14
+VALID = (2048, N - 2048)
+BAND = (40, N // 2 - 100)
+LEAF = dict(engine="hier", binsize=256, false_dismissal=1e-2)
+FLOOR = 1                      # bytes: below any block, so every block is one unit
+
+
+@pytest.fixture(autouse=True)
+def _no_trials(monkeypatch):
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+
+
+def _spec(rng):
+    h = N // 2 + 1
+    return (rng.standard_normal(h) + 1j * rng.standard_normal(h)).astype(np.complex64)
+
+
+def _real_taps(rng, count):
+    t = rng.standard_normal(count).astype(np.float32)
+    return t / np.float32(np.linalg.norm(t))
+
+
+def _complex_taps(rng, counts):
+    taps = np.zeros((len(counts), max(counts)), np.complex64)
+    for i, c in enumerate(counts):
+        t = rng.standard_normal(c) + 1j * rng.standard_normal(c)
+        taps[i, :c] = t / np.linalg.norm(t)
+    return taps
+
+
+def _leaf(rng, name):
+    return Leaf(_complex_taps(rng, (61, 91, 121)), (61, 91, 121),
+                lags=rng.integers(0, 30, 3), node_id=name)
+
+
+def _profile(channels):
+    f = np.arange(N // 2 + 1, dtype=np.float64)
+    w = np.where(f > 20, (f + 1.0) ** -2.0, 0.0)
+    if len(channels) == 1:
+        return (w, 1.0)
+    return {c: (w * (1.0 + 0.3 * j), 1.0) for j, c in enumerate(channels)}
+
+
+def _two_levels(rng, channels):
+    """A leaf directly below the root, and five real middles with a leaf each. The middles
+    are paired by tap count, not by their order here: (111, 131) and (171, 201) are packed
+    pairs, 251 is a row alone."""
+    middles = [Inner(_real_taps(rng, c), children=[_leaf(rng, ("leaf", c))], node_id=c)
+               for c in (251, 131, 201, 171, 111)]
+    return Root(_spec(rng), BAND, children=[_leaf(rng, "direct")] + middles,
+                profile=_profile(channels), node_id="root")
+
+
+def _three_levels(rng, channels):
+    """Four real middles (two packed pairs), each with two real inner children (a packed
+    pair of their own, read through a lane of the middles' rows) with a leaf each."""
+    middles = []
+    for c in (201, 151, 251, 181):
+        below = [Inner(_real_taps(rng, d), children=[_leaf(rng, ("leaf", c, d))],
+                       node_id=(c, d)) for d in (101, 81)]
+        middles.append(Inner(_real_taps(rng, c), children=below, node_id=c))
+    return Root(_spec(rng), BAND, children=middles, profile=_profile(channels),
+                node_id="root")
+
+
+def _inputs(rng, channels, nblocks=3):
+    return {ch: BlockInput([_spec(rng) for _ in range(nblocks)], [VALID] * nblocks,
+                           root_scale=lambda root, b, s=200.0 * (1.0 + 0.5 * j): s / N,
+                           tags=["%s%d" % (ch, b) for b in range(nblocks)])
+            for j, ch in enumerate(channels)}
+
+
+def _search(root, budget):
+    return HierarchicalSearch([root], threshold=2.5, context=64, leaf_options=LEAF,
+                              memory_budget=budget)
+
+
+def _moving_windows(leaf, chunk, channel, extra):
+    """Windows that differ by leaf, chunk and channel, and leave some leaves out."""
+    h = hash((str(leaf.node_id), chunk, channel)) % 5
+    if h == 0:
+        return []
+    if h == 1:
+        return None
+    a = VALID[0] + 1500 * h
+    return [(a - extra, a + 3000 + extra), (a + 4000 - extra, a + 5000 + extra)]
+
+
+def _envelope(ctx):
+    return {c: (lambda t: 1.0 + 4.0 * (np.asarray(t) % 997 > 400)) for c in ctx.channels}
+
+
+def _peaks(search, inputs, windows=None, on_series=None, refilter=False):
+    """Every peak the hooks are given (and, with refilter, every peak of a refilter of the
+    other channel around each channel's loudest peak), as a set of (kind, leaf, chunk,
+    channel, template, sample, complex SNR); and the (leaf, chunk) order of on_peaks."""
+    found, order = set(), []
+
+    def on_peaks(ctx):
+        order.append((ctx.leaf.node_id, ctx.chunk))
+        for ch in ctx.channels:
+            p = ctx.peaks[ch]
+            for t, s, v in zip(p.template_indices.tolist(), p.sample_indices.tolist(),
+                               p.snr.tolist()):
+                found.add(("peak", ctx.leaf.node_id, ctx.chunk, ch, t, s, v))
+            if refilter and p.snr.size:
+                other = next(c for c in ctx.channels if c != ch)
+                s0 = int(p.sample_indices[np.argmax(np.abs(p.snr))])
+                r = ctx.refilter(other, [(s0 - 64, s0 + 64)], 16, 0.0)
+                for t, s, v in zip(r.template_indices.tolist(), r.sample_indices.tolist(),
+                                   r.snr.tolist()):
+                    found.add(("refilter", ctx.leaf.node_id, ctx.chunk, other, t, s, v))
+    search.run(inputs, windows=windows, on_series=on_series, on_peaks=on_peaks)
+    return found, order
+
+
+@pytest.mark.parametrize("budget", [FLOOR, 600_000, 1 << 40], ids=["floor", "some", "all"])
+@pytest.mark.parametrize("windows", [None, _moving_windows], ids=["valid-span", "windows"])
+@pytest.mark.parametrize("channels", [("A",), ("A", "B")], ids=["one-channel", "two-channels"])
+@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def test_a_budget_gives_the_peaks_of_no_budget(tree, channels, windows, budget):
+    rng = np.random.default_rng(5)
+    root = tree(rng, channels)
+    inputs = _inputs(rng, channels)
+    want, _ = _peaks(_search(root, None), inputs, windows)
+    got, _ = _peaks(_search(root, budget), inputs, windows)
+    assert len(want) > 20
+    assert got == want
+
+
+@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def test_a_budget_keeps_envelopes_and_refilters_of_the_other_channel(tree):
+    rng = np.random.default_rng(6)
+    root = tree(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    want, _ = _peaks(_search(root, None), inputs, on_series=_envelope, refilter=True)
+    got, _ = _peaks(_search(root, FLOOR), inputs, on_series=_envelope, refilter=True)
+    unscaled, _ = _peaks(_search(root, None), inputs, refilter=True)
+    assert any(x[0] == "refilter" for x in want)
+    assert {x for x in want if x[0] == "peak"} < {x for x in unscaled if x[0] == "peak"}
+    assert got == want
+
+
+def test_on_series_and_on_chunk_run_once_a_chunk_under_a_budget():
+    """Chunk 1 searches nothing (no hook runs for it); chunks 0 and 2 have one on_series
+    each, before their first on_peaks, and one on_chunk each, after their last."""
+    rng = np.random.default_rng(7)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+
+    def windows(leaf, chunk, channel, extra):
+        return [] if chunk == 1 else None
+    events = []
+    search = _search(root, FLOOR)
+    search.run(inputs, windows=windows,
+               on_series=lambda ctx: events.append(("series", ctx.chunk)),
+               on_peaks=lambda ctx: events.append(("peaks", ctx.chunk)),
+               on_chunk=lambda ctx: events.append(("chunk", ctx.chunk)))
+    assert len(search._blocks[id(root)]) == 4
+    for k in (0, 2):
+        at = [i for i, e in enumerate(events) if e[1] == k]
+        kinds = [events[i][0] for i in at]
+        assert kinds.count("series") == 1 and kinds.count("chunk") == 1
+        assert kinds[0] == "series" and kinds[-1] == "chunk"
+        assert kinds.count("peaks") == 6                    # every leaf once
+    assert not any(e[1] == 1 for e in events)
+
+
+def test_series_read_in_on_peaks_under_a_budget_are_those_without():
+    """PeaksContext.series of the parent and of the root, read inside on_peaks, hold what
+    they hold without a budget wherever the budget's run computed them."""
+    rng = np.random.default_rng(8)
+    root = _three_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+
+    def read(budget):
+        got = {}
+
+        def on_peaks(ctx):
+            for ch in ctx.channels:
+                parent = ctx.series(ch)
+                got[(ctx.leaf.node_id, ctx.chunk, ch)] = (
+                    parent.copy(), ctx.support(ch), ctx.series(ch, node=root).copy())
+        _search(root, budget).run(inputs, on_peaks=on_peaks)
+        return got
+    want, got = read(None), read(FLOOR)
+    assert got.keys() == want.keys()
+    for key, (parent, support, root_series) in got.items():
+        assert np.array_equal(root_series, want[key][2])
+        assert support
+        for a, b in support:
+            assert np.array_equal(parent[a:b], want[key][0][a:b])
+
+
+def _counting_banks(monkeypatch):
+    """Weak references to every leaf bank a search hands out."""
+    refs = {}
+    leaf_bank = HierarchicalSearch.leaf_bank
+
+    def recording(self, root, leaf, channel=None):
+        bank = leaf_bank(self, root, leaf, channel)
+        refs[id(bank)] = weakref.ref(bank)
+        return bank
+    monkeypatch.setattr(HierarchicalSearch, "leaf_bank", recording)
+    return refs
+
+
+@pytest.mark.parametrize("as_table", [True, False], ids=["table", "walk"])
+@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def test_no_more_banks_live_than_a_block_holds_and_none_after_the_run(monkeypatch, tree,
+                                                                      as_table):
+    """With the collector off: inside every on_peaks no more leaf banks are alive than the
+    leaves of the largest unit (a pair of middles: two leaves, or four at three levels), nor
+    any template group or plan of a bank already released; after the run none of them, nor
+    the inner batches below the middles, nor the taps a loader returned. Chunks run as one
+    table each, or walked (as while a joint trial is open), whose compiled steps the root's
+    correlation bank keeps."""
+    if not as_table:
+        monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", lambda self, root: False)
+    rng = np.random.default_rng(9)
+    root = tree(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    loaded = []
+    # every leaf's taps through a loader, whose arrays only the banks may keep
+    for leaf in search_module.HierarchicalSearch([root], 1.0)._leaves_below(root):
+        def loader(taps=leaf.taps):
+            out = taps.copy()
+            loaded.append(weakref.ref(out))
+            return out
+        leaf.taps, leaf.complex_taps = loader, True
+    refs = _counting_banks(monkeypatch)
+    search = _search(root, FLOOR)
+    batches, alive, parts, stale = [], [], {}, []
+
+    def on_peaks(ctx):
+        live = [r() for r in refs.values() if r() is not None]
+        alive.append(len(live))
+        batches.extend(weakref.ref(b) for b in search._inner.values())
+        # the groups and plans of the live banks; those of a released bank must be gone
+        held = set()
+        for bank in live:
+            for g in bank._groups:
+                for part in (g, g.__dict__.get("_plan")):
+                    if part is not None:
+                        parts.setdefault(id(part), weakref.ref(part))
+                        held.add(id(part))
+        stale.append(sum(1 for k, r in parts.items() if k not in held and r() is not None))
+    gc.collect()
+    gc.disable()
+    try:
+        search.run(inputs, on_peaks=on_peaks)
+        largest = 2 if tree is _two_levels else 4
+        assert alive and max(alive) <= largest
+        assert len(refs) > largest
+        assert parts and max(stale) == 0
+        assert all(r() is None for r in refs.values())
+        assert all(r() is None for r in parts.values())
+        assert all(r() is None for r in loaded) and loaded
+        assert all(b() is None or b() is search._inner.get(id(root)) for b in batches)
+    finally:
+        gc.enable()
+
+
+class _CountingRoot:
+    """A root transform plan that counts its calls."""
+
+    def __init__(self, plan, calls):
+        self.plan, self.calls = plan, calls
+
+    def real(self, *args):
+        self.calls.append(1)
+        return self.plan.real(*args)
+
+
+@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree):
+    """The root transform runs once per chunk and channel; every row of every inner batch is
+    correlated once per chunk and channel (the walk, which prepares each chunk's jobs)."""
+    monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", lambda self, root: False)
+    rng = np.random.default_rng(10)
+    root = tree(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    search = _search(root, FLOOR)
+    calls = []
+    root_plan = search._root_plan
+    search._root_plan = lambda n: _CountingRoot(root_plan(n), calls)
+    rows = {}
+    prepare_job = search_module._InnerBatch.prepare_job
+
+    def counting(batch, channel, batch_rows):
+        for row in batch_rows:
+            key = (batch.children[0].node_id, channel, row)
+            rows[key] = rows.get(key, 0) + 1
+        return prepare_job(batch, channel, batch_rows)
+    monkeypatch.setattr(search_module._InnerBatch, "prepare_job", counting)
+    search.run(inputs, on_peaks=lambda ctx: None)
+    assert len(search._blocks[id(root)]) > 1
+    assert len(calls) == 3 * 2
+    assert rows and set(rows.values()) == {3}
+
+
+def _units(root):
+    """The root's children as blocks must keep them: each leaf alone, each packed pair
+    together."""
+    batch = search_module._InnerBatch([c for c in root.children if isinstance(c, Inner)],
+                                      N, True)
+    by_row = {}
+    for pos, child in enumerate(c for c in root.children if isinstance(c, Inner)):
+        by_row.setdefault(batch.row_of[pos][0], set()).add(child.node_id)
+    return ([{c.node_id} for c in root.children if isinstance(c, Leaf)]
+            + [by_row[row] for row in sorted(by_row)])
+
+
+def test_blocks_keep_packed_pairs_whole_and_a_budget_below_the_floor_runs_one_unit_each():
+    rng = np.random.default_rng(11)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    units = _units(root)
+    assert sorted(map(len, units)) == [1, 1, 2, 2]
+    search = _search(root, FLOOR)
+    search.run(inputs)
+    assert [{c.node_id for c in block} for block in search._blocks[id(root)]] == units
+
+
+def test_after_the_first_block_the_measured_bytes_size_the_next():
+    """With a budget that holds everything, the first block is one unit (nothing measured
+    yet) and the second every other; with a budget that holds about two units' leaf banks
+    at the measured bytes per template, no later block holds more than that."""
+    rng = np.random.default_rng(12)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    search = _search(root, 1 << 50)
+    search.run(inputs)
+    assert [len(b) for b in search._blocks[id(root)]] == [1, 5]
+    # a figure of 1 MB a template: blocks of at most 6 templates (two leaves) and 1 MB of
+    # inner series
+    budget = 6 * 1e6 + 1e6
+    search = _search(root, budget)
+    original = search_module._bank_nbytes
+    try:
+        search_module._bank_nbytes = lambda bank: int(1e6) * bank.n_templates
+        search.run(inputs)
+    finally:
+        search_module._bank_nbytes = original
+    blocks = search._blocks[id(root)]
+    assert len(blocks) > 2
+    for block in blocks[1:]:
+        leaves = sum(1 if isinstance(c, Leaf) else len(c.children) for c in block)
+        assert leaves <= 2
+
+
+def test_a_taps_loader_is_called_once_a_build_and_gives_the_array_form():
+    rng = np.random.default_rng(13)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    want, _ = _peaks(_search(root, None), inputs)
+    calls = {}
+    leaves = list(HierarchicalSearch([root], 1.0)._leaves_below(root))
+    for leaf in leaves:
+        def loader(taps=leaf.taps, name=leaf.node_id):
+            calls[name] = calls.get(name, 0) + 1
+            return taps
+        leaf.taps = loader
+        leaf.complex_taps = True
+    # without a budget: built once, kept for the next run
+    search = _search(root, None)
+    assert _peaks(search, inputs)[0] == want
+    assert _peaks(search, inputs)[0] == want
+    assert calls == {leaf.node_id: 1 for leaf in leaves}
+    # under a budget: built for its block in every run
+    calls.clear()
+    search = _search(root, FLOOR)
+    assert _peaks(search, inputs)[0] == want
+    assert _peaks(search, inputs)[0] == want
+    assert calls == {leaf.node_id: 2 for leaf in leaves}
+
+
+def test_a_taps_loader_and_a_memory_budget_refuse_bad_arguments_by_name():
+    rng = np.random.default_rng(14)
+    taps = _complex_taps(rng, (61, 91))
+    with pytest.raises(ValueError, match="complex_taps"):
+        Leaf(lambda: taps, (61, 91))
+    with pytest.raises(ValueError, match="complex_taps"):
+        Leaf(taps, (61, 91), complex_taps=False)
+    assert Leaf(taps, (61, 91), complex_taps=True).complex_taps
+    assert not Leaf(taps.real.copy(), (61, 91)).complex_taps
+    for bad, why in ((lambda: taps[:1], "2 rows"), (lambda: taps[0], "2 rows"),
+                     (lambda: list(taps), "2 rows"), (lambda: taps, "complex_taps=False")):
+        with pytest.raises(ValueError, match=why):
+            Leaf(bad, (61, 91), complex_taps=False if why.startswith("complex") else True
+                 ).read_taps()
+    root = Root(_spec(rng), BAND, children=[Leaf(taps, (61, 91))])
+    for budget in (0, -1, float("nan"), float("inf"), "1 GB", True):
+        with pytest.raises(ValueError, match="memory_budget"):
+            HierarchicalSearch([root], 2.0, memory_budget=budget)
+    assert HierarchicalSearch([root], 2.0, memory_budget=np.int64(1 << 30)).memory_budget == 2**30
+
+
+def test_a_budget_on_a_gpu_search_is_refused(monkeypatch):
+    """A GPU search keeps no chunk's root output for later blocks: a budget there is refused
+    by name, not run some other way."""
+    gpu = search_module._parse_device("cpu")
+    gpu = type(gpu)("gpu", 0, "a GPU", "vulkan")
+    monkeypatch.setattr(search_module, "_parse_device", lambda device: gpu)
+    rng = np.random.default_rng(15)
+    root = Root(_spec(rng), BAND, children=[Leaf(_complex_taps(rng, (61,)), (61,))])
+    with pytest.raises(ValueError, match="memory_budget runs on the CPU only"):
+        HierarchicalSearch([root], 2.0, memory_budget=1 << 30)
+    assert HierarchicalSearch([root], 2.0).memory_budget is None
+
+
+def test_without_a_budget_peaks_come_chunk_by_chunk_in_walk_order():
+    """The order on main: per chunk, the leaf directly below the root, then each middle's
+    leaf in row order (by tap count: 111, 131 | 171, 201 | 251)."""
+    rng = np.random.default_rng(16)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    _, order = _peaks(_search(root, None), inputs)
+    walk = ["direct"] + [("leaf", c) for c in (111, 131, 171, 201, 251)]
+    assert order == [(name, k) for k in range(3) for name in walk]
+
+
+def test_under_a_budget_peaks_come_block_by_block_in_walk_order():
+    """Block by block, each over every chunk, the leaves of each block in walk order."""
+    rng = np.random.default_rng(16)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    _, order = _peaks(_search(root, FLOOR), inputs)
+    blocks = [["direct"], [("leaf", 111), ("leaf", 131)], [("leaf", 171), ("leaf", 201)],
+              [("leaf", 251)]]
+    assert order == [(name, k) for block in blocks for k in range(3) for name in block]

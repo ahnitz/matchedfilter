@@ -289,6 +289,36 @@ Validate the supplied calibration against your template population. A coarse
 pass is most useful when it dismisses many pairs; dense survivors can make it
 slower than flat filtering.
 
+## Hierarchical searches and memory
+
+A `search.HierarchicalSearch` builds each leaf bank at its first use. By default it
+keeps every one for its whole life, so a later `run` (a low-latency caller's next
+blocks of data) starts filtering at once. The banks are most of what a search holds:
+on a real bank, one root with about a hundred middles held about 14 GiB.
+
+Where they do not all fit, give the search a budget in bytes:
+
+```python
+search = HierarchicalSearch([root], threshold=6.0, leaf_options=dict(binsize=2048),
+                            memory_budget=2 << 30)
+```
+
+Each root's direct children then run in consecutive blocks: a block's leaf banks are
+built, the block runs over every chunk of the input, and its banks are released before
+the next block's are built. The first block is the smallest possible (one child, or the
+two middles of a packed pair); the bytes its banks held per template size the later
+ones. A budget below one smallest block runs one such block at a time. The budget
+covers the live leaf banks and the block's inner series; the root's output for every
+chunk, which the run keeps for the later blocks, and the caller's own data are outside
+it. The peaks are those without a budget, bit for bit. `on_peaks` is called block by
+block, each block over every chunk, and `on_series` and `on_chunk` once per chunk (see
+`HierarchicalSearch.run` for the order).
+
+A leaf's taps may be a loader, so a caller need not hold every leaf's taps either:
+`Leaf(lambda: read_rows(group), counts, complex_taps=True)`. The search calls it when it
+builds the leaf's bank and keeps nothing it returns beyond what the bank holds. A budget
+is for CPU searches; a GPU search refuses one.
+
 ## Devices and supported sizes
 
 ```python

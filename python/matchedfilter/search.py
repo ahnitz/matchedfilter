@@ -30,11 +30,20 @@ __all__ = ["Root", "Inner", "Leaf", "BlockInput", "HierarchicalSearch", "SeriesC
 class Leaf:
     """A searched bank of FIR templates filtering its parent's output.
 
+    The taps may be given as a loader, a callable the search calls when it builds the
+    leaf's bank, so that a caller whose banks do not all fit in memory at once (a search
+    with a ``memory_budget``) need not hold every leaf's taps either. The search keeps no
+    reference to what the loader returns beyond what the bank holds, and calls it once for
+    each bank it builds: once without a budget, where the bank is kept; once per run under
+    a budget, where each bank is built for its block of middles and released after it.
+
     Parameters
     ----------
-    taps : ndarray
+    taps : ndarray or callable
         (T, max_taps) float32 or complex64 rows. Row t's centre tap, ``counts[t] // 2``, is
-        at lag 0, as :class:`TimeDomainFilterBank` takes them.
+        at lag 0, as :class:`TimeDomainFilterBank` takes them. Or a callable taking no
+        arguments that returns those rows; ``complex_taps`` must then say which type they
+        are.
     counts : array_like of int
         Taps used per row.
     lags : array_like of int, optional
@@ -42,14 +51,18 @@ class Leaf:
         envelope is evaluated there. Default None: 0.
     node_id : object, optional
         The caller's name for the group, handed back to hooks.
+    complex_taps : bool, optional
+        Whether the taps are complex64. Required when ``taps`` is a loader; with an array
+        it may be omitted (default None: read from the array) and must agree with it.
 
     Raises
     ------
     ValueError
-        If ``lags`` does not give one offset per template.
+        If ``lags`` does not give one offset per template, if ``taps`` is a loader and
+        ``complex_taps`` is not given, or if ``complex_taps`` contradicts the array.
     """
 
-    def __init__(self, taps, counts, lags=None, node_id=None):
+    def __init__(self, taps, counts, lags=None, node_id=None, complex_taps=None):
         self.taps = taps
         self.counts = np.asarray(counts, dtype=np.int64)
         self.lags = (np.zeros(len(self.counts), dtype=np.int64) if lags is None
@@ -57,6 +70,43 @@ class Leaf:
         if self.lags.shape != self.counts.shape:
             raise ValueError("lags must give one offset per template")
         self.node_id = node_id
+        if callable(taps):
+            if complex_taps is None:
+                raise ValueError("complex_taps must say whether a taps loader's rows are "
+                                 "complex64 (True) or float32 (False)")
+            self.complex_taps = bool(complex_taps)
+        else:
+            self.complex_taps = bool(np.iscomplexobj(taps))
+            if complex_taps is not None and bool(complex_taps) != self.complex_taps:
+                raise ValueError("complex_taps=%r contradicts the taps' type (%s)"
+                                 % (complex_taps, "complex" if self.complex_taps else "real"))
+
+    def read_taps(self):
+        """The leaf's tap rows: the array given, or what the loader returns now.
+
+        Returns
+        -------
+        ndarray
+            (T, max_taps) rows, T being the number of templates.
+
+        Raises
+        ------
+        ValueError
+            If a loader returns anything but a 2-D array of one row per template, of the
+            type ``complex_taps`` declared.
+        """
+        if not callable(self.taps):
+            return self.taps
+        taps = self.taps()
+        if not (isinstance(taps, np.ndarray) and taps.ndim == 2
+                and taps.shape[0] == len(self.counts)):
+            raise ValueError("a leaf's taps loader must return a 2-D array of %d rows (one "
+                             "per template); got %r" % (len(self.counts),
+                                                        getattr(taps, "shape", type(taps))))
+        if bool(np.iscomplexobj(taps)) != self.complex_taps:
+            raise ValueError("a leaf's taps loader returned %s rows, but complex_taps=%r"
+                             % (taps.dtype, self.complex_taps))
+        return taps
 
 
 class Inner:
@@ -370,6 +420,12 @@ class PeaksContext:
         return bank.filter_series(ser, windows=windows, binsize=binsize,
                                   threshold=threshold, template_index=template_index,
                                   profile=search._call_profile(self.root, channel))
+
+
+def _bank_nbytes(bank):
+    """The bytes a leaf bank holds (TimeDomainFilterBank.nbytes: its arrays and its C plans),
+    by which a search under a memory budget sizes its blocks of middles."""
+    return int(bank.nbytes)
 
 
 def _merge(spans):
@@ -686,19 +742,34 @@ class HierarchicalSearch:
     min_pad : int, optional
         The fewest guard samples any leaf's parent series holds past its windows, for
         example for chi-squared blocks (default 0).
+    memory_budget : int, optional
+        Bytes the search's live leaf banks and inner series may hold. Default None: no
+        budget; every leaf bank is built once, at its first use, and kept for the search's
+        life, so later runs (a low-latency caller's next blocks) start at once. With a
+        budget each root's direct children are searched in consecutive blocks (see
+        :meth:`run`): a block's leaf banks are built just before it runs over every chunk
+        and released after, before the next block's are built. The first block is the
+        smallest one possible -- one child, or the two middles of a packed pair -- and the
+        bytes its banks hold (``TimeDomainFilterBank.nbytes``) per template size the later
+        ones; no block is smaller than that, so a budget below it runs one smallest block at
+        a time rather than failing. The budget does not cover each chunk's root output,
+        which the run keeps for its later blocks (channels x chunks x the series' length in
+        float32), nor the caller's own data. The results are those without a budget, bit
+        for bit. CPU searches only.
 
     Raises
     ------
     ValueError
         For a threshold that is negative or not finite, an envelope floor below the
-        minimum, a ``threshold`` in ``leaf_options``, or a negative ``context`` or
-        ``min_pad``.
+        minimum, a ``threshold`` in ``leaf_options``, a negative ``context`` or
+        ``min_pad``, a ``memory_budget`` that is not a positive number of bytes, or a
+        ``memory_budget`` on a GPU search.
     """
 
     _MIN_ENVELOPE_FLOOR = 1e-3
 
     def __init__(self, roots, threshold, envelope_floor=1.0, leaf_options=None, context=0,
-                 min_pad=0):
+                 min_pad=0, memory_budget=None):
         self.roots = list(roots)
         self.threshold = float(threshold)
         if not (np.isfinite(self.threshold) and self.threshold >= 0.0):
@@ -723,8 +794,28 @@ class HierarchicalSearch:
         # ran (refilters: single-template and gated leaf steps) spent there
         self.timings = dict(root=0.0, inner=0.0, inner_compute=0.0, leaf=0.0, leaf_compute=0.0,
                             hooks=0.0, hooks_compute=0.0, setup=0.0)
+        # The device every leaf bank and inner batch runs on: the leaf option, MF_DEVICE's
+        # where None (device.parse), as a bank built with it reads it.
+        self._device = _parse_device(self.leaf_options.get("device"))
+        if memory_budget is not None:
+            try:
+                budget = float(memory_budget)
+            except (TypeError, ValueError):
+                budget = float("nan")
+            if isinstance(memory_budget, bool) or not (np.isfinite(budget) and budget > 0):
+                raise ValueError("memory_budget must be a positive number of bytes, or None "
+                                 "for no budget; got %r" % (memory_budget,))
+            memory_budget = budget
+            if self._device.kind != "cpu":
+                # A GPU search's root outputs are two device buffers per channel taken from
+                # the device's pool, alternating by chunk, and its root placement trial
+                # samples consecutive chunks: neither holds when every chunk's root output
+                # is kept for later blocks of middles.
+                raise ValueError("memory_budget runs on the CPU only; this search's leaves "
+                                 "run on %s" % (self._device,))
+        self.memory_budget = memory_budget
         # a GPU plan holds one calibration: there each profile has a leaf bank of its own
-        self._bank_per_profile = _parse_device(self.leaf_options.get("device")).kind == "gpu"
+        self._bank_per_profile = self._device.kind == "gpu"
         self._parent = {}
         self._kids = {}                  # node -> (inner children, leaf children)
         self._leaf_banks = {}
@@ -739,6 +830,7 @@ class HierarchicalSearch:
         self._root_placed = {}           # chunk -> where the current root's output was computed
         self._root_pooled = {}           # _root_outs keys taken from the device's pool -> pool
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
+        self._blocks = {}                # root -> its last run's blocks of children (a budget)
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
         self.root_counts = {}
         for root in self.roots:
@@ -816,9 +908,11 @@ class HierarchicalSearch:
             opts = dict(self.leaf_options)
             opts["threshold"] = self.threshold * self.envelope_floor
             # A leaf with real taps below a quadrature filter reads an analytic series.
-            if not np.iscomplexobj(leaf.taps) and not self._real_output(self._parent[id(leaf)]):
+            if not leaf.complex_taps and not self._real_output(self._parent[id(leaf)]):
                 opts.setdefault("analytic", True)
-            bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.taps, leaf.counts, **opts)
+            # (a leaf given a loader has its taps read here, for the bank alone to hold)
+            bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.read_taps(), leaf.counts,
+                                                                **opts)
             bank._life_calls = self._life_calls.get(key)
             self.timings["setup"] += time.perf_counter() - t0
         name = self._call_profile(root, channel)
@@ -857,7 +951,9 @@ class HierarchicalSearch:
     def pad(self, root):
         """The most samples any leaf's parent series holds past its windows, below a root.
 
-        This builds and calibrates every leaf bank below the root.
+        This builds and calibrates every leaf bank below the root. Under a memory budget
+        they are all held at once, outside the budget, until each one's block of a run
+        releases it.
 
         Parameters
         ----------
@@ -873,21 +969,20 @@ class HierarchicalSearch:
         return max([self.min_pad] + [self._leaf_block_length(root, lf)
                                      for lf in self._leaves_below(root)])
 
-    def _batches(self, node, length, root=None):
+    def _batches(self, node, length, below=None):
         """Build the inner batches of node's subtree for series of length samples (once).
-        On a GPU search their rows live in the leaf banks' device memory. root: the root
-        above node (default node itself), whose profile a leaf bank built here is given."""
-        root = node if root is None else root
+        On a GPU search their rows live in the leaf banks' device memory (the search's leaf
+        device). below: the inner children of node whose subtrees' batches are built too
+        (default None: every one)."""
         inner = self._kids[id(node)][0]
         if inner and id(node) not in self._inner:
             t0 = time.perf_counter()
-            bank = self.leaf_bank(root, next(self._leaves_below(node)))
-            dev = _parse_device(bank.device)
-            self._inner[id(node)] = _InnerBatch(inner, length, self._real_output(node),
-                                                device=dev if dev.kind == "gpu" else None)
+            self._inner[id(node)] = _InnerBatch(
+                inner, length, self._real_output(node),
+                device=self._device if self._device.kind == "gpu" else None)
             self.timings["setup"] += time.perf_counter() - t0
-        for c in inner:
-            self._batches(c, length, root)
+        for c in (inner if below is None else below):
+            self._batches(c, length)
 
     def _settle(self):
         """Wait for inner rows still being written on a device: a host reader follows."""
@@ -906,8 +1001,12 @@ class HierarchicalSearch:
         taken from the device's pool for the run (_gpuroot.DeviceRoot.take_output), so the
         search a caller builds for its next root writes the same ones, and whether the host
         or the device computes a root changes no buffer the middle stage reads. Elsewhere a
-        host array of the search's own."""
-        key = (id(root), channel, n, chunk % 2)
+        host array of the search's own.
+
+        Under a memory budget (a CPU search) every chunk has a host array of its own, kept
+        for the run's later blocks of middles (_run_blocks)."""
+        which = chunk if self.memory_budget is not None else chunk % 2
+        key = (id(root), channel, n, which)
         out = self._root_outs.get(key)
         if out is None:
             dev = self._device_root(root)
@@ -915,19 +1014,17 @@ class HierarchicalSearch:
                 pos = self._root_pos.setdefault(channel, len(self._root_pos))
                 out = dev.take_output(n, pos, chunk % 2)
                 self._root_pooled[key] = (dev, n, pos, chunk % 2)
-            else:
+            elif self._device.kind == "gpu":
                 bank = self.leaf_bank(root, next(self._leaves_below(root)))
-                on_gpu = _parse_device(bank.device).kind == "gpu"
-                out = (bank.empty_shared((n,), np.float32) if on_gpu
-                       else _page_aligned_empty((n,), np.float32))
+                out = bank.empty_shared((n,), np.float32)
+            else:
+                out = _page_aligned_empty((n,), np.float32)
             self._root_outs[key] = out
         return out
 
     def _device_root(self, root):
         """The root stage's device state (_gpuroot.DeviceRoot) on a GPU search, else None."""
-        bank = self.leaf_bank(root, next(self._leaves_below(root)))
-        dev = _parse_device(bank.device)
-        return _gpuroot.device_root(dev) if dev.kind == "gpu" else None
+        return _gpuroot.device_root(self._device) if self._device.kind == "gpu" else None
 
     def _give_root_outputs(self):
         """Return the pooled root buffers this run took (see _root_output), once nothing
@@ -993,6 +1090,25 @@ class HierarchicalSearch:
 
         A chunk in which no leaf has a window in any channel (``windows`` returned nothing
         for it) is not computed at all: none of the three hooks runs for it.
+
+        The order of the hooks. Roots are searched one after another, and within a chunk
+        every channel together (a hook may read or refilter any channel's series of the
+        chunk). Without a memory budget the work is chunk-major: for each chunk in turn,
+        ``on_series``, then ``on_peaks`` for each leaf in walk order (the leaves directly
+        below a node, then each inner child's subtree in turn, inner children in the order
+        their batch computes their rows), then ``on_chunk``. Under a memory budget it is
+        block-major: the root's direct children are taken in that walk order in consecutive
+        blocks, and for each block in turn every chunk in turn runs ``on_peaks`` for the
+        block's leaves in walk order. A chunk's ``on_series`` runs once, before the first
+        ``on_peaks`` of the chunk (at the first block with a leaf searched in it), and its
+        envelopes apply to every later block; a chunk's ``on_chunk`` runs once, after the
+        last block has searched the chunk. Each hook is called as often as without a budget
+        and with the same peaks; only the order of ``on_peaks`` across chunks differs, and
+        a root's series given to ``on_series`` stays valid for the whole run of the root.
+        An inner series is computed where the leaves of the block need it, so its support
+        (:meth:`PeaksContext.support`) holds what the leaf's own windows, widened by
+        ``context`` and its bank's longest block, need in each channel, but may be smaller
+        than without a budget, where every leaf's needs widen it.
         """
         # A GPU search's plans take their scratch from the device's arena while it runs
         # (_gpuhost.Arena, _gpuroot.device_arena); it keeps the arena between its runs, until
@@ -1033,6 +1149,10 @@ class HierarchicalSearch:
             for key, calls in self._life_calls.items():
                 if key in self._leaf_banks:
                     self._leaf_banks[key]._life_calls = calls
+            if self.memory_budget is not None:
+                self._run_blocks(root, leaves, inputs, channels, nchunks, windows, on_series,
+                                 on_peaks, on_chunk)
+                continue
             pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
                     for lf in leaves}
             ahead = None                        # (chunk, channels, held, support) computed early
@@ -1045,18 +1165,7 @@ class HierarchicalSearch:
                 if not active:
                     continue
                 tags = {c: inputs[c].tags[k] for c in active}
-                # leaf windows (searched) and the spans their parents must hold
-                win, need = {}, {}
-                for c in active:
-                    v0, v1 = inputs[c].valid[k]
-                    for lf in leaves:
-                        w = windows(lf, k, c, 0) if windows is not None else None
-                        w = [(v0, v1)] if w is None else _clip(_merge(w), v0, v1)
-                        win[(id(lf), c)] = w
-                        if w:
-                            wx = windows(lf, k, c, self.context) if windows is not None else None
-                            wx = [(v0, v1)] if wx is None else _clip(_merge(wx), v0, v1)
-                            need[(id(lf), c)] = wx
+                win, need = self._chunk_windows(leaves, inputs, k, active, windows)
                 if not any(win.values()):
                     continue
                 mark = self._root_mark(root) if trial is not None and started else None
@@ -1075,29 +1184,9 @@ class HierarchicalSearch:
                     envelopes = on_series(SeriesContext(
                         root, k, active, tags, {c: held[c][id(root)] for c in active})) or {}
                     self.timings["hooks"] += time.perf_counter() - t0
-                # A node any channel needs in this chunk is produced in every channel (where
-                # a channel's own windows are empty, its series is zero), so a hook can read
-                # it in another channel.
-                live = set()
-                for lf in leaves:
-                    if any(win[(id(lf), c)] for c in active):
-                        node = self._parent[id(lf)]
-                        while node is not root:
-                            live.add(id(node))
-                            node = self._parent[id(node)]
                 step = _Step(root, k, active, tags, held, support, need, win, envelopes, pads,
-                             live, on_peaks, [], [], {})
-                if self._chunks_as_table(root):
-                    # the chunk's shape: its windows, what its parents' series must hold,
-                    # and what every inner node's slots hold
-                    key = (id(root), len(held[active[0]][id(root)]), tuple(active),
-                           tuple(pads.values()), tuple(tuple(w) for w in win.values()),
-                           tuple((kn, tuple(w)) for kn, w in need.items()),
-                           tuple(b.support_key(c) for b in self._inner.values() for c in active))
-                    submitted = self._cpu_chunk(step, key)
-                else:
-                    self._walk(root, step)
-                    submitted = self._submit_leaves(step)
+                             self._live(root, leaves, win, active), on_peaks, [], [], {})
+                submitted = self._search_chunk(step)
                 # While the device searches this chunk's leaves, the next chunk's root outputs
                 # on the host (into the other of two buffers: this chunk's are still read).
                 nxt = [c for c in channels if k + 1 < len(inputs[c].spectra)]
@@ -1110,6 +1199,187 @@ class HierarchicalSearch:
                     self._root_sample(trial, root, mark, k, step)
             if trial is not None:
                 trial.end_run()                 # the run's two halves are one round
+
+    def _run_blocks(self, root, leaves, inputs, channels, nchunks, windows, on_series, on_peaks,
+                    on_chunk):
+        """Search root under the memory budget: its direct children in consecutive blocks,
+        each block's leaf banks built, run over every chunk and released before the next
+        block's are built (memory_budget; the hooks' order is run's).
+
+        A block is made of whole units, in walk order: each leaf directly below the root
+        alone, then each row of the root's inner batch (a packed pair of middles, or one
+        middle), so every row is computed once per chunk and channel, paired as without a
+        budget. The first block is one unit; after each block the bytes its leaf banks held
+        (TimeDomainFilterBank.nbytes) per template, over the blocks so far, price the next:
+        it takes units while their templates at that price, and the inner series their rows
+        and the batches below them take, stay within the budget, and at least one.
+
+        Each chunk's root output is computed once, at the first block that searches the
+        chunk, and kept (with its on_series envelopes) for the later blocks."""
+        # every chunk's windows, and the chunks in which a leaf searches
+        chunks = {}
+        for k in range(nchunks):
+            active = [c for c in channels if k < len(inputs[c].spectra)]
+            if active:
+                win, need = self._chunk_windows(leaves, inputs, k, active, windows)
+                if any(win.values()):
+                    chunks[k] = (active, win, need)
+        if not chunks:
+            return
+        first = min(chunks)
+        length = 2 * (len(inputs[chunks[first][0][0]].spectra[first]) - 1)
+        # the units blocks are made of, in walk order, with their leaves, their templates and
+        # an upper bound on their inner series: per channel a slot of the root's batch for
+        # the unit's row, and for each batch below a middle a slot per child and its lane
+        # buffer
+        self._batches(root, length, below=())
+        inner, direct = self._kids[id(root)]
+        units = [[lf] for lf in direct]
+        if inner:
+            batch = self._inner[id(root)]
+            by_row = {}
+            for pos in sorted(range(len(inner)), key=lambda p: batch.row_of[p]):
+                by_row.setdefault(batch.row_of[pos][0], []).append(inner[pos])
+            units.extend(by_row[row] for row in sorted(by_row))
+        unit_leaves = [[lf for child in unit
+                        for lf in ([child] if isinstance(child, Leaf) else self._leaves_below(child))]
+                       for unit in units]
+        unit_templates = [sum(len(lf.counts) for lf in ul) for ul in unit_leaves]
+        row_bytes = length * np.dtype(np.complex64).itemsize * len(channels)
+        unit_series = [row_bytes * ((1 if isinstance(unit[0], Inner) else 0)
+                                    + sum(len(self._kids[id(node)][0]) + 1
+                                          for child in unit if isinstance(child, Inner)
+                                          for node in self._inner_below(child)))
+                       for unit in units]
+        root_outs, envelopes = {}, {}       # chunk -> per channel, the root's output; envelopes
+        held_bytes = held_templates = 0     # what the blocks so far held, for the next's size
+        self._blocks[id(root)] = blocks = []
+        start = 0
+        while start < len(units):
+            # the block: one unit, or as many as the budget holds at the measured bytes
+            stop = start + 1
+            if held_templates:
+                per_template = held_bytes / held_templates
+                predicted = per_template * unit_templates[start] + unit_series[start]
+                while stop < len(units):
+                    more = per_template * unit_templates[stop] + unit_series[stop]
+                    if predicted + more > self.memory_budget:
+                        break
+                    predicted += more
+                    stop += 1
+            block = [child for unit in units[start:stop] for child in unit]
+            block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
+            blocks.append(block)
+            last = stop == len(units)
+            # the block's inner batches and leaf banks (every profile), and their pads
+            self._batches(root, length, below=[c for c in block if isinstance(c, Inner)])
+            pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
+                    for lf in block_leaves}
+            for k, (active, all_win, all_need) in chunks.items():
+                tags = {c: inputs[c].tags[k] for c in active}
+                win = {key: w for key, w in all_win.items() if key[0] in pads}
+                if any(win.values()):
+                    # the chunk's root output and on_series, at the first block that searches it
+                    if k not in root_outs:
+                        held, _ = self._roots(root, inputs, k, active)
+                        root_outs[k] = {c: held[c][id(root)] for c in active}
+                        envelopes[k] = {}
+                        if on_series is not None:
+                            t0 = time.perf_counter()
+                            envelopes[k] = on_series(SeriesContext(
+                                root, k, active, tags, dict(root_outs[k]))) or {}
+                            self.timings["hooks"] += time.perf_counter() - t0
+                    need = {key: w for key, w in all_need.items() if key[0] in pads}
+                    held = {c: {id(root): root_outs[k][c]} for c in active}
+                    support = {c: {id(root): [(0, len(root_outs[k][c]))]} for c in active}
+                    step = _Step(root, k, active, tags, held, support, need, win, envelopes[k],
+                                 pads, self._live(root, block_leaves, win, active), on_peaks,
+                                 [], [], {})
+                    self._finish_leaves(step, self._search_chunk(step))
+                    step = held = None
+                if last and on_chunk is not None:
+                    on_chunk(ChunkContext(k, active, tags))
+            # what the block's banks held, then release them, the batches below its middles
+            # and the chunk plans that name either
+            released = [key for key in self._leaf_banks
+                        if (key[0] if isinstance(key, tuple) else key) in pads]
+            held_bytes += sum(_bank_nbytes(self._leaf_banks[key]) for key in released)
+            held_templates += sum(unit_templates[start:stop])
+            for key in released:
+                del self._leaf_banks[key]
+            for key in [key for key in self._ready_banks if key[0] in pads]:
+                del self._ready_banks[key]
+            for child in block:
+                if isinstance(child, Inner):
+                    for node in self._inner_below(child):
+                        del self._inner[id(node)]
+            self._chunk_plans.clear()
+            # A walked chunk's steps (correlate_and_filter_many) are compiled and kept by the
+            # first correlation bank of the chunk, the root's batch's, which outlives the
+            # block: they hold the block's leaf plans (_steps._Steps.plans), which would stay
+            # alive, with all they allocated, until eight later compilations evicted them.
+            if id(root) in self._inner:
+                self._inner[id(root)].bank.__dict__.pop("_compiled_steps", None)
+            start = stop
+        # The root's outputs and its batch's slots go with the root, and any leaf bank a hook
+        # had built outside its block.
+        below = {id(lf) for lf in leaves}
+        for key in [key for key in self._leaf_banks
+                    if (key[0] if isinstance(key, tuple) else key) in below]:
+            del self._leaf_banks[key]
+        for key in [key for key in self._ready_banks if key[0] in below]:
+            del self._ready_banks[key]
+        for key in [key for key in self._root_outs if key[0] == id(root)]:
+            del self._root_outs[key]
+        if id(root) in self._inner:
+            self._inner[id(root)]._chan.clear()
+        self._chunk_plans.clear()
+
+    def _chunk_windows(self, leaves, inputs, k, active, windows):
+        """Chunk k's leaf windows (searched) and the spans their parents must hold, per
+        (leaf id, channel): (win, need)."""
+        win, need = {}, {}
+        for c in active:
+            v0, v1 = inputs[c].valid[k]
+            for lf in leaves:
+                w = windows(lf, k, c, 0) if windows is not None else None
+                w = [(v0, v1)] if w is None else _clip(_merge(w), v0, v1)
+                win[(id(lf), c)] = w
+                if w:
+                    wx = windows(lf, k, c, self.context) if windows is not None else None
+                    wx = [(v0, v1)] if wx is None else _clip(_merge(wx), v0, v1)
+                    need[(id(lf), c)] = wx
+        return win, need
+
+    def _live(self, root, leaves, win, active):
+        """The inner nodes below root a chunk produces: every ancestor of a leaf (of these)
+        with a window in some channel. A node any channel needs is produced in every channel
+        (where a channel's own windows are empty, its series is zero), so a hook can read it
+        in another channel."""
+        live = set()
+        for lf in leaves:
+            if any(win[(id(lf), c)] for c in active):
+                node = self._parent[id(lf)]
+                while node is not root:
+                    live.add(id(node))
+                    node = self._parent[id(node)]
+        return live
+
+    def _search_chunk(self, step):
+        """Start a chunk's inner correlations and leaf searches: on the CPU as the steps of one
+        table (_cpu_chunk) where the root's chunks run so, else as the walk makes them
+        (_walk, _submit_leaves). Returns what _submit_leaves returns."""
+        root, active, held = step.root, step.active, step.held
+        if self._chunks_as_table(root):
+            # the chunk's shape: its windows, what its parents' series must hold, and what
+            # every inner node's slots hold
+            key = (id(root), len(held[active[0]][id(root)]), tuple(active),
+                   tuple(step.pads.values()), tuple(tuple(w) for w in step.win.values()),
+                   tuple((kn, tuple(w)) for kn, w in step.need.items()),
+                   tuple(b.support_key(c) for b in self._inner.values() for c in active))
+            return self._cpu_chunk(step, key)
+        self._walk(root, step)
+        return self._submit_leaves(step)
 
     def _walk(self, node, step, defer=False):
         """Queue node's leaves for the chunk's leaf search, then produce its live inner
@@ -1258,8 +1528,10 @@ class HierarchicalSearch:
     def _leaf_jobs(self, step):
         """The chunk's leaf searches as filter_series jobs: (the leaves searched, in walk
         order; per (leaf, channel) with windows a (bank, series, kwargs) job; (leaf id,
-        channel) -> the job's position)."""
-        leaves = [lf for lf in step.pending if any(step.win[(id(lf), c)] for c in step.active)]
+        channel) -> the job's position). A leaf the step gives no windows (under a memory
+        budget, a leaf directly below the root outside the step's block) is not searched."""
+        leaves = [lf for lf in step.pending
+                  if any(step.win.get((id(lf), c)) for c in step.active)]
         jobs, where = [], {}
         for lf in leaves:
             for c in step.active:
@@ -1280,11 +1552,9 @@ class HierarchicalSearch:
         calls, through filter_series_many)."""
         ok = self._chunk_roots.get(id(root))
         if ok is None:
-            # (a leaf bank's device is the search's leaf option, MF_DEVICE's where None)
-            ok = self._chunk_roots[id(root)] = (
-                _parse_device(self.leaf_options.get("device")).kind == "cpu"
-                and all(self._inner[id(node)]._alloc is None
-                        for node in self._inner_below(root)))
+            # (a leaf bank's device is the search's leaf option, MF_DEVICE's where None, and
+            # the inner batches' rows are on the host there)
+            ok = self._chunk_roots[id(root)] = self._device.kind == "cpu"
         if not playing():
             # A bank of the round that decided its trial takes the winner at its next call,
             # which a leaf with no window left never makes: take it here, before the chunk,

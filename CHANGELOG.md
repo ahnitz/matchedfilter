@@ -6,6 +6,20 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Added
 
+- `HierarchicalSearch(memory_budget=bytes)` runs a CPU search within a memory budget: each
+  root's direct children run in consecutive blocks (packed pairs of middles kept whole),
+  each block's leaf banks built just before it runs over every chunk and released after,
+  with nothing left for the garbage collector. Blocks are sized from the bytes the first
+  block's banks held (`TimeDomainFilterBank.nbytes`); a budget below one smallest block
+  runs one at a time. Each chunk's root output is computed once and kept for the run; each
+  middle is correlated once per chunk and channel, paired as without a budget, and the
+  peaks are those without a budget, bit for bit. `on_series` and `on_chunk` run once per
+  chunk; `on_peaks` comes block by block. Without a budget (the default) nothing changes:
+  every bank is built once and kept, as low-latency callers want. A GPU search refuses a
+  budget.
+- `Leaf` takes a loader in place of its taps array (a callable returning the rows, with
+  `complex_taps` saying their type), called when the search builds the leaf's bank.
+
 - `tools/golden.py` records every result the library hands a caller on fixed inputs (the
   capture tops, a search with follow-ups, one with split windows and one with an injection
   job's windows, and the low-level entry points), in the order it hands them, from a seeded
