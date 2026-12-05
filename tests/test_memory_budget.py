@@ -319,6 +319,30 @@ def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree
     assert rows and set(rows.values()) == {3}
 
 
+@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles(tree):
+    """The middles' correlation bank keeps the block spectra of each chunk's root output from
+    the first block that correlates it: later blocks add none (they read the kept ones), and
+    the run releases them."""
+    rng = np.random.default_rng(17)
+    root = tree(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    search = _search(root, FLOOR)
+    kept = []
+
+    def on_peaks(ctx):
+        kept.append((len(search._blocks[id(root)]),
+                     search._inner[id(root)].bank.kept_series_bytes))
+    search.run(inputs, on_peaks=on_peaks)
+    nblocks = len(search._blocks[id(root)])
+    assert nblocks > 1
+    # the first block with middles (at two levels the leaf below the root comes first)
+    start = min(i for i, b in kept if b > 0)
+    first = max(b for i, b in kept if i == start)
+    assert all(b == first for i, b in kept if i > start) and start < nblocks
+    assert search._inner[id(root)].bank.kept_series_bytes == 0
+
+
 def _units(root):
     """The root's children as blocks must keep them: each leaf alone, each packed pair
     together."""

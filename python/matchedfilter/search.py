@@ -752,10 +752,14 @@ class HierarchicalSearch:
         smallest one possible -- one child, or the two middles of a packed pair -- and the
         bytes its banks hold (``TimeDomainFilterBank.nbytes``) per template size the later
         ones; no block is smaller than that, so a budget below it runs one smallest block at
-        a time rather than failing. The budget does not cover each chunk's root output,
-        which the run keeps for its later blocks (channels x chunks x the series' length in
-        float32), nor the caller's own data. The results are those without a budget, bit
-        for bit. CPU searches only.
+        a time rather than failing. The budget does not cover what the run keeps for its
+        later blocks, so that nothing is computed twice: each chunk's root output (channels
+        x chunks x N samples x 4 bytes) and the block spectra the middles' correlation bank
+        keeps of it (TimeDomainFilterBank.keep_series: per channel and chunk, for each
+        block-size group of the middles, the blocks of length n the series' searched span
+        covers x 8n bytes, about 8 N n / (n - taps + 1) bytes, two to four times the root
+        output for each group). Nor does it cover the caller's own data. The results are
+        those without a budget, bit for bit. CPU searches only.
 
     Raises
     ------
@@ -1283,6 +1287,12 @@ class HierarchicalSearch:
                     if k not in root_outs:
                         held, _ = self._roots(root, inputs, k, active)
                         root_outs[k] = {c: held[c][id(root)] for c in active}
+                        # Each block correlates the root's output over its own middles: the
+                        # middle bank keeps the output's block spectra, so that they are
+                        # transformed once per chunk and channel, as without a budget.
+                        if inner:
+                            for c in active:
+                                self._inner[id(root)].bank.keep_series(root_outs[k][c])
                         envelopes[k] = {}
                         if on_series is not None:
                             t0 = time.perf_counter()
@@ -1326,6 +1336,7 @@ class HierarchicalSearch:
         for key in [key for key in self._root_outs if key[0] == id(root)]:
             del self._root_outs[key]
         if id(root) in self._inner:
+            self._inner[id(root)].bank.release_series()
             self._inner[id(root)]._chan.clear()
         self._chunk_plans.clear()
 

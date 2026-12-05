@@ -308,9 +308,10 @@ built, the block runs over every chunk of the input, and its banks are released 
 the next block's are built. The first block is the smallest possible (one child, or the
 two middles of a packed pair); the bytes its banks held per template size the later
 ones. A budget below one smallest block runs one such block at a time. The budget
-covers the live leaf banks and the block's inner series; the root's output for every
-chunk, which the run keeps for the later blocks, and the caller's own data are outside
-it. The peaks are those without a budget, bit for bit. `on_peaks` is called block by
+covers the live leaf banks and the block's inner series. Outside it are the caller's own
+data and what the run keeps so that nothing is computed twice: the root's output for every
+chunk, and the block spectra of it that the middles' correlations read (two to four times
+the root output's size for each block-size group of the middles). The peaks are those without a budget, bit for bit. `on_peaks` is called block by
 block, each block over every chunk, and `on_series` and `on_chunk` once per chunk (see
 `HierarchicalSearch.run` for the order).
 

@@ -367,7 +367,9 @@ static PyObject *bind_run_series(filter_view f,PyObject *args,int dif){
 
 /* ---------------- matched filter ---------------- */
 typedef struct { PyObject_HEAD ap_mf_plan *p; Py_ssize_t n; int nd,nt; ap_peak *peaks; Py_ssize_t peak_capacity;
-                 int busy; /* a method is running (GUARDED) */ } MFObject;
+                 int busy; /* a method is running (GUARDED) */
+                 PyObject *kept; /* list of the series whose block spectra the plan keeps
+                                    (keep_series), held so their memory stays theirs */ } MFObject;
 
 /* One filter object per thread. Methods release the GIL while the kernels run, and a
    plan's buffers are not safe for two calls at once: a second thread calling into the
@@ -393,6 +395,7 @@ static int MF_init(MFObject *self,PyObject *args,PyObject *kw){
 }
 static void MF_dealloc(MFObject *self){
   if(self->p) ap_mf_destroy(self->p);
+  Py_XDECREF(self->kept);
   PyMem_Free(self->peaks);
   Py_TYPE(self)->tp_free((PyObject*)self);
 }
@@ -518,6 +521,39 @@ static PyObject *MF_correlate_series_continuous(MFObject *self,PyObject *args){
 }
 /* correlate_series_continuous_real(series float32, starts, lo, hi, t0, nt, out complex64):
    correlate_series_continuous of a real series, at half-size block transforms. */
+/* keep_series(series): keep the block spectra correlations of this series compute, for every
+   later correlation of it, until release_series(). series is a 1-D C-contiguous float32 (a
+   real series) or complex64 array, which the plan holds a reference to and which must not
+   be written meanwhile. */
+static PyObject *MF_keep_series(MFObject *self,PyObject *arg){
+  Py_buffer b;
+  if(PyObject_GetBuffer(arg,&b,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)) return NULL;
+  const int real=b.format && strcmp(b.format,"f")==0;
+  const int cplx=b.format && strcmp(b.format,"Zf")==0;
+  if(b.ndim!=1 || !(real||cplx) || b.len==0){
+    PyBuffer_Release(&b);
+    PyErr_SetString(PyExc_ValueError,"keep_series: a non-empty 1-D float32 or complex64 series");
+    return NULL;
+  }
+  if(!self->kept && !(self->kept=PyList_New(0))){ PyBuffer_Release(&b); return NULL; }
+  const int r=ap_mf_keep_series(self->p,(const float*)b.buf,(size_t)b.len/(real?4:8),real);
+  PyBuffer_Release(&b);
+  if(r){ PyErr_NoMemory(); return NULL; }
+  if(PyList_Append(self->kept,arg)) return NULL;
+  Py_RETURN_NONE;
+}
+/* release_series(): forget every kept series and free their spectra. */
+static PyObject *MF_release_series(MFObject *self,PyObject *unused){
+  (void)unused;
+  ap_mf_release_series(self->p);
+  Py_CLEAR(self->kept);
+  Py_RETURN_NONE;
+}
+/* kept_bytes() -> the bytes the kept spectra hold. */
+static PyObject *MF_kept_bytes(MFObject *self,PyObject *unused){
+  (void)unused;
+  return PyLong_FromSize_t(ap_mf_kept_bytes(self->p));
+}
 static PyObject *MF_correlate_series_continuous_real(MFObject *self,PyObject *args){
   Py_buffer ser,starts,out,bnd={0};
   Py_ssize_t lo,hi;
@@ -564,6 +600,12 @@ static PyObject *MF_nbins(MFObject *self,PyObject *args){
 }
 GUARDED(MFObject,MF_set_data)
 GUARDED(MFObject,MF_correlate_series_continuous_real)
+static PyObject *MF_keep_series_g(MFObject *self,PyObject *arg){
+  if(self->busy){ PyErr_SetString(PyExc_RuntimeError,"matchedfilter: filter in use by another "
+                                  "thread; use one filter per thread"); return NULL; }
+  return MF_keep_series(self,arg);
+}
+GUARDED(MFObject,MF_release_series)
 GUARDED(MFObject,MF_set_template)
 GUARDED(MFObject,MF_set_data_batch)
 GUARDED(MFObject,MF_set_template_batch)
@@ -592,6 +634,9 @@ static PyMethodDef MF_methods[]={
   {"nbins",(PyCFunction)MF_nbins_g,METH_VARARGS,"nbins(binsize, start, end)"},
   {"q15_screen",(PyCFunction)MF_q15_screen_g,METH_VARARGS,"q15_screen(d0,nd,t0,nt,thr,start,end,pass,stat) -> passed"},
   {"q15_lanes",(PyCFunction)MF_q15_lanes_g,METH_NOARGS,"q15_lanes() -> pairs per Q15 screen call, 0 if none"},
+  {"keep_series",(PyCFunction)MF_keep_series_g,METH_O,"keep_series(series): keep its block spectra for later correlations"},
+  {"release_series",(PyCFunction)MF_release_series_g,METH_NOARGS,"release_series(): free the kept spectra"},
+  {"kept_bytes",(PyCFunction)MF_kept_bytes,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
   {NULL}
 };
 BUSY_GETTER(MFObject)

@@ -2872,6 +2872,46 @@ class TimeDomainFilterBank:
             raise ValueError("series must be a 1D array")
         return ser
 
+    def keep_series(self, series):
+        """Keep the block spectra this bank's correlations compute of a series, for every later
+        correlation of it, until :meth:`release_series`.
+
+        A caller that correlates one series in several calls over different templates (a
+        search under a memory budget correlates its root output once per block of middles)
+        then transforms each of the series' blocks once, as a single call over every template
+        does. The results are the same either way. Each kept block holds 8 bytes per sample of
+        its group's block length (block length x 8 bytes per block the calls touched, per
+        group). Only CPU correlation plans keep spectra.
+
+        Parameters
+        ----------
+        series : ndarray
+            The array the correlation calls are given: 1-D, C-contiguous, float32 or
+            complex64. The bank holds a reference to it, and the caller does not write to it
+            until the bank releases it.
+        """
+        if not (isinstance(series, np.ndarray) and series.ndim == 1
+                and series.dtype in (np.float32, np.complex64) and series.flags.c_contiguous):
+            raise ValueError("keep_series takes a 1-D C-contiguous float32 or complex64 array")
+        for g in self._groups:
+            mf = getattr(g.get_correlation_plan(), "_mf", None)
+            if mf is not None:
+                mf.keep_series(series)
+
+    def release_series(self):
+        """Free the block spectra kept by :meth:`keep_series` and forget its series."""
+        for g in self._groups:
+            mf = getattr(g.__dict__.get("_corr_plan"), "_mf", None)
+            if mf is not None:
+                mf.release_series()
+
+    @property
+    def kept_series_bytes(self) -> int:
+        """The bytes the spectra kept by :meth:`keep_series` hold."""
+        return sum(int(mf.kept_bytes()) for mf in (
+            getattr(g.__dict__.get("_corr_plan"), "_mf", None) for g in self._groups)
+            if mf is not None)
+
     def correlate_series_channels(self, series, windows, out, out_support, templates=None,
                                   wait=True):
         """correlate_series(series[i], windows=windows[i], out=out[i],

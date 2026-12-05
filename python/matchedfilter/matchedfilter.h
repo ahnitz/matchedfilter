@@ -100,6 +100,15 @@ int ap_mf_correlate_series_continuous_real(ap_mf_plan *p, const float *series,
                                            int t0, int nt, float *out,
                                            const size_t *bounds);
 
+/* Keep the block spectra correlations compute of a series (pointer, length, kind: real for a
+   float32 series) on plan p for every later correlation of it, until ap_mf_release_series;
+   the caller does not write the series meanwhile. 0, or -1 when out of memory. */
+int ap_mf_keep_series(ap_mf_plan *p, const float *series, size_t nseries, int real);
+/* Forget every kept series and free their spectra. */
+void ap_mf_release_series(ap_mf_plan *p);
+/* The bytes the kept spectra hold: 2n floats per kept block. */
+size_t ap_mf_kept_bytes(const ap_mf_plan *p);
+
 /* Run a pooled list of (data, template) pairs.
    dsel[0..npairs) are data block indices relative to d0.
    tsel[0..npairs) are template indices relative to t0.

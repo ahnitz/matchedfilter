@@ -17,6 +17,16 @@ Alpha releases may change the API. Pin a version for reproducible work.
   chunk; `on_peaks` comes block by block. Without a budget (the default) nothing changes:
   every bank is built once and kept, as low-latency callers want. A GPU search refuses a
   budget.
+- `TimeDomainFilterBank.keep_series(series)` keeps the block spectra the bank's CPU
+  correlations compute of a series for every later correlation of it, until
+  `release_series()` (`kept_series_bytes` counts them): one series correlated in several
+  calls over different templates has each block transformed once. A search under a memory
+  budget keeps each chunk's root output this way for its blocks of middles, which
+  transformed it again in every block (about twice the middle stage's time at one pair a
+  block on the real slice).
+- A batch's compiled steps are kept by its first leaf bank, not by its first correlation
+  bank: they hold the leaf plans, and a correlation bank that outlived its leaves kept the
+  dead banks' plans until eight later compilations evicted them.
 - `Leaf` takes a loader in place of its taps array (a callable returning the rows, with
   `complex_taps` saying their type), called when the search builds the leaf's bank.
 

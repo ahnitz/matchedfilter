@@ -30,6 +30,18 @@ static void mulspec(const float *ar,const float *ai,const float *br,const float 
   }
 }
 
+/* A series whose block spectra a correlation plan keeps (ap_mf_keep_series): the spectra of
+   the blocks its correlations have transformed so far, by block start (ascending), each the
+   split pair (dr, di) of n floats the cached correlation reads. */
+typedef struct {
+  const float *series;
+  size_t nseries;
+  int real;                   /* a float32 series, transformed at half size */
+  int nblk, cap;
+  size_t *starts;             /* [nblk] ascending */
+  float **spec;               /* [nblk] 2n floats: dr, then di */
+} mf_kept_series;
+
 struct ap_mf_plan {
   size_t n;
   int nd, nt;
@@ -106,6 +118,11 @@ struct ap_mf_plan {
   void *qscr;                 /* kernel scratch */
   int16_t *qdm, *qtm;         /* [nd][2*n+32], [nt][2*n+32] contiguous padded rows for gather */
   unsigned char *qdmok, *qtmok;
+  /* Series whose block spectra the correlation keeps across calls (ap_mf_keep_series), so
+     that calls over other templates of the same series do not transform its blocks again;
+     none unless a caller asks. */
+  mf_kept_series *kept;
+  int nkept, kept_cap;
 };
 
 /* Set the rows' bin phases for the calls that follow ([nd], or NULL): for a plan another
@@ -219,6 +236,7 @@ ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl){
 
 void ap_mf_destroy(ap_mf_plan *p){
   if(!p) return;
+  ap_mf_release_series(p);
   if(p->fft) ap_destroy(p->fft);
   ap_mf_destroy(p->pair_alt);
   free(p->alt_dready); free(p->alt_tready);
@@ -1133,6 +1151,73 @@ static uint64_t corr_quick_sig(const float *series, size_t nseries, int real_ser
   return h;
 }
 
+/* Keep the block spectra of a series that correlations on plan p compute, from the next call
+   on, for every later call on the same series (the same pointer, length and kind) until
+   ap_mf_release_series: a caller that correlates one series in several calls over different
+   templates -- a search under a memory budget, one call per block of middles -- transforms
+   each of its blocks once. The caller guarantees the series is not written meanwhile. Each
+   kept block holds 2n floats. 0, or -1 when out of memory. */
+int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real){
+  if(!p||!series) return -1;
+  for(int i=0;i<p->nkept;i++)
+    if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real)
+      return 0;
+  if(p->nkept==p->kept_cap){
+    const int cap=p->kept_cap ? 2*p->kept_cap : 8;
+    mf_kept_series *k=realloc(p->kept,(size_t)cap*sizeof(*k));
+    if(!k) return -1;
+    p->kept=k; p->kept_cap=cap;
+  }
+  p->kept[p->nkept++]=(mf_kept_series){series,nseries,!!real,0,0,NULL,NULL};
+  return 0;
+}
+
+/* Forget every kept series and free their spectra. */
+void ap_mf_release_series(ap_mf_plan *p){
+  if(!p) return;
+  for(int i=0;i<p->nkept;i++){
+    for(int b=0;b<p->kept[i].nblk;b++) free(p->kept[i].spec[b]);
+    free(p->kept[i].spec); free(p->kept[i].starts);
+  }
+  free(p->kept);
+  p->kept=NULL; p->nkept=p->kept_cap=0;
+}
+
+/* The bytes the kept spectra hold. */
+size_t ap_mf_kept_bytes(const ap_mf_plan *p){
+  size_t total=0;
+  if(!p) return 0;
+  for(int i=0;i<p->nkept;i++) total+=(size_t)p->kept[i].nblk*2*p->n*sizeof(float);
+  return total;
+}
+
+/* The kept spectrum of block start in k, or NULL. */
+static float *kept_block(const mf_kept_series *k,size_t start){
+  int a=0,b=k->nblk;
+  while(a<b){
+    const int m=(a+b)/2;
+    if(k->starts[m]<start) a=m+1; else b=m;
+  }
+  return a<k->nblk && k->starts[a]==start ? k->spec[a] : NULL;
+}
+
+/* Add block start's spectrum (2n floats, owned from here on) to k, keeping starts ascending. */
+static int kept_add(mf_kept_series *k,size_t start,float *spec){
+  if(k->nblk==k->cap){
+    const int cap=k->cap ? 2*k->cap : 64;
+    size_t *ns=realloc(k->starts,(size_t)cap*sizeof(*ns));
+    if(!ns) return -1;
+    k->starts=ns;
+    float **sp=realloc(k->spec,(size_t)cap*sizeof(*sp));
+    if(!sp) return -1;
+    k->spec=sp; k->cap=cap;
+  }
+  int a=k->nblk;
+  while(a>0 && k->starts[a-1]>start){ k->starts[a]=k->starts[a-1]; k->spec[a]=k->spec[a-1]; a--; }
+  k->starts[a]=start; k->spec[a]=spec; k->nblk++;
+  return 0;
+}
+
 int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                       size_t nseries,const size_t *starts,
                                       int nblocks,size_t lo,size_t hi,
@@ -1163,8 +1248,16 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
   ap_plan *fb=ensure_fwd_batch(p,p->real_series);
   const int W_fb=fb?ap_plan_lanes(fb):0;
   const int use_fb=fb && W_fb>p->nd;
-  if((W || p->gmajor) && nt < p->nt && nblocks >= 1
-     && (size_t)nblocks * (2 * n * sizeof(float)) <= cache_lim){
+  /* a series whose block spectra the plan keeps (ap_mf_keep_series): its kept blocks are read,
+     the others transformed and kept, whatever the templates and the size */
+  mf_kept_series *kept = NULL;
+  if((W || p->gmajor) && nblocks >= 1)
+    for(int i = 0; i < p->nkept && !kept; i++)
+      if(p->kept[i].series == series && p->kept[i].nseries == nseries
+         && p->kept[i].real == p->real_series)
+        kept = &p->kept[i];
+  if(kept || ((W || p->gmajor) && nt < p->nt && nblocks >= 1
+     && (size_t)nblocks * (2 * n * sizeof(float)) <= cache_lim)){
     const size_t spec_bytes = 2 * n * sizeof(float);
     const size_t l2 = l2_bytes();
     const size_t l2_fit = (l2 * 7) / 8;
@@ -1179,6 +1272,11 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
     const uint64_t qsig = corr_quick_sig(series, nseries, p->real_series, s_first, s_last, n);
     int slot = -1, hit = 0;
     float *cdr = NULL, *cdi = NULL;
+    /* each block's spectrum: in the transient cache's rows, or kept */
+    const float **bdr = malloc(2 * (size_t)nblocks * sizeof(*bdr));
+    if(!bdr) return -1;
+    const float **bdi = bdr + nblocks;
+    if(!kept){
     pthread_mutex_lock(&corr_fwd_mu);
     if(t0 > 0){
       for(int i = 0; i < 16; i++){
@@ -1230,9 +1328,53 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
       }
     }
     pthread_mutex_unlock(&corr_fwd_mu);
-    if(slot >= 0 && cdr && cdi){
+    }
+    if(kept || (slot >= 0 && cdr && cdi)){
       int err = 0;
-      if(!hit){
+      if(kept){
+        /* transform the blocks not kept yet, as the transient cache does, and keep them */
+        size_t *miss = malloc((size_t)nblocks * sizeof(*miss));
+        int nmiss = 0;
+        if(!miss) err = -1;
+        for(int b = 0; b < nblocks && !err; b++)
+          if(starts[b] < nseries && !kept_block(kept, starts[b])
+             && (nmiss == 0 || miss[nmiss - 1] != starts[b]))
+            miss[nmiss++] = starts[b];
+        const int step = use_fb ? W_fb : 1;
+        for(int j = 0; j < nmiss && !err; j += step){
+          const int g = nmiss - j < step ? nmiss - j : step;
+          if(use_fb && forward_series_batch(p, fb, series, nseries, miss + j, g) < 0){
+            err = -1; break;
+          }
+          for(int d = 0; d < g && !err; d++){
+            float *spec = ap_alloc64(spec_bytes);
+            if(!spec){ err = -1; break; }
+            float *dr_b = spec, *di_b = spec + n;
+            const size_t start = miss[j + d];
+            size_t have = nseries - start; if(have > n) have = n;
+            if(use_fb){
+              ap_split_store_on(p->fft, p->bspec + (size_t)d * 2 * n, dr_b, di_b, n, 0, gm_n1,
+                                p->n2, p->w);
+            }else if(p->real_series){
+              ap_fft_forward_scaled(p->half_fft, series + start, have, 1, inv, p->sfwd);
+              ap_real_split_on(p->fft, p->sfwd, p->rtw, n, p->sspec);
+              ap_split_store_on(p->fft, p->sspec, dr_b, di_b, n, 0, gm_n1, p->n2, p->w);
+            }else if(p->gmajor){
+              ap_fft_forward_scaled_gm(p->fft, series + 2 * start, 2 * have, 1, inv,
+                                       dr_b, di_b, p->scratch);
+            }else{
+              ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->scratch);
+              ap_split_store_on(p->fft, p->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
+            }
+            if(kept_add(kept, start, spec)){ free(spec); err = -1; }
+          }
+        }
+        free(miss);
+        for(int b = 0; b < nblocks; b++){
+          const float *sp = starts[b] < nseries ? kept_block(kept, starts[b]) : NULL;
+          bdr[b] = sp; bdi[b] = sp ? sp + n : NULL;
+        }
+      }else if(!hit){
         if(use_fb){
           for(int b0 = 0; b0 < nblocks; b0 += W_fb){
             const int g = nblocks - b0 < W_fb ? nblocks - b0 : W_fb;
@@ -1273,6 +1415,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         }
         pthread_mutex_unlock(&corr_fwd_mu);
       }
+      if(!kept)
+        for(int b = 0; b < nblocks; b++){
+          bdr[b] = cdr + (size_t)b * n; bdi[b] = cdi + (size_t)b * n;
+        }
       if(!err){
         /* Tile blocks in the cached-forward loop whenever templates outgrow L2 or
            a single pair's working set overflows L2, reusing each template in L2. */
@@ -1303,7 +1449,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                 const size_t blo = bounds ? bounds[2 * b] : lo, bhi = bounds ? bounds[2 * b + 1] : hi;
                 if(start >= nseries || blo >= nseries - start) continue;
                 const size_t end = bhi < nseries - start ? bhi : nseries - start;
-                if(ap_corr_prod_window_multi(p->fft, cdr + (size_t)b * n, cdi + (size_t)b * n,
+                if(ap_corr_prod_window_multi(p->fft, bdr[b], bdi[b],
                                              p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
                                              n, kt, blo, end,
                                              out + 2 * ((size_t)t * nseries + start + blo),
@@ -1322,7 +1468,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
             const size_t end = bhi < nseries - start ? bhi : nseries - start;
             if(W){
               const size_t bytes = 2 * (end - blo) * sizeof(float);
-              const float *Dr = cdr + (size_t)b * n, *Di = cdi + (size_t)b * n;
+              const float *Dr = bdr[b], *Di = bdi[b];
               if(p->ebr){
                 for(size_t k = 0; k < n; k++){
                   const float a = Dr[k], bv = Di[k];
@@ -1353,7 +1499,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
               for(int t = 0; t < nt;){
                 int kt = nt - t;
                 if(kt > kt_step) kt = kt_step;
-                if(ap_corr_prod_window_multi(p->fft, cdr + (size_t)b * n, cdi + (size_t)b * n,
+                if(ap_corr_prod_window_multi(p->fft, bdr[b], bdi[b],
                                              p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
                                              n, kt, blo, end,
                                              out + 2 * ((size_t)t * nseries + start + blo),
@@ -1370,11 +1516,15 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
 #if defined(__x86_64__) || defined(__i386__)
       if(!err && stream) _mm_sfence();
 #endif
-      pthread_mutex_lock(&corr_fwd_mu);
-      corr_fwd_tab[slot].busy--;
-      pthread_mutex_unlock(&corr_fwd_mu);
+      if(slot >= 0){
+        pthread_mutex_lock(&corr_fwd_mu);
+        corr_fwd_tab[slot].busy--;
+        pthread_mutex_unlock(&corr_fwd_mu);
+      }
+      free(bdr);
       return err;
     }
+    free(bdr);
   }
   if(!W && p->gmajor){
     const size_t spec_bytes=2*n*sizeof(float);
