@@ -961,6 +961,47 @@ def test_keeping_a_series_takes_time_linear_in_its_blocks():
     assert first[1 << 22] < 8 * first[1 << 20], first
 
 
+def _held_at_block_ends(search, root, inputs):
+    """Run search, measuring from the hooks, after each block's last hook, everything its
+    leaf banks and the inner batches hold -- the root batch's correlation bank and slots
+    among them -- less the root outputs' spectra the bank keeps (outside the budget): one
+    Tally, independent of the search's own accounting. Returns one figure per block."""
+    from matchedfilter import _held
+    ends = {}
+
+    def on_peaks(ctx):
+        tally = _held.Tally()
+        for bank in search._leaf_banks.values():
+            tally.owned(bank)
+        for batch in search._inner.values():
+            tally.owned(batch)
+        kept = search._inner[id(root)].bank.kept_series_bytes if id(root) in search._inner else 0
+        ends[len(search._blocks[id(root)])] = tally.total - kept
+    search.run(inputs, on_peaks=on_peaks)
+    return [ends[i + 1] for i in range(len(search._blocks[id(root)]))]
+
+
+def test_what_a_block_holds_at_its_end_is_measured_there_and_within_its_bound():
+    """A leaf below the root first, then long middles with small leaves: the middles'
+    correlation bank grows at its first correlations, inside the first middle block. Each
+    block's recorded bytes equal an independent measurement at its end (the bank as it is
+    then, not as it was when the block started), and stay within the recorded bound."""
+    rng = np.random.default_rng(51)
+    middle, leaf = _real_taps(rng, 3001), _complex_taps(rng, (31,))
+    root = Root(_spec(rng), BAND, children=[Leaf(_complex_taps(rng, (31,)), (31,), node_id="d")] + [
+        Inner(middle.copy(), children=[Leaf(leaf.copy(), (31,), node_id=i)], node_id=i)
+        for i in range(48)], profile=_profile(("A",)), node_id="r")
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    pair, fixed = _pair_bytes(root, inputs)
+    for pairs in (2.1, 3.1, 4.1):
+        search = _search(root, fixed + pairs * pair)
+        for _ in range(2):
+            measured = _held_at_block_ends(search, root, inputs)
+            recorded = search._block_held[id(root)]
+            assert [held for held, _ in recorded] == measured, (recorded, measured)
+            assert all(m <= bound for m, (_, bound) in zip(measured, recorded)), recorded
+
+
 def test_every_block_counts_the_middles_correlation_bank():
     """The root batch's correlation bank (every middle's spectra) is held by every block and
     counted in each: with long middles and small leaves the bank outweighs a pair's leaf
@@ -975,7 +1016,8 @@ def test_every_block_counts_the_middles_correlation_bank():
     pair, fixed = _pair_bytes(root, inputs)
     assert fixed > 2 * pair
     search = _search(root, fixed + 2.5 * pair)
-    search.run(inputs)
+    measured = _held_at_block_ends(search, root, inputs)
     sizes = [len(b) for b in search._blocks[id(root)]]
-    assert all(total >= fixed for total, _ in search._block_held[id(root)])
+    assert [held for held, _ in search._block_held[id(root)]] == measured
+    assert all(m > fixed for m in measured)
     assert all(size <= 4 for size in sizes) and len(sizes) >= 6, (sizes, pair, fixed)
