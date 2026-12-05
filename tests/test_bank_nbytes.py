@@ -19,8 +19,8 @@ POWER = np.where(FREQ > 20.0, np.maximum(FREQ, 1.0) ** (-7.0 / 3.0), 0.0)
 OTHER_POWER = POWER / (1.0 + (40.0 / np.maximum(FREQ, 1.0)) ** 4)
 
 
-def _bank(power=POWER):
-    rng = np.random.default_rng(3)
+def _bank(power=POWER, seed=3):
+    rng = np.random.default_rng(seed)
     taps = (rng.standard_normal((48, 400)) + 1j * rng.standard_normal((48, 400)))
     taps /= np.linalg.norm(taps, axis=1, keepdims=True)
     bank = TimeDomainFilterBank(taps.astype(np.complex64), engine="hier", threshold=5.5,
@@ -102,3 +102,42 @@ def test_deleting_a_bank_frees_what_its_nbytes_says():
     del bank
     freed = before + built - _heap()
     assert abs(own - freed) <= 0.03 * own, (own, built, freed)
+
+
+def _batched_banks(monkeypatch):
+    """Three banks of different templates filtered together twice (filter_series_many, as a
+    search's leaf batch runs them): the first keeps the batch's compiled steps, which name the
+    other two banks' groups and plans."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    banks = [_bank(seed=s) for s in (1, 2, 3)]
+    for _ in range(2):
+        TimeDomainFilterBank.filter_series_many([(b, _series(), {}) for b in banks])
+    assert banks[0].__dict__.get("_compiled_steps")
+    return banks
+
+
+def test_a_bank_does_not_count_the_banks_its_compiled_steps_name(monkeypatch):
+    """Each bank of a batch holds what it holds when it is filtered alone, to the few hundred
+    bytes of the compiled steps' own arrays (the bank keeping the steps counts those): not the
+    other banks' plans, which the steps it keeps name."""
+    banks = _batched_banks(monkeypatch)
+    for seed, bank in zip((1, 2, 3), banks):
+        alone = _bank(seed=seed)
+        alone.filter_series(_series(), profile="H1")
+        alone.filter_series(_series(), profile="H1")
+        assert abs(bank.nbytes - alone.nbytes) <= 0.001 * alone.nbytes, (seed, bank.nbytes,
+                                                                          alone.nbytes)
+
+
+@needs_mallinfo
+def test_the_banks_of_a_batch_count_what_deleting_them_frees(monkeypatch):
+    """The nbytes of a batch's banks add up to the heap deleting them gives back, less the one
+    reference they all hold, which each counts and which stays."""
+    _batched_banks(monkeypatch)                      # a first batch fills the module caches
+    before = _heap()
+    banks = _batched_banks(monkeypatch)
+    built = _heap() - before
+    held = sum(b.nbytes for b in banks) - len(banks) * POWER.nbytes
+    del banks
+    freed = before + built - _heap()
+    assert abs(held - freed) <= 0.02 * freed, (held, freed)

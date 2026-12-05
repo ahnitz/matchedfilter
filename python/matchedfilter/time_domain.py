@@ -303,24 +303,80 @@ def _single_plan_blocks(n):
 
 
 def _held_bytes(root):
-    """The bytes held by what root reaches through its own attributes: the data buffer of
-    every NumPy array (each buffer once, however many views reach it) and the heap bytes of
-    every compiled plan (each ``_core`` object's ``nbytes``, once). The walk follows dicts,
-    sequences, sets, the attributes of this package's objects and the closures, defaults and
-    arguments of functions and partials; it does not enter another bank, the objects shared
-    between every plan given one reference (_gatedraws.ProfileClass, which a module cache
-    holds), modules, classes, or objects of other packages."""
+    """The bytes bank root holds: the data buffer of every NumPy array it reaches through its
+    own attributes (each buffer once, however many views reach it) and the heap bytes of every
+    compiled object of its own (each ``_core`` object's ``nbytes``, once).
+
+    The walk follows dicts, sequences, sets, the attributes of this package's objects and the
+    closures, defaults and arguments of functions and partials. A bank's own template groups,
+    plans and compiled objects are those it reaches without its compiled call steps
+    (_compiled_steps): the first bank of a batch keeps the steps of the whole batch, which
+    name the other banks' groups and plans, and those are the other banks' to count. What the
+    steps hold of their own (their tables' layouts and arrays) is counted here, in the bank
+    that keeps them. The walk does not enter another bank, the objects shared between every
+    plan given one reference (_gatedraws.ProfileClass, which a module cache holds), modules,
+    classes, or objects of other packages."""
     import functools
     import types
-    total = 0
-    seen = {id(root)}
+    from ._filter import MatchedFilter
+    package = __name__.split(".")[0]
+
+    def walk(start, visit, enter):
+        # visit(obj) for each array and compiled object reached; enter(obj) says whether to
+        # walk into obj
+        seen = {id(root)}
+        stack = list(start)
+        while stack:
+            obj = stack.pop()
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if isinstance(obj, np.ndarray) or type(obj).__module__ == _core.__name__:
+                visit(obj)
+            elif not enter(obj):
+                continue
+            elif isinstance(obj, dict):
+                stack.extend(obj.values())
+            elif isinstance(obj, (list, tuple, set, frozenset, _abc.ValuesView,
+                                  collections_deque)):
+                stack.extend(obj)
+            elif isinstance(obj, (TimeDomainFilterBank, ProfileClass, types.ModuleType, type,
+                                  weakref.ReferenceType)):
+                continue
+            elif isinstance(obj, types.FunctionType):
+                for cell in obj.__closure__ or ():
+                    try:
+                        stack.append(cell.cell_contents)
+                    except ValueError:                # an empty cell
+                        pass
+                stack.extend(obj.__defaults__ or ())
+                stack.extend((obj.__kwdefaults__ or {}).values())
+            elif isinstance(obj, types.MethodType):
+                stack.append(obj.__self__)
+            elif isinstance(obj, functools.partial):
+                stack.append(obj.func)
+                stack.extend(obj.args)
+                stack.extend(obj.keywords.values())
+            elif type(obj).__module__.split(".")[0] == package:
+                stack.extend(getattr(obj, "__dict__", {}).values())
+                for name in getattr(type(obj), "__slots__", ()):
+                    if isinstance(name, str) and hasattr(obj, name):
+                        stack.append(getattr(obj, name))
+
+    # The bank's own groups, plans and compiled objects: what it reaches without its steps.
+    owned = set()
+
+    def note(obj):
+        if isinstance(obj, (_TemplateGroup, MatchedFilter)):
+            owned.add(id(obj))
+        return True
+    walk([v for k, v in root.__dict__.items() if k != "_compiled_steps"],
+         lambda obj: owned.add(id(obj)), note)
+
+    total = [0]
     buffers = set()                 # the objects whose memory an array counted is
-    stack = [root.__dict__]
-    while stack:
-        obj = stack.pop()
-        if id(obj) in seen:
-            continue
-        seen.add(id(obj))
+
+    def count(obj):
         if isinstance(obj, np.ndarray):
             base = obj
             while isinstance(base.base, np.ndarray):
@@ -329,40 +385,16 @@ def _held_bytes(root):
             if id(owner) not in buffers:
                 buffers.add(id(owner))
                 try:
-                    total += base.nbytes if owner is base else memoryview(owner).nbytes
+                    total[0] += base.nbytes if owner is base else memoryview(owner).nbytes
                 except TypeError:
-                    total += base.nbytes
-            continue
-        if type(obj).__module__ == _core.__name__:
-            total += int(getattr(obj, "nbytes", 0) or 0)
-            continue
-        if isinstance(obj, dict):
-            stack.extend(obj.values())
-        elif isinstance(obj, (list, tuple, set, frozenset, _abc.ValuesView, collections_deque)):
-            stack.extend(obj)
-        elif isinstance(obj, (TimeDomainFilterBank, ProfileClass, types.ModuleType, type,
-                              weakref.ReferenceType)):
-            continue
-        elif isinstance(obj, types.FunctionType):
-            for cell in obj.__closure__ or ():
-                try:
-                    stack.append(cell.cell_contents)
-                except ValueError:                # an empty cell
-                    pass
-            stack.extend(obj.__defaults__ or ())
-            stack.extend((obj.__kwdefaults__ or {}).values())
-        elif isinstance(obj, types.MethodType):
-            stack.append(obj.__self__)
-        elif isinstance(obj, functools.partial):
-            stack.append(obj.func)
-            stack.extend(obj.args)
-            stack.extend(obj.keywords.values())
-        elif type(obj).__module__.split(".")[0] == __name__.split(".")[0]:
-            stack.extend(getattr(obj, "__dict__", {}).values())
-            for name in getattr(type(obj), "__slots__", ()):
-                if isinstance(name, str) and hasattr(obj, name):
-                    stack.append(getattr(obj, name))
-    return total
+                    total[0] += base.nbytes
+        elif id(obj) in owned:
+            total[0] += int(getattr(obj, "nbytes", 0) or 0)
+
+    # Everything again, the steps included, without entering another bank's groups and plans
+    walk(list(root.__dict__.values()), count,
+         lambda obj: not isinstance(obj, (_TemplateGroup, MatchedFilter)) or id(obj) in owned)
+    return total[0]
 
 
 class _TemplateGroup:
@@ -1255,7 +1287,10 @@ class TimeDomainFilterBank:
         the ungated and correlation plans the bank has made, and the follow-up spectra its
         groups store. It changes as the bank works: a profile adds its plans, the first
         calls make buffers, and a configured plan frees the tier copies its shared screeners
-        make unread.
+        make unread. The compiled call steps of a batch of banks (``filter_series_many``, a
+        search's leaf batch) are kept by the batch's first bank, which counts their own
+        arrays; the other banks' groups and plans the steps name are counted by those banks,
+        so the banks of a batch add up to what they hold together.
 
         Not counted: the Python objects' own overhead (dicts, lists, small objects); what
         every plan given one reference shares (its _gatedraws.ProfileClass, held by a module
