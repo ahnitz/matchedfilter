@@ -748,7 +748,6 @@ def test_every_cpu_target_keeps_a_series_spectra_and_reads_them_exactly(n):
         _core.set_target(None)
 
 
-
 def test_a_block_a_call_names_twice_is_kept_once():
     """A correlation whose block layout names a start twice, not next to each other, keeps
     that block once."""
@@ -766,3 +765,53 @@ def test_a_block_a_call_names_twice_is_kept_once():
     plan.correlate_series_continuous_real(x, starts, lo, hi, 1, 1, out)
     assert plan.kept_bytes() == 2 * 8 * group.n
     plan.release_series()
+
+
+def test_several_roots_under_a_budget_give_the_peaks_of_no_budget_run_after_run():
+    """Two roots in one search: each runs its own blocks, and the search run twice gives the
+    peaks of a search without a budget both times."""
+    rng = np.random.default_rng(41)
+    roots = [_two_levels(rng, ("A", "B")), _three_levels(rng, ("A", "B"))]
+    for i, root in enumerate(roots):
+        root.node_id = ("root", i)
+    inputs = _inputs(rng, ("A", "B"))
+
+    def search(budget):
+        return HierarchicalSearch(roots, threshold=2.5, context=64, leaf_options=LEAF,
+                                  memory_budget=budget)
+    want, _ = _peaks(search(None), inputs, on_series=_envelope)
+    budgeted = search(FLOOR)
+    assert _peaks(budgeted, inputs, on_series=_envelope)[0] == want
+    assert _peaks(budgeted, inputs, on_series=_envelope)[0] == want
+    assert all(len(budgeted._blocks[id(r)]) > 1 for r in roots)
+
+
+def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch):
+    """With joint trials on, the leaf banks of the first blocks run in the trial's rounds
+    (the walk, not one table) and later blocks' banks adopt its lock. Every leaf is searched
+    once a chunk and channel, and no bank is alive after the run, with the collector off."""
+    import matchedfilter as mf
+    monkeypatch.delenv("MF_AUTOTUNE", raising=False)
+    monkeypatch.setenv("MF_TRIAL_ROUNDS", "2")
+    monkeypatch.setattr(mf._trial, "_TRIALS", {})
+    monkeypatch.setattr(mf._chains, "_CHAIN_CHOICE", {})
+    rng = np.random.default_rng(42)
+    root = _three_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"), nblocks=6)
+    refs = _counting_banks(monkeypatch)
+    search = _search(root, FLOOR)
+    in_trial, calls = [], {}
+
+    def on_peaks(ctx):
+        in_trial.append(sum(1 for b in search._leaf_banks.values()
+                            if getattr(b, "_in_trial", False)))
+        calls[(ctx.leaf.node_id, ctx.chunk)] = calls.get((ctx.leaf.node_id, ctx.chunk), 0) + 1
+    gc.collect()
+    gc.disable()
+    try:
+        search.run(inputs, on_peaks=on_peaks)
+        assert max(in_trial) > 0, "no bank ran in a trial's rounds"
+        assert set(calls.values()) == {1} and len(calls) == 8 * 6
+        assert all(r() is None for r in refs)
+    finally:
+        gc.enable()
