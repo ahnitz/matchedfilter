@@ -1255,9 +1255,11 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
   const int W_fb=fb?ap_plan_lanes(fb):0;
   const int use_fb=fb && W_fb>p->nd;
   /* a series whose block spectra the plan keeps (ap_mf_keep_series): its kept blocks are read,
-     the others transformed and kept, whatever the templates and the size */
+     the others transformed and kept, whatever the templates, the size and the plan's kind (a
+     plan without group-major storage or pair batches stores plain split spectra, which the
+     product below multiplies and transforms back one template at a time) */
   mf_kept_series *kept = NULL;
-  if((W || p->gmajor) && nblocks >= 1)
+  if(nblocks >= 1)
     for(int i = 0; i < p->nkept && !kept; i++)
       if(p->kept[i].series == series && p->kept[i].nseries == nseries
          && p->kept[i].real == p->real_series)
@@ -1429,7 +1431,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         /* Tile blocks in the cached-forward loop whenever templates outgrow L2 or
            a single pair's working set overflows L2, reusing each template in L2. */
         int cb_tile = 1;
-        if(!W && nt > kt_step && nblocks > 1){
+        if(!W && p->gmajor && nt > kt_step && nblocks > 1){
           if(3u * spec_bytes > l2){
             size_t fit = (cache_lim / 2) / spec_bytes;
             if(fit > 16) fit = 16;
@@ -1500,6 +1502,16 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                   const float *csrc = p->corrbuf + 2 * ((size_t)t * n + blo);
                   out_copy(out + 2 * ((size_t)(tt + t) * nseries + start + blo), csrc, bytes, stream);
                 }
+              }
+            }else if(!p->gmajor){
+              /* plain split spectra: a product, then the inverse, per template */
+              const size_t bytes = 2 * (end - blo) * sizeof(float);
+              for(int t = 0; t < nt; t++){
+                mulspec(bdr[b], bdi[b], p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
+                        p->pr, p->pi, n);
+                if(ap_corr_split(p->fft, p->pr, p->pi, p->scratch)){ err = -1; break; }
+                out_copy(out + 2 * ((size_t)t * nseries + start + blo), p->scratch + 2 * blo,
+                         bytes, stream);
               }
             }else{
               for(int t = 0; t < nt;){

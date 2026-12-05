@@ -338,6 +338,7 @@ def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles
     nblocks = len(search._blocks[id(root)])
     assert nblocks > 1
     # the first block with middles (at two levels the leaf below the root comes first)
+    assert any(b > 0 for _, b in kept), "the middles' bank kept no spectra"
     start = min(i for i, b in kept if b > 0)
     first = max(b for i, b in kept if i == start)
     assert all(b == first for i, b in kept if i > start) and start < nblocks
@@ -369,14 +370,17 @@ def test_blocks_keep_packed_pairs_whole_and_a_budget_below_the_floor_runs_one_un
 
 def test_after_the_first_block_the_measured_bytes_size_the_next():
     """With a budget that holds everything, the first block is one unit (nothing measured
-    yet) and the second every other; with a budget that holds about two units' leaf banks
-    at the measured bytes per template, no later block holds more than that."""
+    yet), and once units of each size have been measured the rest go together (a unit
+    built with more bytes per template than any measured closes its block, so the middles
+    may take one block before the rest); with a budget that holds about two units' leaf
+    banks at the measured bytes per template, no later block holds more than that."""
     rng = np.random.default_rng(12)
     root = _two_levels(rng, ("A",))
     inputs = _inputs(rng, ("A",), nblocks=1)
     search = _search(root, 1 << 50)
     search.run(inputs)
-    assert [len(b) for b in search._blocks[id(root)]] == [1, 5]
+    sizes = [len(b) for b in search._blocks[id(root)]]
+    assert sizes[0] == 1 and sum(sizes) == 6 and len(sizes) <= 3, sizes
     # a figure of 1 MB a template: blocks of at most 6 templates (two leaves) and the root
     # batch's rows for two units
     row = N * 8
@@ -716,3 +720,30 @@ def test_a_trial_charges_a_bank_built_where_a_freed_one_was(monkeypatch):
     tr._prepared = [weakref.ref(second)]
     _banktrial._charge_steps(tr, ch)
     assert ch.charged == [0.25, 0.25]
+
+
+@pytest.mark.parametrize("n", [256, 1024, 4096, 32768])
+def test_every_cpu_target_keeps_a_series_spectra_and_reads_them_exactly(n):
+    """Keeping is no silent no-op on any plan kind: on every CPU target this build runs and
+    at small and large block lengths, a kept series' blocks are kept, and correlations over
+    one template at a time read them to the bit of one call over all templates."""
+    from matchedfilter import _core
+    rng = np.random.default_rng(39)
+    rows = np.stack([_real_taps(rng, 101) for _ in range(3)])
+    x = rng.standard_normal(1 << 16).astype(np.float32)
+    try:
+        for target in _core.targets():
+            _core.set_target(target)
+            bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(n,))
+            want = np.zeros((3, len(x)), np.complex64)
+            bank.correlate_series(x, out=want)
+            bank.keep_series(x)
+            got = np.zeros((3, len(x)), np.complex64)
+            for r in range(3):
+                bank.correlate_series(x, out=got[r:r + 1], templates=[r])
+            assert bank.kept_series_bytes > 0, target
+            assert np.array_equal(got, want), target
+            bank.release_series()
+    finally:
+        _core.set_target(None)
+
