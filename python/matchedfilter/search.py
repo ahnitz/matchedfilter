@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import _banktrial, _batches, _core, _gpuroot, _hierarchical, _steps
+from . import _banktrial, _batches, _core, _gpuroot, _held, _hierarchical, _steps
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -447,10 +447,14 @@ class PeaksContext:
                                   profile=search._call_profile(self.root, channel))
 
 
-def _bank_nbytes(bank):
-    """The bytes a leaf bank holds (TimeDomainFilterBank.nbytes: its arrays and its C plans),
-    by which a search under a memory budget sizes its blocks of middles."""
-    return int(bank.nbytes)
+def _held_bytes(owners):
+    """The bytes these objects hold together (leaf banks, inner batches), each buffer and
+    compiled object once (_held.Tally): what a search under a memory budget measures of a
+    unit of its blocks of middles."""
+    tally = _held.Tally()
+    for owner in owners:
+        tally.owned(owner)
+    return tally.total
 
 
 def _merge(spans):
@@ -533,6 +537,14 @@ class _InnerBatch:
         self.in_flight = False                   # rows written on the device, not yet waited for
         self.reallocated = False                 # a channel's slots were replaced (prepare_job)
         self._alloc = self.bank.empty_shared if device is not None else None
+
+    def _count_held(self, tally):
+        """Count what the batch holds (_held.Tally): its correlation bank, and each channel's
+        row slots and lane buffer. The series it is given are their writers'."""
+        tally.owned(self.bank)
+        for state in self._chan.values():
+            tally.array(state["slots"])
+            tally.array(state["lane"])
 
     def prepare(self, channel, series, regions, source=None):
         """Set channel's series and the merged (start, stop) spans its rows must hold this
@@ -773,11 +785,21 @@ class HierarchicalSearch:
         life, so later runs (a low-latency caller's next blocks) start at once. With a
         budget each root's direct children are searched in consecutive blocks (see
         :meth:`run`): a block's leaf banks are built just before it runs over every chunk
-        and released after, before the next block's are built. The first block is the
-        smallest one possible -- one child, or the two middles of a packed pair -- and the
-        bytes its banks hold (``TimeDomainFilterBank.nbytes``) per template size the later
-        ones; no block is smaller than that, so a budget below it runs one smallest block at
-        a time rather than failing. The budget does not cover what the run keeps for its
+        and released after, before the next block's are built. A block is made of units --
+        a child, or the two middles of a packed pair -- built one at a time and measured
+        (their banks' ``nbytes``, with the inner batches below their middles) when built and
+        again at the block's end. What the budget covers, measured at a block's end: the
+        block's leaf banks, the correlation banks and row slots of the inner batches below
+        its middles, and the root batch's row slots for its middles. A unit joins a block
+        only if the units already built, each at the most measured so far (its build bytes
+        times the largest growth to a block's end, or the largest bytes per template at an
+        end times its templates), and the new one's prediction (that largest bytes per
+        template times its templates) fit. So a block exceeds the budget only where nothing
+        measured before could price a unit: the first block is one unit; a unit alone above
+        the budget runs alone (a budget below the smallest unit runs one unit at a time
+        rather than failing); and a unit built with more bytes per template than any unit
+        measured at an end closes its block. The excess is at most what such units hold at
+        the end beyond their predictions. The budget does not cover what the run keeps for its
         later blocks, so that nothing is computed twice: each chunk's root output (channels
         x chunks x N samples x 4 bytes) and the block spectra the middles' correlation bank
         keeps of it (TimeDomainFilterBank.keep_series: per channel and chunk, for each
@@ -860,6 +882,8 @@ class HierarchicalSearch:
         self._root_pooled = {}           # _root_outs keys taken from the device's pool -> pool
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
+        self._block_held = {}            # root -> per block of its last run, (bytes held at the
+        #                                  block's end, the allowance over the budget)
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
         self.root_counts = {}
         for root in self.roots:
@@ -1245,10 +1269,12 @@ class HierarchicalSearch:
         A block is made of whole units, in walk order: each leaf directly below the root
         alone, then each row of the root's inner batch (a packed pair of middles, or one
         middle), so every row is computed once per chunk and channel, paired as without a
-        budget. The first block is one unit; after each block the bytes its leaf banks held
-        (TimeDomainFilterBank.nbytes) per template, over the blocks so far, price the next:
-        it takes units while their templates at that price, and the inner series their rows
-        and the batches below them take, stay within the budget, and at least one.
+        budget. A block's units are built one at a time and measured (_held_bytes of their
+        leaf banks and the inner batches below their middles) when built and at the block's
+        end; the most bytes per template and the most growth from build to end measured so
+        far price what is built and the next unit (memory_budget states the bound). The
+        search keeps, per block, the bytes held at its end and the allowance over the budget
+        the bound gives (_block_held).
 
         Each chunk's root output is computed once, at the first block that searches the
         chunk, and kept (with its on_series envelopes) for the later blocks."""
@@ -1279,37 +1305,56 @@ class HierarchicalSearch:
                         for lf in ([child] if isinstance(child, Leaf) else self._leaves_below(child))]
                        for unit in units]
         unit_templates = [sum(len(lf.counts) for lf in ul) for ul in unit_leaves]
+        # per channel, the row a unit of middles takes in the root batch's slots
         row_bytes = length * np.dtype(np.complex64).itemsize * len(channels)
-        unit_series = [row_bytes * ((1 if isinstance(unit[0], Inner) else 0)
-                                    + sum(len(self._kids[id(node)][0]) + 1
-                                          for child in unit if isinstance(child, Inner)
-                                          for node in self._inner_below(child)))
-                       for unit in units]
+        unit_rows = [row_bytes if isinstance(unit[0], Inner) else 0 for unit in units]
         root_outs, envelopes = {}, {}       # chunk -> per channel, the root's output; envelopes
-        held_bytes = held_templates = 0     # what the blocks so far held, for the next's size
+        # What a unit held, measured when it is built and again at its block's end: the most
+        # bytes per template any unit held, and the most any grew from its build to its end.
+        per_template, growth = 0.0, 1.0
+        # the most bytes per template a unit held when built, of the units measured at an end
+        known = 0.0
+        self._block_held[id(root)] = block_held = []   # per block (bytes at its end, allowance)
         self._blocks[id(root)] = blocks = []
         start = 0
         try:
             while start < len(units):
-                # the block: one unit, or as many as the budget holds at the measured bytes
-                stop = start + 1
-                if held_templates:
-                    per_template = held_bytes / held_templates
-                    predicted = per_template * unit_templates[start] + unit_series[start]
-                    while stop < len(units):
-                        more = per_template * unit_templates[stop] + unit_series[stop]
-                        if predicted + more > self.memory_budget:
+                # The block: its units built one at a time while what is built (at the most
+                # it may grow to) and the next unit's prediction stay within the budget. The
+                # first block is one unit: nothing has been measured yet.
+                # (unit, bytes predicted for it when it was admitted, bytes when built), leaf pads
+                built, pads = [], {}
+                unpriced = False                # a unit built larger than any measured
+                stop = start
+                while stop < len(units):
+                    if built:
+                        # nothing measured yet, or a unit built larger per template than any
+                        # whose end was measured: its end is unknown, so it closes the block
+                        if not blocks or unpriced:
                             break
-                        predicted += more
-                        stop += 1
+                        held = sum(max(b * growth, per_template * unit_templates[u]) + unit_rows[u]
+                                   for u, _, b in built)
+                        if (held + per_template * unit_templates[stop] + unit_rows[stop]
+                                > self.memory_budget):
+                            break
+                    # the unit's inner batches and leaf banks (every profile), and their pads
+                    admitted = per_template * unit_templates[stop]
+                    self._batches(root, length,
+                                  below=[c for c in units[stop] if isinstance(c, Inner)])
+                    for lf in unit_leaves[stop]:
+                        pads[id(lf)] = max(self.min_pad, self._leaf_block_length(root, lf))
+                    t0 = time.perf_counter()
+                    b = _held_bytes(self._unit_owners(units[stop], unit_leaves[stop]))
+                    self.timings["setup"] += time.perf_counter() - t0
+                    if unit_templates[stop]:
+                        unpriced = b / unit_templates[stop] > known
+                        per_template = max(per_template, b / unit_templates[stop])
+                    built.append((stop, admitted, b))
+                    stop += 1
                 block = [child for unit in units[start:stop] for child in unit]
                 block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
                 blocks.append(block)
                 last = stop == len(units)
-                # the block's inner batches and leaf banks (every profile), and their pads
-                self._batches(root, length, below=[c for c in block if isinstance(c, Inner)])
-                pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
-                        for lf in block_leaves}
                 for k in range(nchunks):
                     if k not in chunks:
                         active = [c for c in channels if k < len(inputs[c].spectra)]
@@ -1350,15 +1395,37 @@ class HierarchicalSearch:
                         step = held = None
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
-                # what the block's banks held, then release them, the batches below its middles
-                # and the chunk plans that name either
-                released = [key for key in self._leaf_banks
-                            if (key[0] if isinstance(key, tuple) else key) in pads]
+                # What each unit held at the block's end, which prices the next blocks, with
+                # the root batch's slots for the block's rows; then release the block's banks,
+                # the batches below its middles, the root batch's slots (the next block takes
+                # its own rows) and the chunk plans that name any of them.
                 t0 = time.perf_counter()
-                held_bytes += sum(_bank_nbytes(self._leaf_banks[key]) for key in released)
+                end_held = slots = 0
+                # the allowance over the budget: what the block's first unit alone exceeds it
+                # by, and what each unit holds beyond its prediction when it was admitted
+                allowance = max(0.0, built[0][1] + unit_rows[built[0][0]] - self.memory_budget)
+                ends = []
+                for u, admitted, b in built:
+                    end = _held_bytes(self._unit_owners(units[u], unit_leaves[u]))
+                    allowance += max(0.0, end - admitted)
+                    end_held += end
+                    ends.append(end)
+                for (u, _, b), end in zip(built, ends):
+                    if unit_templates[u]:
+                        per_template = max(per_template, end / unit_templates[u])
+                        known = max(known, b / unit_templates[u])
+                    if b:
+                        growth = max(growth, end / b)
+                if id(root) in self._inner:
+                    tally = _held.Tally()
+                    for state in self._inner[id(root)]._chan.values():
+                        tally.array(state["slots"])
+                    slots = tally.total
+                    self._inner[id(root)]._chan.clear()
+                block_held.append((end_held + slots, allowance))
                 self.timings["setup"] += time.perf_counter() - t0
-                held_templates += sum(unit_templates[start:stop])
-                for key in released:
+                for key in [key for key in self._leaf_banks
+                            if (key[0] if isinstance(key, tuple) else key) in pads]:
                     del self._leaf_banks[key]
                 for key in [key for key in self._ready_banks if key[0] in pads]:
                     del self._ready_banks[key]
@@ -1389,6 +1456,16 @@ class HierarchicalSearch:
                 self._inner[id(root)].bank.release_series()
                 self._inner[id(root)]._chan.clear()
             self._chunk_plans.clear()
+
+    def _unit_owners(self, unit, leaves):
+        """What a unit of a root's children holds memory through: its leaves' banks (every
+        profile's) and the inner batches below its middles."""
+        ids = {id(lf) for lf in leaves}
+        owners = [bank for key, bank in self._leaf_banks.items()
+                  if (key[0] if isinstance(key, tuple) else key) in ids]
+        owners.extend(self._inner[id(node)] for child in unit if isinstance(child, Inner)
+                      for node in self._inner_below(child) if id(node) in self._inner)
+        return owners
 
     def _chunk_windows(self, leaves, inputs, k, active, windows):
         """Chunk k's leaf windows (searched) and the spans their parents must hold, per

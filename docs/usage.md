@@ -305,10 +305,15 @@ search = HierarchicalSearch([root], threshold=6.0, leaf_options=dict(binsize=204
 
 Each root's direct children then run in consecutive blocks: a block's leaf banks are
 built, the block runs over every chunk of the input, and its banks are released before
-the next block's are built. The first block is the smallest possible (one child, or the
-two middles of a packed pair); the bytes its banks held per template size the later
-ones. A budget below one smallest block runs one such block at a time. The budget
-covers the live leaf banks and the block's inner series. Outside it are the caller's own
+the next block's are built. A block is made of units (a child, or the two middles of a
+packed pair), built one at a time and measured; a unit joins a block only while what is
+built, at the most measured so far, and the new unit's prediction fit the budget. The
+budget covers, at a block's end, its leaf banks, the inner batches below its middles and
+the root batch's rows for its middles. A block exceeds it only where nothing measured
+could price a unit -- the first block is one unit, a unit alone above the budget runs
+alone (a budget below the smallest unit runs one at a time), and a unit built with more
+bytes per template than any measured closes its block -- and then by at most what such a
+unit holds beyond its prediction. Outside it are the caller's own
 data and what the run keeps so that nothing is computed twice: the root's output for every
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). The peaks are those without a budget, bit for bit. `on_peaks` is called block by

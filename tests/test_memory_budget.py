@@ -377,16 +377,18 @@ def test_after_the_first_block_the_measured_bytes_size_the_next():
     search = _search(root, 1 << 50)
     search.run(inputs)
     assert [len(b) for b in search._blocks[id(root)]] == [1, 5]
-    # a figure of 1 MB a template: blocks of at most 6 templates (two leaves) and 1 MB of
-    # inner series
-    budget = 6 * 1e6 + 1e6
+    # a figure of 1 MB a template: blocks of at most 6 templates (two leaves) and the root
+    # batch's rows for two units
+    row = N * 8
+    budget = 6 * 1e6 + 2 * row
     search = _search(root, budget)
-    original = search_module._bank_nbytes
+    original = search_module._held_bytes
     try:
-        search_module._bank_nbytes = lambda bank: int(1e6) * bank.n_templates
+        search_module._held_bytes = lambda owners: int(1e6) * sum(
+            getattr(o, "n_templates", 0) for o in owners)
         search.run(inputs)
     finally:
-        search_module._bank_nbytes = original
+        search_module._held_bytes = original
     blocks = search._blocks[id(root)]
     assert len(blocks) > 2
     for block in blocks[1:]:
@@ -394,6 +396,34 @@ def test_after_the_first_block_the_measured_bytes_size_the_next():
         assert leaves <= 2
 
 
+def test_a_block_holds_no_more_than_the_budget_and_its_documented_allowance():
+    """The review's shape: a cheap leaf below the root first, then middles whose leaf banks
+    hold far more per template. Sized from the largest bytes per template measured so far,
+    built unit by unit, every block holds at its end no more than the budget plus the
+    allowance the docstring states (what its first unit alone exceeds the budget by, and
+    what each unit holds beyond its prediction when it was admitted), and the blocks after
+    the first middle's stay within the budget itself."""
+    rng = np.random.default_rng(1)
+
+    def leaf(name, counts):
+        return Leaf(_complex_taps(rng, counts), counts, node_id=name)
+    short = leaf("direct", (31, 31, 31, 31, 31, 31))
+    middles = [Inner(_real_taps(rng, c), children=[leaf(("m", c), (1501, 1801, 2001))],
+                     node_id=c) for c in (101, 111, 121, 131, 141, 151, 161, 171)]
+    root = Root(_spec(rng), BAND, children=[short] + middles, profile=_profile(("A",)),
+                node_id="r")
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    probe = _search(root, FLOOR)
+    probe.run(inputs)
+    first_middle = probe._block_held[id(root)][1][0]
+    budget = 4.5 * first_middle
+    search = _search(root, budget)
+    search.run(inputs)
+    held = search._block_held[id(root)]
+    assert len(held) > 2
+    for total, allowance in held:
+        assert total <= budget + allowance, (total, budget, allowance)
+    assert all(total <= budget for total, _ in held[2:]), (held, budget)
 def test_a_taps_loader_is_called_once_a_build_and_gives_the_array_form():
     rng = np.random.default_rng(13)
     root = _two_levels(rng, ("A", "B"))
