@@ -1200,6 +1200,12 @@ size_t ap_mf_kept_bytes(const ap_mf_plan *p){
   return total;
 }
 
+/* qsort order of size_t values. */
+static int cmp_size_t(const void *a,const void *b){
+  const size_t x=*(const size_t *)a, y=*(const size_t *)b;
+  return x<y ? -1 : x>y;
+}
+
 /* The kept spectrum of block start in k, or NULL. */
 static float *kept_block(const mf_kept_series *k,size_t start){
   int a=0,b=k->nblk;
@@ -1349,15 +1355,24 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
       int err = 0;
       if(kept){
         /* transform the blocks not kept yet, as the transient cache does, and keep them */
+        /* the starts not kept, each once: a layout's starts come ascending, so a repeat is
+           the one before; any other order is sorted and made unique */
         size_t *miss = malloc((size_t)nblocks * sizeof(*miss));
-        int nmiss = 0;
+        int nmiss = 0, ascending = 1;
         if(!miss) err = -1;
         for(int b = 0; b < nblocks && !err; b++)
-          if(starts[b] < nseries && !kept_block(kept, starts[b])){
-            int dup = 0;                  /* a start the call names twice, anywhere */
-            for(int m = 0; m < nmiss && !dup; m++) dup = miss[m] == starts[b];
-            if(!dup) miss[nmiss++] = starts[b];
+          if(starts[b] < nseries && !kept_block(kept, starts[b])
+             && (nmiss == 0 || miss[nmiss - 1] != starts[b])){
+            if(nmiss && miss[nmiss - 1] > starts[b]) ascending = 0;
+            miss[nmiss++] = starts[b];
           }
+        if(!err && !ascending){
+          qsort(miss, (size_t)nmiss, sizeof(*miss), cmp_size_t);
+          int u = 0;
+          for(int m = 0; m < nmiss; m++)
+            if(u == 0 || miss[u - 1] != miss[m]) miss[u++] = miss[m];
+          nmiss = u;
+        }
         const int step = use_fb ? W_fb : 1;
         for(int j = 0; j < nmiss && !err; j += step){
           const int g = nmiss - j < step ? nmiss - j : step;

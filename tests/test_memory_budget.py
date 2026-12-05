@@ -961,3 +961,27 @@ def test_a_middle_without_series_is_told_apart_from_another_blocks_middle():
             _search(root, budget).run(inputs, windows=windows, on_peaks=read(by_id[111]))
     with pytest.raises(ValueError, match="another block"):
         _search(root, FLOOR).run(inputs, windows=windows, on_peaks=read(by_id[251]))
+
+
+def test_keeping_a_series_takes_time_linear_in_its_blocks():
+    """The first correlation of a kept series transforms and keeps its blocks: four times
+    the blocks (2^20 to 2^22 samples in blocks of 256, about 26,000 at the most) take about
+    four times as long, not the sixteen a pairwise scan for repeated starts took."""
+    import time
+    rng = np.random.default_rng(50)
+    rows = np.stack([rng.standard_normal(101).astype(np.float32) for _ in range(2)])
+    bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(256,))
+    first = {}
+    for size in (1 << 20, 1 << 22):
+        x = rng.standard_normal(size).astype(np.float32)
+        out = np.zeros((1, size), np.complex64)
+        bank.correlate_series(x, out=out, templates=[0])
+        times = []
+        for _ in range(2):
+            bank.keep_series(x)
+            t0 = time.perf_counter()
+            bank.correlate_series(x, out=out, templates=[0])
+            times.append(time.perf_counter() - t0)
+            bank.release_series()
+        first[size] = min(times)
+    assert first[1 << 22] < 8 * first[1 << 20], first
