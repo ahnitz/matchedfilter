@@ -1313,7 +1313,9 @@ class HierarchicalSearch:
             # and the chunk plans that name either
             released = [key for key in self._leaf_banks
                         if (key[0] if isinstance(key, tuple) else key) in pads]
+            t0 = time.perf_counter()
             held_bytes += sum(_bank_nbytes(self._leaf_banks[key]) for key in released)
+            self.timings["setup"] += time.perf_counter() - t0
             held_templates += sum(unit_templates[start:stop])
             for key in released:
                 del self._leaf_banks[key]
