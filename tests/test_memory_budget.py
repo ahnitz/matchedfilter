@@ -688,3 +688,31 @@ def test_compiled_steps_of_a_layout_the_bank_may_run_again_are_not_stale():
         assert _steps._steps_stale(compiled)
     finally:
         d["_built"], d["_layouts"] = saved
+
+
+def test_a_trial_charges_a_bank_built_where_a_freed_one_was(monkeypatch):
+    """A trial charges each sampled bank's candidate layouts once. A bank built after another
+    was freed may take its address (its id()), as a budget's blocks do; it is charged too.
+    (Here every id() in _banktrial is the same, as if each bank took the last one's place.)"""
+    from types import SimpleNamespace
+    from matchedfilter import _banktrial
+
+    class Bank:
+        def __init__(self):
+            self._arm_setup = {1: 0.25}
+
+    class Choice:
+        def __init__(self):
+            self.charged = []
+
+        def charge(self, v):
+            self.charged.append(v)
+    monkeypatch.setattr(_banktrial, "id", lambda obj: 1, raising=False)
+    tr, ch = SimpleNamespace(), Choice()
+    first = Bank()
+    tr._prepared = [weakref.ref(first)]
+    _banktrial._charge_steps(tr, ch)
+    second = Bank()
+    tr._prepared = [weakref.ref(second)]
+    _banktrial._charge_steps(tr, ch)
+    assert ch.charged == [0.25, 0.25]

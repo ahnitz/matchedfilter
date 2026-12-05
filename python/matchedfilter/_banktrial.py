@@ -19,6 +19,7 @@ test that patches a name on this module (monkeypatch.setattr(_banktrial, "_arm_c
 reaches every caller.
 """
 
+import itertools
 import time
 import weakref
 from contextlib import contextmanager
@@ -191,17 +192,33 @@ def _prepare_step(tr, bank, rank, banks=()):
     return max(float(dearest), float(own or 0.0) + float(cal or 0.0))
 
 
+#: Serial numbers that name banks for as long as the process runs (_bank_serial).
+_BANK_SERIALS = itertools.count(1)
+
+
+def _bank_serial(bank):
+    """A number naming bank, never another: an id() is reused once its object is freed, and
+    a search under a memory budget builds and frees banks block by block."""
+    serial = bank.__dict__.get("_trial_serial")
+    if serial is None:
+        serial = bank.__dict__["_trial_serial"] = next(_BANK_SERIALS)
+    return serial
+
+
 def _charge_steps(tr, ch):
     """Charge a trial's Choice (ch) for the candidate layouts its sampled banks have built since
-    the last charge: each one's measured thread time (_arm_setup, rank >= 1), once; a rank built
-    on one bank is no longer a first build (_prepare_step)."""
+    the last charge: each one's measured thread time (_arm_setup, rank >= 1), once per bank
+    (named by _bank_serial); a rank built on one bank is no longer a first build
+    (_prepare_step)."""
     charged = tr.__dict__.setdefault("_charged", set())
     built = tr.__dict__.setdefault("_ranks_built", set())
     for ref in getattr(tr, "_prepared", ()):
         b = ref()
+        if b is None:
+            continue
         for r, v in (getattr(b, "_arm_setup", None) or {}).items():
-            if r and (id(b), r) not in charged:
-                charged.add((id(b), r))
+            if r and (_bank_serial(b), r) not in charged:
+                charged.add((_bank_serial(b), r))
                 if r not in built:
                     tr.__dict__.setdefault("_first_builds", []).append(v)
                 built.add(r)
