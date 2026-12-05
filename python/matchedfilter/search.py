@@ -883,6 +883,8 @@ class HierarchicalSearch:
         self._root_pooled = {}           # _root_outs keys taken from the device's pool -> pool
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
+        self._running = False            # a run is in progress (a nested run is refused
+        #                                  under a budget)
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
         #                                  block's end, the allowance over the budget)
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
@@ -1145,6 +1147,10 @@ class HierarchicalSearch:
         A chunk in which no leaf has a window in any channel (``windows`` returned nothing
         for it) is not computed at all: none of the three hooks runs for it.
 
+        Under a memory budget a hook may not run the same search again: ``run`` raises
+        RuntimeError if called while a run of the search is in progress (its per-chunk state
+        would be rewritten and released under it). Without a budget it may.
+
         The order of the hooks. Roots are searched one after another, and within a chunk
         every channel together (a hook may read or refilter any channel's series of the
         chunk). Without a memory budget the work is chunk-major: for each chunk in turn,
@@ -1174,10 +1180,19 @@ class HierarchicalSearch:
         # A GPU search's plans take their scratch from the device's arena while it runs
         # (_gpuhost.Arena, _gpuroot.device_arena); it keeps the arena between its runs, until
         # another search takes it and what its plans built on it is released.
+        # Under a budget a run holds per-chunk state (the root outputs, the spectra kept of
+        # them, the block's banks) that a run started from one of its hooks would rewrite and
+        # release under it: refused. Without a budget a nested run is exact.
+        if self.memory_budget is not None and self._running:
+            raise RuntimeError("HierarchicalSearch.run called from a hook of a run of the same "
+                               "search under a memory budget: the nested run would rewrite "
+                               "and release the outer run's per-chunk state; use another "
+                               "search for it")
         device = _parse_device(self.leaf_options.get("device"))
         arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
         lease = arena.begin(self) if arena is not None else None
         leaf0, self._leaf_calls = self.timings["leaf"], 0
+        self._running = True
         try:
             self._run(inputs, windows, on_series, on_peaks, on_chunk)
             # production's wall per leaf call, for a later joint trial's stake (_banktrial._PRODUCTION)
@@ -1185,6 +1200,7 @@ class HierarchicalSearch:
                 _banktrial._note_production(self.leaf_options.get("device"),
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
+            self._running = False
             try:
                 self._give_root_outputs()
             finally:

@@ -914,3 +914,26 @@ def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch):
         assert all(r() is None for r in refs)
     finally:
         gc.enable()
+
+
+def test_a_hook_running_the_same_budgeted_search_again_is_refused():
+    """A hook that runs the same search again would rewrite the outer run's root outputs
+    and release its state under a budget: refused by name. Without a budget it is allowed
+    (and exact)."""
+    rng = np.random.default_rng(48)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=2)
+    for budget in (None, FLOOR):
+        search = _search(root, budget)
+        nested = []
+
+        def on_peaks(ctx):
+            if not nested:
+                nested.append(1)
+                search.run(inputs)
+        if budget is None:
+            search.run(inputs, on_peaks=on_peaks)
+        else:
+            with pytest.raises(RuntimeError, match="memory budget"):
+                search.run(inputs, on_peaks=on_peaks)
+            search.run(inputs)                        # usable again afterwards
