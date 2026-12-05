@@ -125,8 +125,6 @@ struct ap_mf_plan {
   int nkept, kept_cap;
   const float **bptr;         /* [bptr_cap] per-block spectrum pointers of a cached correlation */
   size_t bptr_cap;
-  size_t kept_compares;       /* starts compared while finding a kept series' missing blocks
-                                 (ap_mf_kept_compares; a test counts the scan's work) */
 };
 
 /* Set the rows' bin phases for the calls that follow ([nd], or NULL): for a plan another
@@ -1202,12 +1200,6 @@ void ap_mf_release_series(ap_mf_plan *p){
   p->kept=NULL; p->nkept=p->kept_cap=0;
 }
 
-/* Starts compared so far while finding kept series' missing blocks: one per block of an
-   ascending layout (a test checks the scan is linear). */
-size_t ap_mf_kept_compares(const ap_mf_plan *p){
-  return p ? p->kept_compares : 0;
-}
-
 /* The bytes the kept spectra hold. */
 size_t ap_mf_kept_bytes(const ap_mf_plan *p){
   size_t total=0;
@@ -1376,7 +1368,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         if(!miss) err = -1;
         for(int b = 0; b < nblocks && !err; b++)
           if(starts[b] < nseries && !kept_block(kept, starts[b])
-             && (++p->kept_compares, nmiss == 0 || miss[nmiss - 1] != starts[b])){
+             && (nmiss == 0 || miss[nmiss - 1] != starts[b])){
             if(nmiss && miss[nmiss - 1] > starts[b]) ascending = 0;
             miss[nmiss++] = starts[b];
           }

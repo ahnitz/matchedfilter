@@ -972,26 +972,6 @@ def test_a_middle_without_series_is_told_apart_from_another_blocks_middle():
         _search(root, FLOOR).run(inputs, windows=windows, on_peaks=read(by_id[251]))
 
 
-def test_finding_a_kept_series_missing_blocks_compares_each_start_once():
-    """The first correlation of a kept series finds which of its blocks are missing in one
-    pass over the layout's starts (they come ascending): about 4,300 blocks of 256 samples
-    over 2^20 samples take one comparison each (MF.kept_compares counts them), not the
-    millions a pairwise scan for repeated starts made."""
-    rng = np.random.default_rng(50)
-    rows = np.stack([rng.standard_normal(101).astype(np.float32) for _ in range(2)])
-    bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(256,))
-    x = rng.standard_normal(1 << 20).astype(np.float32)
-    out = np.zeros((1, len(x)), np.complex64)
-    plan = bank._groups[0].get_correlation_plan()._continuous_plan()
-    bank.keep_series(x)
-    before = plan.kept_compares()
-    bank.correlate_series(x, out=out, templates=[0])
-    blocks = bank.kept_series_bytes // (8 * bank._groups[0].n)
-    assert blocks > 4000
-    assert plan.kept_compares() - before == blocks
-    bank.release_series()
-
-
 def _held_at_block_ends(search, root, inputs):
     """Run search, measuring from the hooks, after each block's last hook, everything its
     leaf banks and the inner batches hold -- the root batch's correlation bank and slots

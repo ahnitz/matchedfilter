@@ -559,11 +559,6 @@ static PyObject *MF_release_series(MFObject *self,PyObject *unused){
   Py_CLEAR(self->kept);
   Py_RETURN_NONE;
 }
-/* kept_compares() -> starts compared while finding kept series' missing blocks, so far. */
-static PyObject *MF_kept_compares(MFObject *self,PyObject *unused){
-  (void)unused;
-  return PyLong_FromSize_t(ap_mf_kept_compares(self->p));
-}
 /* kept_bytes() -> the bytes the kept spectra hold. */
 static PyObject *MF_kept_bytes(MFObject *self,PyObject *unused){
   (void)unused;
@@ -652,7 +647,6 @@ static PyMethodDef MF_methods[]={
   {"q15_lanes",(PyCFunction)MF_q15_lanes_g,METH_NOARGS,"q15_lanes() -> pairs per Q15 screen call, 0 if none"},
   {"keep_series",(PyCFunction)MF_keep_series_g,METH_O,"keep_series(series): keep its block spectra for later correlations"},
   {"release_series",(PyCFunction)MF_release_series_g,METH_NOARGS,"release_series(): free the kept spectra"},
-  {"kept_compares",(PyCFunction)MF_kept_compares,METH_NOARGS,"kept_compares() -> starts compared finding kept series' missing blocks"},
   {"kept_bytes",(PyCFunction)MF_kept_bytes_g,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
   {NULL}
 };
