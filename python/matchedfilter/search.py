@@ -906,6 +906,7 @@ class HierarchicalSearch:
         self._running = False            # a run is in progress (a nested run is refused
         #                                  under a budget)
         self._block_nodes = set()        # the inner nodes of the block running (a budget)
+        self._trial_run = None           # the leaf banks' joint trials of a run under a budget
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
         #                                  block's end, the allowance over the budget)
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
@@ -991,6 +992,8 @@ class HierarchicalSearch:
             bank = self._leaf_banks[key] = TimeDomainFilterBank(leaf.read_taps(), leaf.counts,
                                                                 **opts)
             bank._life_calls = self._life_calls.get(key)
+            # under a memory budget, the run its joint trial decides for (RunTrials)
+            bank._trial_run = self._trial_run
             self.timings["setup"] += time.perf_counter() - t0
         name = self._call_profile(root, channel)
         if prof is not None and (new if self._bank_per_profile else name not in bank.profiles):
@@ -1359,6 +1362,9 @@ class HierarchicalSearch:
         # bound memory_budget states for it)
         self._block_held[id(root)] = block_held = []
         self._blocks[id(root)] = blocks = []
+        # A key's joint trial is one decision for the run, as without a budget: its stake
+        # counts the later blocks' leaves, and what it settles holds for them (RunTrials).
+        self._trial_run = _banktrial.RunTrials()
         start = 0
         try:
             while start < len(units):
@@ -1400,6 +1406,10 @@ class HierarchicalSearch:
                     built_templates += unit_templates[stop]
                     block_build = measured
                     stop += 1
+                # the leaves of later blocks, whose calls a trial of this block stakes
+                self._trial_run.later = [
+                    (lf.counts, self._two_sided(lf), self._life_calls.get(id(lf), 0))
+                    for ul in unit_leaves[stop:] for lf in ul]
                 block = [child for unit in units[start:stop] for child in unit]
                 block_leaves = [lf for ul in unit_leaves[start:stop] for lf in ul]
                 blocks.append(block)
@@ -1446,6 +1456,7 @@ class HierarchicalSearch:
                         step = held = None
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
+                self._trial_run.end_block()
                 # What the block held at its end: one measurement of its units' banks and
                 # batches with the root batch (its correlation bank, less the root outputs'
                 # spectra it keeps, and its slots for the block's rows). Its parts teach g and
@@ -1519,12 +1530,24 @@ class HierarchicalSearch:
                 self._inner[id(root)]._chan.clear()
             self._chunk_plans.clear()
             self._block_nodes = set()
+            self._trial_run = None
 
     def _inner_nodes(self, node):
         """node (an Inner) and every inner node below it."""
         yield node
         for c in self._kids[id(node)][0]:
             yield from self._inner_nodes(c)
+
+    def _two_sided(self, leaf):
+        """Whether leaf's bank takes its output to be two-sided (TimeDomainFilterBank
+        .two_sided_output): real taps on a series not declared analytic, as leaf_bank builds
+        it."""
+        if leaf.complex_taps:
+            return False
+        analytic = self.leaf_options.get("analytic")
+        if analytic is None:
+            analytic = not self._real_output(self._parent[id(leaf)])
+        return not analytic
 
     def _unit_owners(self, unit, leaves):
         """What a unit of a root's children holds memory through: its leaves' banks (every

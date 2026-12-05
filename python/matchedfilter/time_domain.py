@@ -1201,13 +1201,16 @@ class TimeDomainFilterBank:
         return _partition_templates(self.effective_data_counts, max_batch=self.max_batch_size,
                                     candidate_ns=self._candidate_ns, n_sorted=n_sorted)
 
-    def _single_sizes(self):
+    def _single_sizes(self, longest=None):
         """The block sizes every batch of the bank can run at (keeping at least half the block
         valid where possible, else above its longest data count), smallest first: the joint
-        trial's block-size arms besides the model's layout."""
-        groups, order = self._legacy_layout
-        counts = self.effective_data_counts[order]
-        longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
+        trial's block-size arms besides the model's layout. longest: another longest data
+        count to answer for (a bank of the same options with other templates: a search under
+        a memory budget pricing its later leaves' trial, _banktrial.RunTrials)."""
+        if longest is None:
+            groups, order = self._legacy_layout
+            counts = self.effective_data_counts[order]
+            longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
         good = sorted(int(n) for n in self._choice_ns if int(n) - longest >= int(n) // 2)
         return good or sorted(int(n) for n in self._choice_ns if int(n) > longest)
 

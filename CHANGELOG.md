@@ -22,7 +22,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
   without a budget, and the peaks are those without a budget, bit for bit, for `windows`
   and hooks whose answers do not depend on the order hooks ran in. `on_series` and
   `on_chunk` run once per chunk; `on_peaks` comes block by block; a hook may not run the
-  same search again. Without a budget (the default) nothing changes: every bank is built
+  same search again. A key's joint leaf trial is one decision for the run, as without a
+  budget: its stake counts the later blocks' leaves, a refusal holds for the rest of the run,
+  and a trial begun in a block that ends undecided leaves later blocks on the default rather
+  than preparing their banks again. Without a budget (the default) nothing changes: every bank is built
   once and kept, as low-latency callers want. A GPU search refuses a budget.
 - `TimeDomainFilterBank.keep_series(series)` keeps the block spectra the bank's CPU
   correlations compute of a series for every later correlation of it, until

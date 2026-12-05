@@ -1023,3 +1023,143 @@ def test_every_block_counts_the_middles_correlation_bank():
     assert [held for held, _ in search._block_held[id(root)]] == measured
     assert all(m > fixed for m in measured)
     assert all(size <= 4 for size in sizes) and len(sizes) >= 6, (sizes, pair, fixed)
+
+
+def _trials_on(monkeypatch, rounds="2"):
+    """Joint trials on, from a clean store, with the wall time of a call fixed at 1 s (so a
+    trial's stake is its calls to come, whatever the machine)."""
+    import matchedfilter as mf
+    from matchedfilter import _banktrial
+    monkeypatch.setenv("MF_AUTOTUNE", "1")
+    monkeypatch.setenv("MF_TRIAL_ROUNDS", rounds)
+    monkeypatch.delenv("MF_COST_FILE", raising=False)
+    monkeypatch.setattr(_banktrial, "_call_wall", lambda tr, device: 1.0)
+    mf.clear_autotune_cache()
+
+
+def _first_stake(monkeypatch, root, inputs, budget):
+    """The first stake a trial of the search's leaf banks weighs, from a clean trial store."""
+    import matchedfilter as mf
+    from matchedfilter import _banktrial
+    mf.clear_autotune_cache()
+    stakes = []
+    stake = _banktrial._bank_stake
+
+    def recording(tr, banks, here):
+        stakes.append(stake(tr, banks, here))
+        return stakes[-1]
+    monkeypatch.setattr(_banktrial, "_bank_stake", recording)
+    _search(root, budget).run(inputs)
+    monkeypatch.setattr(_banktrial, "_bank_stake", stake)
+    return next(s for s in stakes if s is not None)
+
+
+def test_a_budgets_trial_stakes_the_calls_of_the_whole_run(monkeypatch):
+    """The first block (one leaf) decides its key's trial with the stake of every leaf of the
+    key over the run -- the stake the unbudgeted search's first batch weighs -- not its own
+    block's calls."""
+    _trials_on(monkeypatch)
+    rng = np.random.default_rng(52)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"))
+    unbudgeted = _first_stake(monkeypatch, root, inputs, None)
+    assert unbudgeted == 6 * 3 * 2                   # six leaves, three chunks, two channels
+    assert _first_stake(monkeypatch, root, inputs, FLOOR) == unbudgeted
+
+
+def _record_tables_and_trials(monkeypatch, search, root):
+    """Per block (numbered from 1): whether each chunk ran as one table, and whether each
+    leaf bank was built in its trial (a block's banks are built before it is numbered: the
+    count of blocks so far, plus one)."""
+    tables, in_trial = {}, {}
+    as_table = HierarchicalSearch._chunks_as_table
+    leaf_bank = HierarchicalSearch.leaf_bank
+
+    def table(self, r):
+        got = as_table(self, r)
+        tables.setdefault(len(self._blocks.get(id(root), ())), []).append(got)
+        return got
+
+    seen = []
+
+    def bank(self, r, leaf, channel=None):
+        b = leaf_bank(self, r, leaf, channel)
+        if not any(o() is b for o in seen):          # as built
+            seen.append(weakref.ref(b))
+            in_trial.setdefault(len(self._blocks.get(id(root), ())) + 1, set()).add(
+                bool(getattr(b, "_in_trial", False)))
+        return b
+    monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", table)
+    monkeypatch.setattr(HierarchicalSearch, "leaf_bank", bank)
+    return tables, in_trial
+
+
+def test_after_a_refusal_later_blocks_are_built_out_of_trial_and_run_on_the_table(monkeypatch):
+    """A trial the run cannot afford is refused in the first block. The refusal settles the
+    key for the run: the later blocks' banks are built on the default, out of trial, and
+    every chunk of theirs runs as one table from the first."""
+    from matchedfilter import _choice
+    _trials_on(monkeypatch)
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: False)
+    rng = np.random.default_rng(53)
+    root = _two_levels(rng, ("A",))
+    search = _search(root, FLOOR)
+    tables, in_trial = _record_tables_and_trials(monkeypatch, search, root)
+    search.run(_inputs(rng, ("A",)))
+    assert in_trial[1] == {True}                     # the first block's bank asked
+    later = [b for b in tables if b > 1]
+    assert later and all(in_trial[b] == {False} for b in later), in_trial
+    assert all(all(tables[b]) for b in later), tables
+    assert search._trial_run is None                 # nothing kept after the run
+
+
+def _count_candidate_builds(monkeypatch, search, root):
+    """Per block, the candidate layouts (rank 1 and up) the leaf banks built."""
+    built = {}
+    setup_of = TimeDomainFilterBank._setup_of
+
+    def counting(self, r, began):
+        if r:
+            block = len(search._blocks.get(id(root), ()))
+            built[block] = built.get(block, 0) + 1
+        return setup_of(self, r, began)
+    monkeypatch.setattr(TimeDomainFilterBank, "_setup_of", counting)
+    return built
+
+
+def test_a_trial_begun_in_one_block_is_not_prepared_again_in_the_next(monkeypatch):
+    """A trial the run affords begins in the first block and, with more rounds to play than
+    the block has chunks, has not decided when the block ends: later blocks' banks run the
+    default rather than join the rounds, so no later block builds candidate layouts."""
+    from matchedfilter import _choice
+    _trials_on(monkeypatch, rounds="50")
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+    rng = np.random.default_rng(54)
+    root = _two_levels(rng, ("A",))
+    search = _search(root, FLOOR)
+    built = _count_candidate_builds(monkeypatch, search, root)
+    search.run(_inputs(rng, ("A",)))
+    assert built and set(built) == {1}, built
+
+
+def test_a_budget_builds_no_more_candidate_layouts_than_no_budget(monkeypatch):
+    """With every trial step affordable and rounds left over, the budgeted run builds no more
+    candidate layouts than the unbudgeted one (which prepares the banks its rounds sample)."""
+    from matchedfilter import _choice
+    _trials_on(monkeypatch, rounds="50")
+    monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+    rng = np.random.default_rng(55)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    totals = {}
+    for budget in (None, FLOOR):
+        import matchedfilter as mf
+        mf.clear_autotune_cache()
+        search = _search(root, budget)
+        built = _count_candidate_builds(monkeypatch, search, root)
+        search.run(inputs)
+        totals[budget] = sum(built.values())
+        monkeypatch.undo()
+        _trials_on(monkeypatch, rounds="50")
+        monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
+    assert 0 < totals[FLOOR] <= totals[None], totals

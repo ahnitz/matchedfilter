@@ -40,12 +40,60 @@ def _trial_key(bank):
     key was judged on timed calls alone, and named the device as given (None for MF_DEVICE's,
     so a CPU job and a GPU job shared it): it is not read. The device is the one the bank
     runs on (_device_name)."""
+    return _key_of(bank, bank._trial_cands, bank.two_sided_output)
+
+
+def _key_of(bank, cands, two_sided):
+    """The trial key of a bank of bank's device, threshold and false-dismissal budget with
+    these block-size candidates and two-sidedness (_trial_key)."""
     key = "bank-cost|%s|%s|%g|%g" % (_device_name(bank.device),
-                                     ",".join(str(n) for n in bank._trial_cands),
+                                     ",".join(str(n) for n in cands),
                                      float(bank.threshold), float(bank.false_dismissal))
     # A bank whose gates see half its output power (two_sided_output) runs other chains at
     # other costs: its arms are a trial of their own.
-    return key + "|two-sided" if bank.two_sided_output else key
+    return key + "|two-sided" if two_sided else key
+
+
+class RunTrials:
+    """The joint trials of the leaf banks of one run of a search under a memory budget, which
+    builds its banks block by block: a key's trial is one decision for the run, as without a
+    budget, where every bank of the key is in the run's first batch.
+
+    The search sets ``later`` at each block to the leaves of its later blocks, whose calls a
+    block's trial stakes as the key's (_bank_stake), so the stake is the run's, not the
+    block's. ``settled`` holds the keys the run has settled -- a trial the run could not afford,
+    or one begun in a block that ended before it decided -- and the arm their later banks take
+    (_bank_lock): they are built out of trial and run on the table from their first chunk.
+    Nothing here outlives the run: what a block-sized view settled is not a lock a later run
+    inherits (the unbudgeted path stores no refusal either), and a trial begun stays open in
+    the process store, as it does without a budget."""
+
+    def __init__(self):
+        self.later = []         # (tap counts, two-sided, calls in the run) of later leaves
+        self.settled = {}       # trial key -> the arm the run's later banks take
+        self.started = set()    # trial keys whose rounds began in this run
+
+    def end_block(self):
+        """Settle, for the rest of the run, every key whose trial began in the block and has
+        not decided: a later block's banks are new, and joining the rounds would prepare
+        their candidate layouts again."""
+        for key in self.started:
+            tr = _trial._TRIALS.get(key)
+            if key not in self.settled and (tr is None or tr.winner is None):
+                self.settled[key] = _trial.DEFAULT
+
+    def later_calls(self, bank):
+        """The calls the run's later leaves of bank's trial key get (bank stands for the
+        key's device, threshold and false-dismissal budget)."""
+        from .time_domain import _BLOCK_TRIAL_RANKS     # (time_domain imports this module)
+        key = _trial_key(bank)
+        total = 0
+        for counts, two_sided, calls in self.later:
+            longest = int(np.max(np.ceil(np.asarray(counts) / bank.rate_ratio))) if len(counts) else 0
+            cands = tuple(bank._single_sizes(longest)[:_BLOCK_TRIAL_RANKS - 1]) + ("model",)
+            if _key_of(bank, cands, two_sided) == key:
+                total += int(calls)
+        return total
 
 
 def _device_name(device):
@@ -159,6 +207,10 @@ def _bank_stake(tr, banks, here):
             return None
         before = int(getattr(b, "_calls_seen", 0)) - int(here.get(id(b), 0))
         left += max(int(life) - before, 0)
+    # under a memory budget, the run's later blocks' banks of the key too (RunTrials)
+    run = getattr(banks[0], "_trial_run", None)
+    if run is not None:
+        left += run.later_calls(banks[0])
     return float(wall) * left
 
 
@@ -266,8 +318,15 @@ def _bank_judge(bank):
 
 
 def _bank_lock(bank):
-    """A bank's trial's lock (_trial.winner) as the bank reads it: reached in this process, or
-    a stored record judged with the bank's own life (_bank_judge); None while its trial is open."""
+    """A bank's trial's lock (_trial.winner) as the bank reads it: the arm its search's run
+    under a memory budget settled for its key (RunTrials), else one reached in this process,
+    or a stored record judged with the bank's own life (_bank_judge); None while its trial is
+    open."""
+    run = getattr(bank, "_trial_run", None)
+    if run is not None:
+        arm = run.settled.get(_trial_key(bank))
+        if arm is not None:
+            return arm
     return _trial.winner(_trial_key(bank), _bank_judge(bank))
 
 
@@ -515,12 +574,21 @@ def _joint_round(jobs):
             ready = ch.afford(getattr(tr, "_round_cost", None), stake)
         if not ready:
             # the trial cannot be afforded now: these banks run the default for their life
-            # (nothing stored); the trial stays open, and the next search's banks ask again
+            # (nothing stored); the trial stays open, and the next search's banks ask again.
+            # Under a memory budget the refusal settles the key for the run (RunTrials): the
+            # stake was the run's, so later blocks' banks need not ask again.
+            arm = tr.winner if tr.winner is not None else _trial.DEFAULT
             for b in banks:
                 if b._in_trial:
-                    b._lock_arm(tr.winner if tr.winner is not None else _trial.DEFAULT)
+                    b._lock_arm(arm)
+            run = getattr(banks[0], "_trial_run", None)
+            if run is not None:
+                run.settled[key] = arm
             continue
         tr._started = True
+        run = getattr(banks[0], "_trial_run", None)
+        if run is not None:
+            run.started.add(key)
 
         # An arm's cost over the round's banks' lives: the setup its lock makes them pay beyond
         # the cheapest arm's (the sampled banks' median per template, _setup_estimate), plus
