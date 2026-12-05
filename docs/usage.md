@@ -340,6 +340,16 @@ and the search cannot tell: about chunk k it has seen only the first block's `on
 for earlier chunks, and no `on_chunk` at all (`on_chunk` runs after a chunk's last block,
 when every chunk has been asked about).
 
+A budget pays where the leaf banks are most of the memory, and costs memory where they
+are not, since what the run keeps grows with the number of chunks. Measured on one CPU
+core, two detectors, production settings:
+
+| bank, one root | no budget | budget | wall time |
+|---|---|---|---|
+| 24 middles over 109,542 complex fine filters, 8 x 1024 s | 5.6 GiB | 2.0 GiB at 1 GiB, 1.8 GiB at the floor | equal within 3% |
+| the same, 24 x 1024 s | 5.9 GiB | 2.8 GiB at 1 GiB, 2.4 GiB at the floor | equal within 3% |
+| 24 middles over 3992 fine filters, 50 x 512 s | 1.4 GiB | 1.9 GiB at 256 MiB, 1.8 GiB at the floor | equal within 3% |
+
 A leaf's taps may be a loader, so a caller need not hold every leaf's taps either:
 `Leaf(lambda: read_rows(group), counts, complex_taps=True)`. The search calls it when it
 builds the leaf's bank and keeps nothing it returns beyond what the bank holds. A budget
