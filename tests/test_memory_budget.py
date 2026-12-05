@@ -1233,10 +1233,9 @@ def test_a_budget_builds_no_more_candidate_layouts_than_no_budget(monkeypatch):
         import matchedfilter as mf
         mf.clear_autotune_cache()
         search = _search(root, budget)
-        built = _count_candidate_builds(monkeypatch, search, root)
-        search.run(inputs)
+        # the counter for this run alone (the fixtures' patches stay)
+        with monkeypatch.context() as patch:
+            built = _count_candidate_builds(patch, search, root)
+            search.run(inputs)
         totals[budget] = sum(built.values())
-        monkeypatch.undo()
-        _trials_on(monkeypatch, rounds="50")
-        monkeypatch.setattr(_choice.Choice, "afford", lambda self, upcoming, stake: True)
     assert 0 < totals[FLOOR] <= totals[None], totals
