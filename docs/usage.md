@@ -307,15 +307,20 @@ Each root's direct children then run in consecutive blocks: a block's leaf banks
 built, the block runs over every chunk of the input, and its banks are released before
 the next block's are built. A block is made of units (a child, or the two middles of a
 packed pair), built one at a time and measured. The first block is one unit, which
-measures how much a block grows from its build to its end; after that a unit joins a block
-only if the block's measured bytes and the unit's prediction (the mean bytes a template so
-far), each grown by that factor, fit the budget. The budget covers, at a block's end, its
-leaf banks, the inner batches below its middles, the root batch's rows for its middles and
-the root batch's correlation bank (every middle's spectra: 38 MB for a top of 100 middles of
-up to 3337 taps). A block exceeds it only by what its last unit exceeded
-its prediction (and by growth beyond the measured factor), never because of earlier units;
-a unit alone above the budget runs alone (a budget below the smallest unit runs one at a
-time). Identical units make identical blocks. Outside it are the caller's own
+calibrates how much a block grows from its build to its end; after that a unit joins a
+block only if the block's measured bytes and the unit's prediction (the mean bytes a
+template so far), each grown by that factor, fit the budget with the middles' correlation
+bank and rows. The budget covers what a block holds at its end: its leaf banks, the inner
+batches below its middles, the root batch's rows for its middles and the root batch's
+correlation bank (every middle's spectra: 38 MB for a top of 100 middles of up to 3337
+taps). A block exceeds it only by what its last unit exceeded its prediction (times the
+growth factor), by growth beyond that factor, by the correlation bank's growth at its first
+correlations (once, in the first block that correlates middles) and by the row slots'
+alignment (bytes) -- never because of earlier units; a unit alone above the budget runs
+alone (a budget below the smallest unit runs one at a time). Identical units make
+identical blocks. The budget bounds what a block holds at its end, not the process's peak:
+building a unit makes temporaries it does not keep, 15% to 45% of what it then holds on the
+shapes measured. Outside it are the caller's own
 data and what the run keeps so that nothing is computed twice: the root's output for every
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). Nor does it cover the search's read-only copies of the roots'

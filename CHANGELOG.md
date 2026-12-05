@@ -13,8 +13,11 @@ Alpha releases may change the API. Pin a version for reproducible work.
   run. A block's units are built one at a time and measured by ownership; a unit joins if
   the block's measured bytes and its prediction (the mean bytes a template so far), grown
   by the growth measured from build to end, fit with the middles' correlation bank and
-  rows. A block exceeds the budget only by what its last unit exceeded its prediction; a
-  budget below one unit runs one at a time. Each chunk's root output is computed once and
+  rows. What a block holds at its end exceeds the budget only by what its last unit
+  exceeded its prediction (times that growth), by growth beyond it, by the correlation
+  bank's growth at its first correlations and by the row slots' alignment; a budget below
+  one unit runs one at a time. The budget bounds what a block holds at its end; building a
+  unit makes temporaries beyond it. Each chunk's root output is computed once and
   kept for the run; each middle is correlated once per chunk and channel, paired as
   without a budget, and the peaks are those without a budget, bit for bit, for `windows`
   and hooks whose answers do not depend on the order hooks ran in. `on_series` and
