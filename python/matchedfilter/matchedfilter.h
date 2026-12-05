@@ -107,6 +107,8 @@ int ap_mf_correlate_series_continuous_real(ap_mf_plan *p, const float *series,
 int ap_mf_keep_series(ap_mf_plan *p, const float *series, size_t nseries, int real);
 /* Forget every kept series and free their spectra. */
 void ap_mf_release_series(ap_mf_plan *p);
+/* Starts compared while finding kept series' missing blocks, so far (a test's work count). */
+size_t ap_mf_kept_compares(const ap_mf_plan *p);
 /* The bytes the kept spectra hold: 2n floats per kept block. */
 size_t ap_mf_kept_bytes(const ap_mf_plan *p);
 

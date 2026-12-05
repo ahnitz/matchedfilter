@@ -439,8 +439,14 @@ def test_identical_middles_take_identical_blocks_run_after_run_and_in_a_fresh_pr
     assert sizes[0][0] == 2 and all(s == 6 for s in sizes[0][1:-1]) and sizes[0][-1] <= 6, sizes
     assert all(s == sizes[0] for s in sizes), sizes
     here = os.path.dirname(os.path.abspath(__file__))
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
-    got = subprocess.run([sys.executable, "-c", "import json, test_memory_budget as t; "
+    # the fresh process runs as the suite does: the fixed cost models (conftest's
+    # _fixed_costs), no trials, none of the developer's MF_* settings
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MF_")}
+    env.update(MF_AUTOTUNE="0", PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    got = subprocess.run([sys.executable, "-c",
+                          "import json, fixed_costs, test_memory_budget as t\n"
+                          "from _pytest.monkeypatch import MonkeyPatch\n"
+                          "fixed_costs.apply(MonkeyPatch())\n"
                           "print(json.dumps(t._identical_blocks()))"],
                          cwd=here, env=env, capture_output=True, text=True, check=True)
     assert json.loads(got.stdout.strip().splitlines()[-1]) == sizes
@@ -937,28 +943,24 @@ def test_a_middle_without_series_is_told_apart_from_another_blocks_middle():
         _search(root, FLOOR).run(inputs, windows=windows, on_peaks=read(by_id[251]))
 
 
-def test_keeping_a_series_takes_time_linear_in_its_blocks():
-    """The first correlation of a kept series transforms and keeps its blocks: four times
-    the blocks (2^20 to 2^22 samples in blocks of 256, about 26,000 at the most) take about
-    four times as long, not the sixteen a pairwise scan for repeated starts took."""
-    import time
+def test_finding_a_kept_series_missing_blocks_compares_each_start_once():
+    """The first correlation of a kept series finds which of its blocks are missing in one
+    pass over the layout's starts (they come ascending): about 4,300 blocks of 256 samples
+    over 2^20 samples take one comparison each (MF.kept_compares counts them), not the
+    millions a pairwise scan for repeated starts made."""
     rng = np.random.default_rng(50)
     rows = np.stack([rng.standard_normal(101).astype(np.float32) for _ in range(2)])
     bank = TimeDomainFilterBank(rows, engine="corr", device="cpu", fft_lengths=(256,))
-    first = {}
-    for size in (1 << 20, 1 << 22):
-        x = rng.standard_normal(size).astype(np.float32)
-        out = np.zeros((1, size), np.complex64)
-        bank.correlate_series(x, out=out, templates=[0])
-        times = []
-        for _ in range(2):
-            bank.keep_series(x)
-            t0 = time.perf_counter()
-            bank.correlate_series(x, out=out, templates=[0])
-            times.append(time.perf_counter() - t0)
-            bank.release_series()
-        first[size] = min(times)
-    assert first[1 << 22] < 8 * first[1 << 20], first
+    x = rng.standard_normal(1 << 20).astype(np.float32)
+    out = np.zeros((1, len(x)), np.complex64)
+    plan = bank._groups[0].get_correlation_plan()._continuous_plan()
+    bank.keep_series(x)
+    before = plan.kept_compares()
+    bank.correlate_series(x, out=out, templates=[0])
+    blocks = bank.kept_series_bytes // (8 * bank._groups[0].n)
+    assert blocks > 4000
+    assert plan.kept_compares() - before == blocks
+    bank.release_series()
 
 
 def _held_at_block_ends(search, root, inputs):
