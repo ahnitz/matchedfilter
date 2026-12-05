@@ -1529,3 +1529,54 @@ def test_a_series_call_on_part_of_the_templates_reads_its_own_data(q15, history)
         assert want[0].size > 0
         for g, w in zip(got, want):
             np.testing.assert_array_equal(g, w, err_msg=f"templates [{t0}, {t0 + nt})")
+
+
+def test_a_run_after_a_series_call_needs_its_data_set_again():
+    """A series call's blocks are not data a later run may read: once it returns, run() on
+    those rows fails until set_data gives them data, and then gives what a plan that only ever
+    held that data gives. Before 2026-12-05 the run read what each tier last held: the series'
+    blocks in some tiers, and in a screener bank set after the call rows never written (three
+    identical plans gave 308, 140 and 17 peaks)."""
+    templates, s0, s1, series = _subset_inputs()
+    rng = np.random.default_rng(31)
+    data = ((rng.standard_normal((_SUB_NBLK, _SUB_N)) + 1j * rng.standard_normal((_SUB_NBLK, _SUB_N)))
+            * np.sqrt(_SUB_N / 2.0)).astype(np.complex64)
+    starts = (np.arange(_SUB_NBLK) * _SUB_STEP).astype(np.uintp)
+    low, high = np.full(_SUB_NBLK, 128, np.uintp), np.full(_SUB_NBLK, _SUB_N - 128, np.uintp)
+
+    def plan():
+        h = _core.HMF(_SUB_N, _SUB_NBLK, _SUB_NT, list(_SUB_CHAIN), _SUB_NBLK, _SUB_N)
+        h.set_reference(np.ones(_SUB_N, dtype=np.float32))
+        h.set_template_batch(0, templates)
+        h.set_thresholds([2.0, 2.5, 3.0])
+        return h
+
+    def screen(h):
+        assert h.set_tier0_clusters(s0, _SUB_OFF0, _SUB_MEMBERS, 0)
+        assert h.set_tier1_clusters(s1, _SUB_OFF1, _SUB_MEMBERS, 0)
+
+    def run(h):
+        size = _SUB_NBLK * _SUB_NT * (_SUB_N // 256)
+        index, value = np.zeros(size, np.int64), np.zeros(size, np.complex64)
+        counts = np.zeros(_SUB_NBLK * _SUB_NT, np.int32)
+        h.run(0, _SUB_NBLK, 0, _SUB_NT, 256, 3.0, 0, _SUB_N, index, value,
+              np.zeros(size, np.float32), counts)
+        return index, value, counts
+
+    want = plan()
+    screen(want)
+    want.set_data_batch(0, data)
+    want = run(want)
+    h = plan()
+    h.set_data_batch(0, data)
+    h.run_series_sparse(series[0], starts, low, high, 0, _SUB_NT, 256, 3.0, None)
+    h.set_template(7, templates[7])                 # the screeners go, and are set again
+    screen(h)
+    with pytest.raises(RuntimeError):
+        run(h)
+    h.set_data_batch(0, data)
+    for got, w in zip(run(h), want):
+        np.testing.assert_array_equal(got, w)
+    fresh = plan()
+    with pytest.raises(RuntimeError):                # rows never given data
+        run(fresh)

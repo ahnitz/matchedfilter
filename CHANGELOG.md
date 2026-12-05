@@ -152,6 +152,13 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Fixed
 
+- `_core.HMF.run` on data rows whose data a series call replaced, or that were never given
+  data, fails instead of reading what each tier last held. A series call's blocks are not
+  data a later `run` may read (`HierarchicalFilter.run` already asked for `set_data` again);
+  a caller of the compiled plan that ran `run` after a series call without setting data again
+  read the series' blocks in some tiers and, in a screener bank set since the series call,
+  rows never written (three identical plans gave 308, 140 and 17 peaks). `HierarchicalFilter`,
+  `TimeDomainFilterBank` and searches never ran such a call.
 - A series call on part of the templates (`run_series` with `templates=`) of a hierarchical
   plan with shared screeners could miss peaks. Such a call runs the screened tiers on their
   own copies of the data, but the blocks of a series call reached only the screener banks, so

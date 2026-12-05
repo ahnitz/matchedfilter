@@ -1043,6 +1043,20 @@ static int set_data_tiers(ap_hmf_plan *p,int d,const float *spec,int eager){
   }
   return 0;
 }
+/* A series call is over: its blocks are not data rows a later call may run on. Rows 0..g-1
+   drop the caller's samples and the call's spectra (rows set with ap_hmf_set_data keep
+   theirs only where no block replaced them), so a run on them fails until data are set again
+   (ap_hmf_run) rather than read what the tiers last held: an earlier block, or, in a screener
+   bank set since, rows never written. */
+static void hmf_series_done(ap_hmf_plan *p,int g){
+  const size_t row=2*p->n;
+  for(int j=0;j<g && j<p->nd;j++){
+    p->dtime[j]=NULL;
+    if(p->dspec[j] && !(p->dcopy && p->dspec[j]==p->dcopy+(size_t)j*row)){
+      p->dspec[j]=NULL; p->dready[j]=0;
+    }
+  }
+}
 int ap_hmf_set_data(ap_hmf_plan *p,int d,const float *spec){
   if(!p||d<0||d>=p->nd||!spec) return -1;
   /* The plan owns what it reads: the refine ingests the full spectrum lazily, long
@@ -1558,7 +1572,7 @@ int ap_hmf_run_series(ap_hmf_plan *p,
     for(int j=0;j<g;j++)
       if(hmf_nbins_phased(p,binsize,win_start[b0+j],win_end[b0+j],
                           bin_phase?bin_phase[b0+j]:0u)!=nb0){
-        for(int u=0;u<g;u++) p->dtime[u]=NULL;
+        hmf_series_done(p,g);
         return -1;
       }
     p->bph = bin_phase ? bin_phase+b0 : NULL;    /* rows 0..g-1 are blocks b0..b0+g-1 */
@@ -1566,7 +1580,7 @@ int ap_hmf_run_series(ap_hmf_plan *p,
                      peaks+(size_t)b0*nt*nb0,counts?counts+(size_t)b0*nt:NULL,
                      win_start[b0],win_end[b0]);
     p->bph = NULL;
-    for(int j=0;j<g;j++) p->dtime[j]=NULL;   /* the caller's series is not held past the call */
+    hmf_series_done(p,g);                    /* the caller's series is not held past the call */
     if(r<0) return -1;
     total+=r;
     b0+=g;
@@ -1933,6 +1947,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
     }
     c0=c1;
   }
+  for(int i=0;i<njobs;i++) if(jobs[i].p) hmf_series_done(jobs[i].p,jobs[i].p->dgroup);
   free(slab_pk); free(slab_cnt); free(nb0); free(caps); free(b0);
   return 0;
 
@@ -1940,7 +1955,7 @@ fail:
   for(int i=0;i<njobs;i++){
     if(jobs[i].p){
       jobs[i].p->bph=NULL; jobs[i].p->sparse=0;
-      for(int j=0;j<jobs[i].p->dgroup;j++) jobs[i].p->dtime[j]=NULL;
+      hmf_series_done(jobs[i].p,jobs[i].p->dgroup);
     }
     free(jobs[i].out_flat); free(jobs[i].out_idx); free(jobs[i].out_val);
     jobs[i].out_flat=NULL; jobs[i].out_idx=NULL; jobs[i].out_val=NULL;
@@ -2446,6 +2461,7 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
   if(!p||nd<1||nt<1||!binsize) return 0;
   if(!ap_range_ok(d0,nd,p->nd)||!ap_range_ok(t0,nt,p->nt)) return -1;
   for(int t=t0;t<t0+nt;t++) if(p->tready[t]==2) return -1;   /* stale since a reference change */
+  for(int d=d0;d<d0+nd;d++) if(!p->dspec[d]) return -1;      /* no data (hmf_series_done) */
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   const size_t n=p->n;
