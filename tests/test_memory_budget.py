@@ -375,7 +375,8 @@ def _per_template_stand_in(scale=1e6):
 
 def test_after_the_first_block_the_measured_bytes_size_the_next(monkeypatch):
     """At 1 MB a template (a stand-in measurement): with a budget that holds everything, the
-    first block is one unit (to measure growth) and the second every other; with a budget
+    first unit of each kind (the leaf below the root, the first pair of middles) is a block
+    alone, to measure its growth, and the third block holds every other unit; with a budget
     that holds two middles' leaf banks with the root batch's rows for them, every later
     block holds exactly two middles."""
     monkeypatch.setattr(search_module, "_held_bytes", _per_template_stand_in())
@@ -384,7 +385,7 @@ def test_after_the_first_block_the_measured_bytes_size_the_next(monkeypatch):
     inputs = _inputs(rng, ("A",), nblocks=1)
     search = _search(root, 1 << 50)
     search.run(inputs)
-    assert [len(b) for b in search._blocks[id(root)]] == [1, 5]
+    assert [len(b) for b in search._blocks[id(root)]] == [1, 2, 3]
     # the root batch's correlation bank measures 0 here (no templates), so two middles'
     # leaf banks (6 templates) and their row fill the budget
     search = _search(root, 6e6 + N * 8 + 1)
@@ -468,8 +469,8 @@ def test_slowly_rising_tap_lengths_pack_into_few_blocks():
 
 def test_one_odd_unit_does_not_price_the_rest():
     """A one-template leaf of long taps below the root, first, then identical middles: the
-    middles are predicted at the mean bytes a template over every template measured, so the
-    odd unit does not make them run one pair a block."""
+    middles are predicted at the mean bytes a template of the middles measured, so the odd
+    unit does not make them run one pair a block."""
     root = _identical_middles()
     rng = np.random.default_rng(46)
     root.children.insert(0, Leaf(_complex_taps(rng, (2001,)), (2001,), node_id="odd"))
@@ -531,6 +532,34 @@ def test_blocks_are_sized_for_the_growth_measured_from_build_to_end(monkeypatch)
     search.run(_inputs(np.random.default_rng(47), ("A",), nblocks=1))
     held = [total for total, _ in search._block_held[id(root)]]
     assert len(held) > 2 and all(total <= budget for total in held[1:]), (held, budget)
+
+
+def test_each_kind_of_unit_is_sized_for_its_own_growth(monkeypatch):
+    """A leaf below the root whose bytes do not grow, then middles whose bytes triple from a
+    unit's build to any later look (a stand-in measurement): the first pair of middles runs
+    alone and measures the middles' growth, rather than being priced at the leaf's, and every
+    later block stays within the budget."""
+    seen = set()
+
+    def growing(owners):
+        total = 0
+        for o in owners:
+            n = getattr(o, "n_templates", 0)
+            total += n * int(1e6) * (3 if n != 1 and id(o) in seen else 1)
+            seen.add(id(o))
+        return total
+    monkeypatch.setattr(search_module, "_held_bytes", growing)
+    middles = _identical_middles(npairs=6)
+    rng = np.random.default_rng(48)
+    root = Root(middles.spectrum, middles.band, profile=middles.profile, node_id="r",
+                children=[Leaf(_complex_taps(rng, (61,)), (61,), node_id="direct")]
+                + list(middles.children))
+    budget = 3 * 6e6 * 2.5 + 3 * N * 8         # about two and a half pairs at their end size
+    search = _search(root, budget)
+    search.run(_inputs(rng, ("A",), nblocks=1))
+    assert [len(b) for b in search._blocks[id(root)]][:2] == [1, 2]
+    held = [total for total, _ in search._block_held[id(root)]]
+    assert len(held) > 3 and all(total <= budget for total in held[2:]), (held, budget)
 
 
 def test_a_taps_loader_is_called_once_a_build_and_gives_the_array_form():

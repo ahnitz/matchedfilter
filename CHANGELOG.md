@@ -10,11 +10,13 @@ Alpha releases may change the API. Pin a version for reproducible work.
   root's direct children run in consecutive blocks (packed pairs of middles kept whole),
   each block's leaf banks built just before it runs over every chunk and released after,
   with nothing left for the garbage collector, also when a hook or an interrupt stops the
-  run. A block's units are built one at a time and measured by ownership; a unit joins if
-  the block's measured bytes and its prediction (the mean bytes a template so far), grown
-  by the growth measured from build to end, fit with the middles' correlation bank and
-  rows. What a block holds at its end exceeds the budget only by what its last unit
-  exceeded its prediction (times that growth), by growth beyond it, by the correlation
+  run. A block's units are built one at a time and measured by ownership; the first unit
+  of each kind (a leaf directly below the root, a row of middles) runs alone, to measure
+  that kind's growth from build to end; then a unit joins if the block's measured bytes
+  and its prediction (its kind's mean bytes a template so far), each grown by its kind's
+  growth, fit with the middles' correlation bank and rows. What a block holds at its end
+  exceeds the budget only by what its last unit exceeded its prediction (times that
+  growth), by growth beyond it, by the correlation
   bank's growth at its first correlations and by the row slots' alignment; a budget below
   one unit runs one at a time. The budget bounds what a block holds at its end; building a
   unit makes temporaries beyond it. Each chunk's root output is computed once and
@@ -27,7 +29,8 @@ Alpha releases may change the API. Pin a version for reproducible work.
   `on_chunk` run once per chunk; `on_peaks` comes block by block; a hook may not run the
   same search again. A key's joint leaf trial is one decision for the run, as without a
   budget: its stake counts the later blocks' leaves, a refusal holds for the rest of the run,
-  and a trial begun in a block that ends undecided leaves later blocks on the default rather
+  and a trial begun in a block that ends undecided leaves later blocks on its current base
+  (the default in its first pass) rather
   than preparing their banks again. Without a budget (the default) nothing changes: every bank is built
   once and kept, as low-latency callers want. A GPU search refuses a budget.
 - `TimeDomainFilterBank.keep_series(series)` keeps the block spectra the bank's CPU

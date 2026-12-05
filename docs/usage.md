@@ -306,15 +306,16 @@ search = HierarchicalSearch([root], threshold=6.0, leaf_options=dict(binsize=204
 Each root's direct children then run in consecutive blocks: a block's leaf banks are
 built, the block runs over every chunk of the input, and its banks are released before
 the next block's are built. A block is made of units (a child, or the two middles of a
-packed pair), built one at a time and measured. The first block is one unit, which
-calibrates how much a block grows from its build to its end; after that a unit joins a
-block only if the block's measured bytes and the unit's prediction (the mean bytes a
-template so far), each grown by that factor, fit the budget with the middles' correlation
-bank and rows. The budget covers what a block holds at its end: its leaf banks, the inner
+packed pair), built one at a time and measured. Units of the two kinds -- a leaf
+directly below the root, a row of middles -- grow differently, so the first unit of each
+kind is a block alone, which calibrates how much that kind grows from its build to a
+block's end; after that a unit joins a block only if the block's measured bytes and the
+unit's prediction (its kind's mean bytes a template so far), each grown by its kind's
+factor, fit the budget with the middles' correlation bank and rows. The budget covers what a block holds at its end: its leaf banks, the inner
 batches below its middles, the root batch's rows for its middles and the root batch's
 correlation bank (every middle's spectra: 38 MB for a top of 100 middles of up to 3337
-taps). A block exceeds it only by what its last unit exceeded its prediction (times the
-growth factor), by growth beyond that factor, by the correlation bank's growth at its first
+taps). A block exceeds it only by what its last unit exceeded its prediction (times its
+kind's growth factor), by growth beyond those factors, by the correlation bank's growth at its first
 correlations (once, in the first block that correlates middles) and by the row slots'
 alignment (bytes) -- never because of earlier units; a unit alone above the budget runs
 alone (a budget below the smallest unit runs one at a time). Identical units make
