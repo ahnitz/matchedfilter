@@ -334,9 +334,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
   configured it (`HMF.release_unused`): the per-template rows of the gate tiers that shared
   screeners run (tier 0, and tier 1 with Tier-1 screeners, with tier 1's Q15 rows), and the
   candidate screeners its chain choice kept. A call that reads a freed tier (one on part of the
-  templates, a dump, the screeners cleared, a direct refine turned on on that tier, a template
-  set) has the plan make its rows again, the same values, from the full-resolution templates
-  it holds; results are unchanged (`tools/golden.py`, 23,541 arrays, identical). The Q15
+  templates, the screeners cleared, a direct refine turned on on that tier, a template set)
+  has the plan make its rows again, the same values, from the full-resolution templates it
+  holds; a plan under `MF_HMF_DUMP`, whose dump runs the tiers on their own rows, frees none.
+  Results are unchanged (`tools/golden.py`, 23,541 arrays, identical). The Q15
   screen's maxima are made only under `MF_HMF_DUMP`/`MF_HMF_TRACE`, their one reader. A
   leaf bank of the 171,828-template search with two profiles (chain 64, 128, 256) held
   14.2 KB per filter and profile, against 17.1 KB (groups 49 and 220; heap given back when
