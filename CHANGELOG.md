@@ -31,7 +31,7 @@ Alpha releases may change the API. Pin a version for reproducible work.
   the allocator's size of every block they own, buffers made on first use once they exist,
   so it is what the heap gives up for them, not a size worked out from their dimensions. A
   leaf bank of the 171,828-template search (group 49: 4,594 filters, two profiles) held
-  130.26 MB by it; building it took 130.42 MB of the heap and deleting it gave 130.22 MB back.
+  130.26 MB by it; building it took 130.41 MB of the heap and deleting it gave 130.21 MB back.
 - `tools/gpu_alloc_trace.py` runs a program with every Vulkan device allocation traced by
   role, whether a kernel or the host ever touched it, and the breakdown at the peak of live
   device memory; a search's arena shows as its blocks, with the largest lease's sections by
@@ -321,6 +321,17 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Performance
 
+- A hierarchical plan frees what its configuration does not read once `_execution_plan` has
+  configured it (`HMF.release_unused`): the per-template rows of the gate tiers that shared
+  screeners run (tier 0, and tier 1 with Tier-1 screeners, with tier 1's Q15 rows), and the
+  candidate screeners its chain choice kept. A call that reads a freed tier (one on part of the
+  templates, a dump, the screeners cleared, a direct refine turned on on that tier, a template
+  set) has the plan make its rows again, the same values, from the full-resolution templates
+  it holds; results are unchanged (`tools/golden.py`, 23,541 arrays, identical). The Q15
+  screen's maxima are made only under `MF_HMF_DUMP`/`MF_HMF_TRACE`, their one reader. A
+  leaf bank of the 171,828-template search with two profiles (chain 64, 128, 256) held
+  14.2 KB per filter and profile, against 17.1 KB (groups 49 and 220; heap given back when
+  the bank is deleted). Steady call times are unchanged.
 - A reader of the cost file (`MF_COST_FILE`) no longer opens and reads it when it is the
   file it read last: it asks for the file's identity (device, inode, size and times; every
   write replaces the file) and reads only when that has changed, so a record another process
