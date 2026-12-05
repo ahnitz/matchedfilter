@@ -515,9 +515,15 @@ def test_after_a_trial_locks_the_losing_layouts_plans_are_freed_without_the_coll
             if not any(getattr(b, "_in_trial", False) for b in banks):
                 after = True
         assert after, "no trial locked"
-        held = {id(g.__dict__.get("_plan")) for b in banks for g in b._groups}
-        alive = [r() for r in seen if r() is not None]
+        # what the banks hold: their groups' plans, and any layout they keep for a later arm
+        held = set()
+        for bank in banks:
+            snaps = [s for s in (bank.__dict__.get("_layouts") or ()) if s is not None]
+            for groups in [bank._groups] + [s.get("_built") or () for s in snaps]:
+                held.update(id(g.__dict__.get("_plan")) for g in groups)
         assert len(seen) > len(held), "the trial built no other layout"
-        assert [p for p in alive if id(p) not in held] == []
+        kept = [p for p in (r() for r in seen) if p is not None and id(p) not in held]
+        assert kept == [], [sorted({type(o).__name__ for o in gc.get_referrers(p)})
+                             for p in kept]
     finally:
         gc.enable()
