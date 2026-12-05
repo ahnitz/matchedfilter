@@ -325,8 +325,11 @@ data and what the run keeps so that nothing is computed twice: the root's output
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). Nor does it cover the search's read-only copies of the roots'
 profiles (a fine-grid reference per root and profile, about 4 MB each in production). The
-peaks are those without a budget, bit for bit, for a `windows` and hooks whose answers do
-not depend on the order in which hooks have run. `on_peaks` is called block by
+peaks are those without a budget, bit for bit, when every call runs the same arm of its
+key's joint leaf trial (`MF_AUTOTUNE=0`, or the key's trial already settled), for a
+`windows` and hooks whose answers do not depend on the order in which hooks have run.
+While a trial is open, the budgeted run may run another arm -- an equally valid
+configuration -- on some chunks, as any two runs with an open trial may. `on_peaks` is called block by
 block, each block over every chunk, and `on_series` and `on_chunk` once per chunk (see
 `HierarchicalSearch.run` for the order). A hook reads the root's series and those of the
 middles of its leaf's block (`PeaksContext.series` raises `ValueError` for another

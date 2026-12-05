@@ -823,11 +823,14 @@ class HierarchicalSearch:
         covers x 8n bytes, about 8 N n / (n - taps + 1) bytes, two to four times the root
         output for each group), the search's read-only copies of the roots' profiles (one per
         root and profile: a fine-grid reference, about 4 MB each in production), nor the
-        caller's own data. The results are those without a budget, bit for bit, for
-        ``windows`` and hooks whose answers do not depend on the order in which hooks have
-        run; :meth:`run` says what a ``windows`` that depends on earlier hooks sees under a
-        budget (for example on ``on_chunk``: no call before the last block). CPU searches
-        only.
+        caller's own data. The results are those without a budget, bit for bit, when
+        every call runs the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the
+        key's trial already settled), for ``windows`` and hooks whose answers do not depend
+        on the order in which hooks have run. While a trial is open, the budgeted run may
+        run another arm -- an equally valid configuration, whose peaks may differ slightly --
+        on some chunks, as any two runs with an open trial may. :meth:`run` says what
+        a ``windows`` that depends on earlier hooks sees under a budget (for example on
+        ``on_chunk``: no call before the last block). CPU searches only.
 
     Raises
     ------
@@ -1197,8 +1200,11 @@ class HierarchicalSearch:
         ``on_peaks`` for earlier chunks only (not every block's, as without a budget), no
         ``on_chunk`` at all before the last block (``on_chunk`` runs after a chunk's last
         block, by which time every chunk has been asked about), and every ``on_series`` up
-        to chunk k. The peaks equal those without a budget, bit for bit, for ``windows`` and
-        hooks whose answers do not depend on the order in which hooks have run.
+        to chunk k. The peaks equal those without a budget, bit for bit, when every call runs
+        the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the trial already
+        settled), for ``windows`` and hooks whose answers do not depend on the order in which
+        hooks have run; while a trial is open, some chunks may run another, equally valid
+        arm (memory_budget).
         An inner series is computed where the leaves of the block need it, so its support
         (:meth:`PeaksContext.support`) holds what the leaf's own windows, widened by
         ``context`` and its bank's longest block, need in each channel, but may be smaller

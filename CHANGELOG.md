@@ -19,8 +19,11 @@ Alpha releases may change the API. Pin a version for reproducible work.
   one unit runs one at a time. The budget bounds what a block holds at its end; building a
   unit makes temporaries beyond it. Each chunk's root output is computed once and
   kept for the run; each middle is correlated once per chunk and channel, paired as
-  without a budget, and the peaks are those without a budget, bit for bit, for `windows`
-  and hooks whose answers do not depend on the order hooks ran in. `on_series` and
+  without a budget, and the peaks are those without a budget, bit for bit, when every call
+  runs the same arm of its key's joint leaf trial (`MF_AUTOTUNE=0`, or the trial already
+  settled), for `windows` and hooks whose answers do not depend on the order hooks ran in;
+  while a trial is open, some chunks may run another, equally valid arm, as any two runs
+  with an open trial may. `on_series` and
   `on_chunk` run once per chunk; `on_peaks` comes block by block; a hook may not run the
   same search again. A key's joint leaf trial is one decision for the run, as without a
   budget: its stake counts the later blocks' leaves, a refusal holds for the rest of the run,
