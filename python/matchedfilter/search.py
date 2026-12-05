@@ -1314,12 +1314,6 @@ class HierarchicalSearch:
                     for node in self._inner_below(child):
                         del self._inner[id(node)]
             self._chunk_plans.clear()
-            # A walked chunk's steps (correlate_and_filter_many) are compiled and kept by the
-            # first correlation bank of the chunk, the root's batch's, which outlives the
-            # block: they hold the block's leaf plans (_steps._Steps.plans), which would stay
-            # alive, with all they allocated, until eight later compilations evicted them.
-            if id(root) in self._inner:
-                self._inner[id(root)].bank.__dict__.pop("_compiled_steps", None)
             start = stop
         # The root's outputs and its batch's slots go with the root, and any leaf bank a hook
         # had built outside its block.

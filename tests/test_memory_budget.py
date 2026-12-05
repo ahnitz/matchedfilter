@@ -210,13 +210,15 @@ def test_series_read_in_on_peaks_under_a_budget_are_those_without():
 
 
 def _counting_banks(monkeypatch):
-    """Weak references to every leaf bank a search hands out."""
-    refs = {}
+    """Weak references to every leaf bank a search hands out (a list: a released bank's id
+    may be reused by the next one)."""
+    refs = []
     leaf_bank = HierarchicalSearch.leaf_bank
 
     def recording(self, root, leaf, channel=None):
         bank = leaf_bank(self, root, leaf, channel)
-        refs[id(bank)] = weakref.ref(bank)
+        if not any(r() is bank for r in refs):
+            refs.append(weakref.ref(bank))
         return bank
     monkeypatch.setattr(HierarchicalSearch, "leaf_bank", recording)
     return refs
@@ -247,10 +249,10 @@ def test_no_more_banks_live_than_a_block_holds_and_none_after_the_run(monkeypatc
         leaf.taps, leaf.complex_taps = loader, True
     refs = _counting_banks(monkeypatch)
     search = _search(root, FLOOR)
-    batches, alive, parts, stale = [], [], {}, []
+    batches, alive, parts, stale = [], [], [], []
 
     def on_peaks(ctx):
-        live = [r() for r in refs.values() if r() is not None]
+        live = [r() for r in refs if r() is not None]
         alive.append(len(live))
         batches.extend(weakref.ref(b) for b in search._inner.values())
         # the groups and plans of the live banks; those of a released bank must be gone
@@ -259,9 +261,10 @@ def test_no_more_banks_live_than_a_block_holds_and_none_after_the_run(monkeypatc
             for g in bank._groups:
                 for part in (g, g.__dict__.get("_plan")):
                     if part is not None:
-                        parts.setdefault(id(part), weakref.ref(part))
+                        if not any(r() is part for r in parts):
+                            parts.append(weakref.ref(part))
                         held.add(id(part))
-        stale.append(sum(1 for k, r in parts.items() if k not in held and r() is not None))
+        stale.append(sum(1 for r in parts if r() is not None and id(r()) not in held))
     gc.collect()
     gc.disable()
     try:
@@ -270,8 +273,8 @@ def test_no_more_banks_live_than_a_block_holds_and_none_after_the_run(monkeypatc
         assert alive and max(alive) <= largest
         assert len(refs) > largest
         assert parts and max(stale) == 0
-        assert all(r() is None for r in refs.values())
-        assert all(r() is None for r in parts.values())
+        assert all(r() is None for r in refs)
+        assert all(r() is None for r in parts)
         assert all(r() is None for r in loaded) and loaded
         assert all(b() is None or b() is search._inner.get(id(root)) for b in batches)
     finally:

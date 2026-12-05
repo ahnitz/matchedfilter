@@ -1229,10 +1229,16 @@ def _corr_key(calls, scaled):
 
 def _call_steps(calls, corr_calls=(), corr_scales=None, lanes=()):
     """The compiled steps of normalised leaf calls (_leaf_call) after correlation calls
-    (_corr_call) and their lane copies (_compile_steps), kept by the first call's bank under a
-    key of every correlation call's (_corr_key), every lane copy, and every leaf call's bank,
-    layout, profile, windows, series kind and stride, bin size and threshold; or None where no
-    leaf call compiles."""
+    (_corr_call) and their lane copies (_compile_steps), kept by the first leaf call's bank
+    (the first correlation call's where there is none) under a key of every correlation
+    call's (_corr_key), every lane copy, and every leaf call's bank, layout, profile, windows,
+    series kind and stride, bin size and threshold; or None where no leaf call compiles.
+
+    The steps hold the leaf calls' plans (_Steps.plans and the table's references), so they
+    are kept by a leaf bank: they go with it. Kept by a correlation bank, which commonly
+    outlives its leaves (a search's middle stage, while a search under a memory budget
+    releases each block's leaf banks), they kept dead leaf banks' plans, with all they
+    allocated, until eight later compilations evicted them."""
     scaled = (tuple(s is not None for s in corr_scales) if corr_scales is not None
               else (False,) * len(corr_calls))
     key = (_corr_key(corr_calls, scaled),
@@ -1243,7 +1249,7 @@ def _call_steps(calls, corr_calls=(), corr_scales=None, lanes=()):
                  for _, bank, ser, _, cache_key, binsize, eff_threshold, profile in calls),
            tuple((call, source, row, part, runs.tobytes())
                  for call, source, row, part, runs in lanes))
-    first = corr_calls[0][0] if corr_calls else calls[0][1]
+    first = calls[0][1] if calls else corr_calls[0][0]
     return _memo_steps(first.__dict__.setdefault("_compiled_steps", OrderedDict()), key,
                        (calls, corr_calls, scaled, True, frozenset(), 0, None, lanes))
 
