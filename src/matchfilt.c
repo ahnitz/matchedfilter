@@ -277,7 +277,8 @@ size_t ap_mf_nbytes(const ap_mf_plan *p){
   const ap_plan *plans[]={p->fft,p->half_fft,p->fwd_cplx_batch,p->fwd_real_batch,p->fft_fwd,
                           p->fft_fwd_n};
   for(size_t i=0;i<sizeof(plans)/sizeof(plans[0]);i++) total+=ap_plan_nbytes(plans[i]);
-  return total+ap_mf_nbytes(p->pair_alt);
+  /* the block spectra of the series it keeps (ap_mf_keep_series) */
+  return total+ap_mf_kept_bytes(p)+ap_mf_nbytes(p->pair_alt);
 }
 
 /* Free the quantised copies of both sides (the Q15 screen's): they are made again from the

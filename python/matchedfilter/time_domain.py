@@ -2881,7 +2881,8 @@ class TimeDomainFilterBank:
         then transforms each of the series' blocks once, as a single call over every template
         does. The results are the same either way. Each kept block holds 8 bytes per sample of
         its group's block length (block length x 8 bytes per block the calls touched, per
-        group). Only CPU correlation plans keep spectra.
+        group), counted in :attr:`nbytes` and in :attr:`kept_series_bytes`. Only CPU
+        correlation plans keep spectra.
 
         Parameters
         ----------
