@@ -959,3 +959,23 @@ def test_keeping_a_series_takes_time_linear_in_its_blocks():
             bank.release_series()
         first[size] = min(times)
     assert first[1 << 22] < 8 * first[1 << 20], first
+
+
+def test_every_block_counts_the_middles_correlation_bank():
+    """The root batch's correlation bank (every middle's spectra) is held by every block and
+    counted in each: with long middles and small leaves the bank outweighs a pair's leaf
+    banks, and a budget of the bank and two and a half pairs runs two pairs a block (not
+    the many a budget that forgot the bank would)."""
+    rng = np.random.default_rng(51)
+    middle, leaf = _real_taps(rng, 3001), _complex_taps(rng, (31,))
+    root = Root(_spec(rng), BAND, children=[
+        Inner(middle.copy(), children=[Leaf(leaf.copy(), (31,), node_id=i)], node_id=i)
+        for i in range(48)], profile=_profile(("A",)), node_id="r")
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    pair, fixed = _pair_bytes(root, inputs)
+    assert fixed > 2 * pair
+    search = _search(root, fixed + 2.5 * pair)
+    search.run(inputs)
+    sizes = [len(b) for b in search._blocks[id(root)]]
+    assert all(total >= fixed for total, _ in search._block_held[id(root)])
+    assert all(size <= 4 for size in sizes) and len(sizes) >= 6, (sizes, pair, fixed)

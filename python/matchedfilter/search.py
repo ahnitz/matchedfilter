@@ -792,7 +792,9 @@ class HierarchicalSearch:
         covers, measured at a block's end (each array and compiled object once): the block's
         leaf banks, the correlation banks and row slots of the inner batches below its
         middles, the root batch's row slots for its middles, and the root batch's own
-        correlation bank (every middle's spectra), held by every block. The first block is one
+        correlation bank (every middle's spectra and its correlation plans: about 0.75 MB a
+        packed pair at 65536-sample blocks, 38 MB for a top of 100 middles of up to 3337
+        taps), held by every block. The first block is one
         unit, to measure g, the most a block's bytes grow from its units' builds to its end.
         After each build the block's bytes are measured; the next unit, predicted at the mean
         bytes a template of every unit built so far, joins only if the block's bytes and its

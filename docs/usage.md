@@ -311,7 +311,8 @@ measures how much a block grows from its build to its end; after that a unit joi
 only if the block's measured bytes and the unit's prediction (the mean bytes a template so
 far), each grown by that factor, fit the budget. The budget covers, at a block's end, its
 leaf banks, the inner batches below its middles, the root batch's rows for its middles and
-the root batch's correlation bank. A block exceeds it only by what its last unit exceeded
+the root batch's correlation bank (every middle's spectra: 38 MB for a top of 100 middles of
+up to 3337 taps). A block exceeds it only by what its last unit exceeded
 its prediction (and by growth beyond the measured factor), never because of earlier units;
 a unit alone above the budget runs alone (a budget below the smallest unit runs one at a
 time). Identical units make identical blocks. Outside it are the caller's own
