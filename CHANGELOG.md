@@ -26,9 +26,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
   block on the real slice).
 - A batch's compiled steps no longer keep plans their banks have let go. They are kept by
   the batch's first leaf bank, not its first correlation bank (one that outlived its leaves
-  kept the dead banks' plans), and every call drops the kept steps that are no longer
-  valid: after a joint trial locks, the losing layouts' plans were held by the steps of the
-  trial's rounds (about 1.5 GiB on a 24-middle production search).
+  kept the dead banks' plans), and once a bank lets plans go (a freed layout, the layouts
+  a joint trial lost at its lock) the next call drops every kept entry no longer valid,
+  from every bank's memo: the trial's rounds compiled steps that held the losing layouts'
+  plans (about 1.5 GiB on a 24-middle production search).
 - `Leaf` takes a loader in place of its taps array (a callable returning the rows, with
   `complex_taps` saying their type), called when the search builds the leaf's bank.
 

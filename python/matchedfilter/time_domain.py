@@ -187,6 +187,9 @@ def _free_layouts(snapshots):
     for ctx in ctxs.values():
         ctx._drain()
         ctx._evict_all()
+    # compiled steps kept anywhere may still hold the plans let go here
+    from . import _steps
+    _steps.plans_released()
 
 
 def _max_tiers(device) -> int:
@@ -1725,6 +1728,9 @@ class TimeDomainFilterBank:
                 for ctx in ctxs.values():
                     ctx._drain()
                     ctx._evict_all()
+                # compiled steps kept anywhere may still hold the plans let go here
+                from . import _steps
+                _steps.plans_released()
                 self._layouts = None
                 self._lazy_trial_ref = None
                 self._built = None

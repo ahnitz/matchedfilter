@@ -1254,22 +1254,40 @@ def _call_steps(calls, corr_calls=(), corr_scales=None, lanes=()):
                        (calls, corr_calls, scaled, True, frozenset(), 0, None, lanes))
 
 
+#: Every memo of compiled steps (_memo_steps), by id, weakly: the memos a sweep checks.
+_MEMOS = {}
+#: Plan releases noted so far (plans_released), and the count the last sweep saw.
+_RELEASES = [0, 0]
+
+
+def plans_released():
+    """Note that a bank let plans go: a layout freed, or the layouts a joint trial lost at its
+    lock. Compiled steps hold the plans they were compiled with (_Steps.plans and the table's
+    references to their C plans), so the next _memo_steps call drops, from every memo, the
+    entries no longer valid, wherever they are kept (a trial's round may compile steps kept by
+    a bank that is never again the first of a batch)."""
+    _RELEASES[0] += 1
+
+
 def _memo_steps(memo, key, compile_args):
     """The compiled steps kept in memo (an OrderedDict a bank owns) under key, checked before
     reuse (_steps_valid), or compiled from compile_args (_compile_steps) and kept, the eight
     most recent at most. None where nothing compiles.
 
-    Compiled steps hold the plans they were compiled with (_Steps.plans and the table's
-    references to their C plans). An entry no longer valid -- a plan its bank has replaced or
-    dropped, a layout its joint trial lost after the lock, a bank released -- would keep
-    those plans, and all they allocated, alive until eight later compilations evicted it: on
-    a 24-middle production search about 1.5 GiB of losing layouts' plans after the lock. So
-    every call drops each entry that is no longer valid before it looks the key up."""
-    # (the reuse check of every entry: a few hundred attribute reads, against a call's work)
-    for stale in [k for k, c in memo.items() if not _steps_valid(c)]:
-        del memo[stale]
+    A kept entry no longer valid would keep its plans, and all they allocated, alive until
+    eight later compilations in its memo evicted it: on a 24-middle production search about
+    1.5 GiB of the layouts the trials lost. After a bank lets plans go (plans_released), the
+    next call drops every entry no longer valid from every memo; otherwise a call checks only
+    the entry it reuses."""
+    if _RELEASES[1] != _RELEASES[0]:
+        _RELEASES[1] = _RELEASES[0]
+        for ref in list(_MEMOS.values()):
+            kept = ref()
+            for stale in ([k for k, c in kept.items() if not _steps_valid(c)]
+                          if kept is not None else ()):
+                del kept[stale]
     compiled = memo.get(key)
-    if compiled is not None:
+    if compiled is not None and _steps_valid(compiled):
         memo.move_to_end(key)
         for _, bank_ref, profile in compiled.calls:
             if profile is not _SAME_PROFILE:
@@ -1280,6 +1298,8 @@ def _memo_steps(memo, key, compile_args):
         memo[key] = compiled
         while len(memo) > 8:
             memo.popitem(last=False)
+        if id(memo) not in _MEMOS:
+            _MEMOS[id(memo)] = weakref.ref(memo, lambda ref, k=id(memo): _MEMOS.pop(k, None))
     return compiled
 
 
