@@ -98,6 +98,34 @@ def test_a_call_on_part_of_the_templates_gets_the_same_peaks_after_the_release(q
     _assert_same(_run(freed), _run(kept))
 
 
+def _run_series(h, t0=0, nt=NT, seed=8):
+    """A series of ND blocks against templates [t0, t0 + nt) (run_series_sparse): the peaks'
+    flat positions, bins and values."""
+    rng = np.random.default_rng(seed)
+    step = 768
+    series = ((rng.standard_normal(ND * step + N) + 1j * rng.standard_normal(ND * step + N))
+              * np.sqrt(N / 2.0)).astype(np.complex64)
+    starts = (np.arange(ND) * step).astype(np.uintp)
+    low, high = np.full(ND, 128, np.uintp), np.full(ND, N - 128, np.uintp)
+    flat, index, value, _ = h.run_series_sparse(series, starts, low, high, t0, nt, BINSIZE, 3.0,
+                                                None)
+    return (np.frombuffer(flat, np.int64).copy(), np.frombuffer(index, np.int64).copy(),
+            np.frombuffer(value, np.complex64).copy())
+
+
+@pytest.mark.parametrize("q15", [False, True])
+def test_a_series_call_on_part_of_the_templates_gets_the_same_peaks_after_the_release(q15):
+    kept, _, _, _, _ = _plan(q15=q15)
+    freed, _, _, _, _ = _plan(q15=q15)
+    freed.release_unused()
+    _assert_same(_run_series(freed), _run_series(kept))
+    assert freed.released() == ("tier0", "tier1")
+    for t0, nt in ((3, 7), (0, 5), (0, 2)):
+        _assert_same(_run_series(freed, t0, nt), _run_series(kept, t0, nt))
+    assert freed.released() == ()
+    _assert_same(_run_series(freed, seed=9), _run_series(kept, seed=9))
+
+
 def test_cleared_screeners_after_the_release_give_the_unclustered_peaks():
     kept, _, _, _, _ = _plan()
     freed, _, _, _, _ = _plan()

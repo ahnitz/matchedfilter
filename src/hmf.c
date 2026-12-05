@@ -1159,6 +1159,24 @@ static int hmf_sync_unclustered_tier1(ap_hmf_plan *p,int d0,int nd){
   return 0;
 }
 
+/* Bring the own copies of tier i (0 or 1, which has screeners) up to date for data rows
+   [d0, d0 + nd) before the tier runs on them (a call on part of the templates, or a dump). A row
+   still pending for the tier is ingested now: ingest_tier_data writes a screened tier's screener
+   bank and marks the row for the own copies, which the sync then writes. Left to the lazy ingest
+   inside the run, the row would reach only the screener bank, and the tier would read whatever
+   its own copies held: an earlier block's data, or memory never written. */
+static int hmf_sync_unclustered(ap_hmf_plan *p,int i,int d0,int nd){
+  hmf_tier *tr=&p->tier[i];
+  for(int d=d0;tr->npending && d<d0+nd;d++){
+    const unsigned char bits=(unsigned char)(tr->pending[d] & (HMF_PEND_MF | HMF_PEND_G16));
+    if(!bits || !p->dspec[d]) continue;
+    if(ingest_tier_data(p,tr,d,p->dspec[d],(bits & HMF_PEND_MF)!=0,(bits & HMF_PEND_G16)!=0))
+      return -1;
+    hmf_set_pending(tr,d,(unsigned char)(tr->pending[d] & ~bits));
+  }
+  return i==0 ? hmf_sync_unclustered_tier0(p,d0,nd) : hmf_sync_unclustered_tier1(p,d0,nd);
+}
+
 void ap_hmf_clear_tier0_clusters(ap_hmf_plan *p){
   if(!p || !p->tier0_clustered) return;
   /* Tier-1 sub-screeners are only valid nested inside an active Tier-0 partition: a firing
@@ -2485,7 +2503,7 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         }
         continue;
       }
-      if(hmf_sync_unclustered_tier0(p,d0,nd)) return -1;
+      if(hmf_sync_unclustered(p,0,d0,nd)) return -1;
     }
     if(i==1 && p->tier1_clustered){
       const int elect_last1 = (i==p->ntiers-1 && p->direct && p->taps) ? 1 : 0;
@@ -2495,7 +2513,7 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         if(rc<=0) return rc;
         continue;
       }
-      if(hmf_sync_unclustered_tier1(p,d0,nd)) return -1;
+      if(hmf_sync_unclustered(p,1,d0,nd)) return -1;
     }
     /* the tier runs on its own copies: made again if they were freed */
     if(tr->dropped && hmf_tier_restore(p,i)) return -1;

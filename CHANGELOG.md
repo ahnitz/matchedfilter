@@ -150,6 +150,13 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Fixed
 
+- A series call on part of the templates (`run_series` with `templates=`) of a hierarchical
+  plan with shared screeners could miss peaks. Such a call runs the screened tiers on their
+  own copies of the data, but the blocks of a series call reached only the screener banks, so
+  Tier 1 (and Tier 0) read an earlier call's blocks or memory never written, and the peaks
+  depended on what the plan had run before. Each block a call reads is now in every copy a
+  tier runs on. Whole-bank calls, searches and single-template follow-ups were not affected,
+  nor were calls on spectra (`set_data`, `run`).
 - The gates of a hierarchical bank with real taps, on a series not declared analytic, are
   calibrated for the half of each template's power they see. A reference on a fine frequency
   grid was placed wholly at positive frequencies, so the gates expected twice the signal a

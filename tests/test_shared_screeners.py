@@ -1466,3 +1466,66 @@ def test_no_tier1_sub_screeners_where_a_direct_refine_elects_tier1_lags(monkeypa
     plan = hf._execution_plan()
     assert hf._active_tier1_cluster() is None
     assert plan.tier1_cluster_count() == 0
+
+
+_SUB_N, _SUB_NT, _SUB_NBLK, _SUB_STEP, _SUB_CHAIN = 1024, 12, 8, 768, (64, 128, 256)
+_SUB_OFF0 = np.asarray([0, 3, 6, 9, 12], dtype=np.int32)
+_SUB_OFF1 = np.asarray([0, 2, 3, 5, 6, 8, 9, 11, 12], dtype=np.int32)
+_SUB_MEMBERS = np.asarray([4, 0, 9, 1, 7, 2, 11, 3, 5, 10, 6, 8], dtype=np.int32)
+
+
+def _subset_inputs(seed=7):
+    rng = np.random.default_rng(seed)
+    noise = lambda *s: rng.standard_normal(s) + 1j * rng.standard_normal(s)
+    templates = (noise(_SUB_NT, _SUB_N) / np.sqrt(2.0 * _SUB_N)).astype(np.complex64)
+    s0 = (noise(4, _SUB_CHAIN[0]) / np.sqrt(2.0 * _SUB_CHAIN[0])).astype(np.complex64)
+    s1 = (noise(8, _SUB_CHAIN[1]) / np.sqrt(2.0 * _SUB_CHAIN[1])).astype(np.complex64)
+    series = [(noise(_SUB_NBLK * _SUB_STEP + _SUB_N) * np.sqrt(_SUB_N)).astype(np.complex64)
+              for _ in range(2)]
+    return templates, s0, s1, series
+
+
+@pytest.mark.parametrize("q15", [False, True])
+@pytest.mark.parametrize("history", ["none", "whole bank, other series", "same call"])
+def test_a_series_call_on_part_of_the_templates_reads_its_own_data(q15, history):
+    """Peaks of run_series_sparse over templates [t0, t0 + nt) of a plan with Tier-0 and Tier-1
+    screeners equal an unscreened plan's (same thresholds), whatever the plan ran before. Such
+    a call runs the screened tiers on their own copies of the data; before 2026-12-04 a series
+    call ingested its rows lazily into the screener banks only, and Tier 1 read an earlier
+    call's blocks or memory never written. Tier 0's threshold (2.6 with the Q15 screen) leaves
+    Tier 1 of the two-template call few enough pairs to run in float on 16-lane Q15 targets;
+    where Tier 1 takes its Q15 path instead (it reads the data spectra directly) the case
+    still checks the result, but not the float tier's ingest."""
+    templates, s0, s1, series = _subset_inputs()
+    starts = (np.arange(_SUB_NBLK) * _SUB_STEP).astype(np.uintp)
+    low, high = np.full(_SUB_NBLK, 128, np.uintp), np.full(_SUB_NBLK, _SUB_N - 128, np.uintp)
+
+    def plan(screeners):
+        h = _core.HMF(_SUB_N, _SUB_NBLK, _SUB_NT, list(_SUB_CHAIN), _SUB_NBLK, _SUB_N)
+        h.set_reference(np.ones(_SUB_N, dtype=np.float32))
+        h.set_template_batch(0, templates)
+        if q15 and not h.set_q15(True):
+            pytest.skip("no Q15 screen for this chain on this target")
+        h.set_thresholds([2.6 if q15 else 2.0, 2.5, 3.0])
+        if screeners:
+            assert h.set_tier0_clusters(s0, _SUB_OFF0, _SUB_MEMBERS, 0)
+            assert h.set_tier1_clusters(s1, _SUB_OFF1, _SUB_MEMBERS, 0)
+        return h
+
+    def run(h, t0, nt, which=0):
+        fl, ix, vl, _ = h.run_series_sparse(series[which], starts, low, high, t0, nt, 256, 3.0,
+                                            None)
+        return [np.frombuffer(b, d) for b, d in
+                ((fl, np.int64), (ix, np.int64), (vl, np.complex64))]
+
+    for t0, nt in ((0, 2), (0, 5), (0, 11), (6, 6)):
+        want = run(plan(False), t0, nt)
+        h = plan(True)
+        if history == "whole bank, other series":
+            run(h, 0, _SUB_NT, which=1)
+        elif history == "same call":
+            run(h, t0, nt)
+        got = run(h, t0, nt)
+        assert want[0].size > 0
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(g, w, err_msg=f"templates [{t0}, {t0 + nt})")
