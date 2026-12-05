@@ -306,14 +306,15 @@ search = HierarchicalSearch([root], threshold=6.0, leaf_options=dict(binsize=204
 Each root's direct children then run in consecutive blocks: a block's leaf banks are
 built, the block runs over every chunk of the input, and its banks are released before
 the next block's are built. A block is made of units (a child, or the two middles of a
-packed pair), built one at a time and measured; a unit joins a block only while what is
-built, at the most measured so far, and the new unit's prediction fit the budget. The
-budget covers, at a block's end, its leaf banks, the inner batches below its middles and
-the root batch's rows for its middles. A block exceeds it only where nothing measured
-could price a unit -- the first block is one unit, a unit alone above the budget runs
-alone (a budget below the smallest unit runs one at a time), and a unit built with more
-bytes per template than any measured closes its block -- and then by at most what such a
-unit holds beyond its prediction. Outside it are the caller's own
+packed pair), built one at a time and measured. The first block is one unit, which
+measures how much a block grows from its build to its end; after that a unit joins a block
+only if the block's measured bytes and the unit's prediction (the mean bytes a template so
+far), each grown by that factor, fit the budget. The budget covers, at a block's end, its
+leaf banks, the inner batches below its middles, the root batch's rows for its middles and
+the root batch's correlation bank. A block exceeds it only by what its last unit exceeded
+its prediction (and by growth beyond the measured factor), never because of earlier units;
+a unit alone above the budget runs alone (a budget below the smallest unit runs one at a
+time). Identical units make identical blocks. Outside it are the caller's own
 data and what the run keeps so that nothing is computed twice: the root's output for every
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). The peaks are those without a budget, bit for bit. `on_peaks` is called block by
