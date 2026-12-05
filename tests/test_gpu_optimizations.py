@@ -12,7 +12,7 @@ Covers:
 import numpy as np
 import pytest
 
-from conftest import usable_gpu, usable_gpu_reason
+from conftest import fix_gpu_costs, usable_gpu, usable_gpu_reason
 import matchedfilter as mf
 from matchedfilter import _prices
 from matchedfilter._results import _Deferred, _SparsePeaks
@@ -315,6 +315,11 @@ def test_gpu_direct_refine_fallbacks_and_time_domain_bank(dev, monkeypatch):
     # timed on a desktop GPU): the timed one (_prices, once per process) can price the direct
     # refine out under a loaded full-suite run, and this test checks that it runs.
     monkeypatch.setattr(_prices, "_gpu_direct_ratio", lambda *a, **kw: 1.0e-5)
+    # The bank's chain and direct-refine window are priced by the GPU cost model, which is
+    # timed on the device (calibrate_costs_gpu): under load it could price the direct refine
+    # out of the bank's plan (pairs == 0, about one run in four at load 18). The CPU prices are
+    # the suite's fixed ones (conftest _fixed_costs); this fixes the GPU model too.
+    fix_gpu_costs(monkeypatch)
     data = _synthetic_td_bank(n=2048, ntemplates=20, nblocks=36, nsig=14,
                               complex_taps=True, real_kind="real_contig", seed=53)
     n, taps, counts, spec, series, layout, ref, window = data
