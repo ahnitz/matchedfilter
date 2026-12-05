@@ -3,7 +3,8 @@ screeners run, and makes them again, the same values, for any call that reads th
 
 Where Tier-0 (and Tier-1) screeners run a tier, the tier's own template rows, and Tier 1's
 Q15 rows, are read only by calls the screeners do not cover: a call on part of the templates,
-a dump, a direct refine on that tier, or after the screeners are cleared. Before 2026-12-04 a
+a direct refine on that tier, or after the screeners are cleared (a plan writing a dump reads
+them on every call and frees none). Before 2026-12-04 a
 plan held them for its life: 1.6 KB of each fine filter's 14 KB per profile in a leaf bank of
 the 171,828-template search (n = 1024, chain 64, 128, 256).
 """
@@ -31,11 +32,22 @@ def _inputs(seed=7):
     return templates, data, s0, s1
 
 
-def _plan(tier1=True, q15=False):
+def _plan(tier1=True, q15=False, dif=False, shared=False):
     """A plan of the chain with its data, templates and screeners set and one call made, and
-    its inputs."""
+    its inputs. dif: templates of n/2 bins (the half-spectrum layout, k = n/2); shared: the
+    plan reads its full-resolution templates from another plan of the same templates
+    (HMF(..., share)), which it keeps as h_owner."""
     templates, data, s0, s1 = _inputs()
-    h = _core.HMF(N, ND, NT, list(CHAIN), 8, N)
+    k = N // 2 if dif else N
+    templates = np.ascontiguousarray(templates[:, :k])
+    owner = None
+    if shared:
+        owner = _core.HMF(N, ND, NT, list(CHAIN), 8, k)
+        owner.set_reference(np.ones(N, dtype=np.float32))
+        owner.set_template_batch(0, templates)
+        h = _core.HMF(N, ND, NT, list(CHAIN), 8, k, owner)
+    else:
+        h = _core.HMF(N, ND, NT, list(CHAIN), 8, k)
     h.set_reference(np.ones(N, dtype=np.float32))
     h.set_template_batch(0, templates)
     if q15 and not h.set_q15(True):
@@ -46,7 +58,7 @@ def _plan(tier1=True, q15=False):
         assert h.set_tier1_clusters(s1, OFF1, MEMBERS, 0)
     h.set_data_batch(0, data)
     _run(h)
-    return h, templates, data, s0, s1
+    return (h, owner) if shared else h, templates, data, s0, s1
 
 
 def _run(h, t0=0, nt=NT):
@@ -123,6 +135,59 @@ def test_a_series_call_on_part_of_the_templates_gets_the_same_peaks_after_the_re
     for t0, nt in ((3, 7), (0, 5), (0, 2)):
         _assert_same(_run_series(freed, t0, nt), _run_series(kept, t0, nt))
     assert freed.released() == ()
+    _assert_same(_run_series(freed, seed=9), _run_series(kept, seed=9))
+
+
+@pytest.mark.parametrize("layout", ["half spectra (k = n/2)", "templates shared with a plan"])
+def test_a_plan_makes_its_copies_again_from_where_it_holds_its_templates(layout):
+    """A plan of half-spectrum templates makes its tier rows again from those; a plan that
+    shares its templates, from the plan it shares them with. Both give the peaks of a plan
+    that never freed them, bit for bit, on part of the templates and after."""
+    options = dict(dif=True) if layout.startswith("half") else dict(shared=True)
+    kept, _, data, _, _ = _plan(**options)
+    freed, _, _, _, _ = _plan(**options)
+    if "shared" in options:
+        (kept, _kept_owner), (freed, _freed_owner) = kept, freed
+    freed.release_unused()
+    assert freed.released() == ("tier0", "tier1")
+    for t0, nt in ((3, 7), (0, NT)):
+        _assert_same(_run(freed, t0, nt), _run(kept, t0, nt))
+        _assert_same(_run_series(freed, t0, nt), _run_series(kept, t0, nt))
+        for h in (kept, freed):
+            h.set_data_batch(0, data)            # a series call leaves no data for run()
+    assert freed.released() == ()
+
+
+def test_a_direct_refine_turned_on_after_the_release_gets_the_same_peaks():
+    """On a one-tier chain whose screeners run tier 0, the tier's copies are freed while the
+    direct refine is off; turned on, the refine elects lags on them, so the plan makes them
+    again, and its peaks are those of a plan that never freed them."""
+    rng = np.random.default_rng(12)
+    taps = (rng.standard_normal((NT, 48)) + 1j * rng.standard_normal((NT, 48)))
+    spectra = np.fft.fft(taps, n=N, axis=1)
+    norm = np.linalg.norm(spectra, axis=1, keepdims=True)
+    templates = (spectra / norm).astype(np.complex64)
+    taps = (taps / norm).astype(np.complex64)
+    _, _, s0, _ = _inputs()
+
+    def plan():
+        h = _core.HMF(N, ND, NT, [CHAIN[0]], 8, N)
+        h.set_reference(np.ones(N, dtype=np.float32))
+        h.set_template_batch(0, templates)
+        h.set_thresholds([1.6])
+        h.set_taps(taps, taps.shape[1], np.full(NT, taps.shape[1], np.int64), True)
+        assert h.set_tier0_clusters(s0, OFF0, MEMBERS, 0)
+        _run_series(h)
+        return h
+    kept, freed = plan(), plan()
+    freed.release_unused()
+    assert freed.released() == ("tier0",)
+    for h in (kept, freed):
+        assert h.set_direct(True, 2)
+        h.set_direct_prices(1e-9, 1e9)          # every survivor priced for the direct refine
+    _assert_same(_run_series(freed), _run_series(kept))
+    assert freed.released() == ()
+    assert freed.direct_stats()["pairs"] > 0     # the direct refine ran
     _assert_same(_run_series(freed, seed=9), _run_series(kept, seed=9))
 
 
