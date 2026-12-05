@@ -29,6 +29,15 @@ int      ap_lane_width(void);
 ap_plan *ap_create_like(const ap_plan *like, size_t N);
 ap_plan *ap_create_pairbatch_like(const ap_plan *like, size_t N);
 int      ap_plan_lanes(const ap_plan *p);
+/* The heap bytes plan p holds now: its handle and its kernel's blocks (0 for NULL). */
+size_t   ap_plan_nbytes(const ap_plan *p);
+
+/* Template storage of a matched-filter plan whose templates its caller holds elsewhere
+   (matchfilt.c): ap_mf_drop_templates frees every copy, ap_mf_hold_templates gives zeroed
+   rows back to set again, and ap_mf_get_template reads row t back as it was set. */
+void ap_mf_drop_templates(ap_mf_plan *p);
+int  ap_mf_hold_templates(ap_mf_plan *p);
+int  ap_mf_get_template(const ap_mf_plan *p, int t, float *spec);
 
 /* The SIMD targets this build holds that this CPU can run, widest first (only MF_ISA's
    when it is set), and a way to narrow the choice to one of them for a comparison.

@@ -595,8 +595,18 @@ static PyMethodDef MF_methods[]={
   {NULL}
 };
 BUSY_GETTER(MFObject)
+/* nbytes: the heap bytes the plan holds (ap_mf_nbytes), with this object's peak table. */
+static PyObject *MF_get_nbytes(MFObject *self,void *closure){
+  (void)closure;
+  if(self->busy){ PyErr_SetString(PyExc_RuntimeError,"matchedfilter: filter in use by "
+                                  "another thread; use one filter per thread"); return NULL; }
+  return PyLong_FromSize_t(ap_mf_nbytes(self->p)+(size_t)self->peak_capacity*sizeof(ap_peak));
+}
 static PyGetSetDef MF_getset[] = {
   {"_busy", (getter)MFObject_get_busy, NULL, "a method is running on this object", NULL},
+  {"nbytes", (getter)MF_get_nbytes, NULL,
+   "heap bytes the plan holds now: every block it owns as the allocator sizes it (buffers "
+   "made on first use once they exist), its transform plans', and this object's peak table", NULL},
   {NULL}
 };
 static PyTypeObject MFType={
@@ -1050,6 +1060,30 @@ static PyObject *HMF_clear_tier0_clusters(HMFObject *self,PyObject *unused){
   ap_hmf_clear_tier0_clusters(self->p);
   Py_RETURN_NONE;
 }
+/* release_unused(): free the tier copies the plan's configuration as it stands does not read
+   (ap_hmf_release_unused). released(): the tiers whose copies are freed now, by name. */
+static PyObject *HMF_release_unused(HMFObject *self,PyObject *unused){
+  (void)unused;
+  Py_BEGIN_ALLOW_THREADS
+  ap_hmf_release_unused(self->p);
+  Py_END_ALLOW_THREADS
+  Py_RETURN_NONE;
+}
+static PyObject *HMF_released(HMFObject *self,PyObject *unused){
+  (void)unused;
+  const unsigned bits=ap_hmf_released(self->p);
+  PyObject *out=PyList_New(0);
+  if(!out) return NULL;
+  for(int i=0;i<AP_HMF_MAX_TIERS;i++){
+    if(!(bits & (1u<<i))) continue;
+    PyObject *name=PyUnicode_FromFormat("tier%d",i);
+    if(!name || PyList_Append(out,name)){ Py_XDECREF(name); Py_DECREF(out); return NULL; }
+    Py_DECREF(name);
+  }
+  PyObject *t=PyList_AsTuple(out);
+  Py_DECREF(out);
+  return t;
+}
 static PyObject *HMF_tier0_cluster_count(HMFObject *self,PyObject *unused){
   (void)unused;
   return PyLong_FromLong(ap_hmf_tier0_cluster_count(self->p));
@@ -1113,6 +1147,8 @@ GUARDED(HMFObject,HMF_q15_stats)
 GUARDED(HMFObject,HMF_set_tier0_clusters)
 GUARDED(HMFObject,HMF_clear_tier0_clusters)
 GUARDED(HMFObject,HMF_tier0_cluster_count)
+GUARDED(HMFObject,HMF_release_unused)
+GUARDED(HMFObject,HMF_released)
 GUARDED(HMFObject,HMF_set_tier1_clusters)
 GUARDED(HMFObject,HMF_clear_tier1_clusters)
 GUARDED(HMFObject,HMF_tier1_cluster_count)
@@ -1148,6 +1184,8 @@ static PyMethodDef HMF_methods[]={
   {"set_tier0_clusters",(PyCFunction)HMF_set_tier0_clusters_g,METH_VARARGS,"set_tier0_clusters(specs, offsets, members, lag_pad=0) -> True if Tier-0 screener gating is active"},
   {"clear_tier0_clusters",(PyCFunction)HMF_clear_tier0_clusters_g,METH_NOARGS,"clear_tier0_clusters() -> disable Tier-0 screener gating"},
   {"tier0_cluster_count",(PyCFunction)HMF_tier0_cluster_count_g,METH_NOARGS,"tier0_cluster_count() -> active Tier-0 screener count, or 0 if unclustered"},
+  {"release_unused",(PyCFunction)HMF_release_unused_g,METH_NOARGS,"release_unused(): free the per-template copies of the gate tiers that shared screeners run (made again from the held templates when a call reads them)"},
+  {"released",(PyCFunction)HMF_released_g,METH_NOARGS,"released() -> tuple of the tiers ('tier0', 'tier1') whose per-template copies are freed now"},
   {"set_tier1_clusters",(PyCFunction)HMF_set_tier1_clusters_g,METH_VARARGS,"set_tier1_clusters(specs, offsets, members, lag_pad=0) -> True if Tier-1 sub-screener gating is active (requires Tier-0 clusters; each Tier-1 cluster must lie inside one Tier-0 cluster)"},
   {"clear_tier1_clusters",(PyCFunction)HMF_clear_tier1_clusters_g,METH_NOARGS,"clear_tier1_clusters() -> disable Tier-1 screener gating"},
   {"tier1_cluster_count",(PyCFunction)HMF_tier1_cluster_count_g,METH_NOARGS,"tier1_cluster_count() -> active Tier-1 screener count, or 0 if unclustered"},
@@ -1184,8 +1222,19 @@ static PyObject *HMF_get_k(HMFObject *self, void *closure){
   return PyLong_FromSsize_t(self->k);
 }
 BUSY_GETTER(HMFObject)
+/* nbytes: the heap bytes the plan holds (ap_hmf_nbytes), with this object's peak table. */
+static PyObject *HMF_get_nbytes(HMFObject *self,void *closure){
+  (void)closure;
+  if(self->busy){ PyErr_SetString(PyExc_RuntimeError,"matchedfilter: filter in use by "
+                                  "another thread; use one filter per thread"); return NULL; }
+  return PyLong_FromSize_t(ap_hmf_nbytes(self->p)+(size_t)self->peak_capacity*sizeof(ap_peak));
+}
 static PyGetSetDef HMF_getset[] = {
   {"_busy", (getter)HMFObject_get_busy, NULL, "a method is running on this object", NULL},
+  {"nbytes", (getter)HMF_get_nbytes, NULL,
+   "heap bytes the plan holds now: every block it owns as the allocator sizes it (buffers "
+   "made on first use once they exist), its tiers', screeners' and transform plans', and "
+   "this object's peak table; not the templates it reads from the plan it shares them with", NULL},
   {"n", (getter)HMF_get_n, NULL, "full FFT size", NULL},
   {"k", (getter)HMF_get_k, NULL, "template bins", NULL},
   {NULL}
@@ -1314,8 +1363,16 @@ static int SpectrumStore_init(SpectrumStoreObject *self,PyObject *args,PyObject 
 static PyObject *SpectrumStore_get_held(SpectrumStoreObject *self,void *closure){
   (void)closure; return PyLong_FromLong(self->nalloc);
 }
+/* nbytes: the spectra the store holds, as the allocator sizes them, and its slot tables. */
+static PyObject *SpectrumStore_get_nbytes(SpectrumStoreObject *self,void *closure){
+  (void)closure;
+  size_t total=(size_t)self->cap*(sizeof(int)+sizeof(int64_t)+1+sizeof(float*));
+  if(self->spec) for(int k=0;k<self->nalloc;k++) total+=ap_block_bytes(self->spec[k]);
+  return PyLong_FromSize_t(total);
+}
 static PyGetSetDef SpectrumStore_getset[]={
   {"held",(getter)SpectrumStore_get_held,NULL,"the slots allocated (spectra held or being made)",NULL},
+  {"nbytes",(getter)SpectrumStore_get_nbytes,NULL,"heap bytes of the spectra held (as the allocator sizes them) and of the slot tables",NULL},
   {NULL,NULL,NULL,NULL,NULL}
 };
 static PyTypeObject SpectrumStoreType={

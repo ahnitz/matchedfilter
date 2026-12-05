@@ -431,6 +431,19 @@ void destroy(void *vp){
   free(p->scg);free(p->tw32r);free(p->tw32i);free(p->twfr);free(p->twfi);free(p);
 }
 
+/* The heap bytes plan vp holds: every block destroy frees, as the allocator sizes it. */
+size_t nbytes(void *vp){
+  const BP *p=(const BP*)vp; if(!p) return 0;
+  const void *blocks[]={
+    p->bmx,p->bre,p->bim,p->bix,p->ire,p->iim,p->bR,p->bI,p->sR,p->sI,
+    p->ire_ext,p->iim_ext,p->twg_r,p->twg_i,p->tile_dr,p->tile_di,
+    p->TLr,p->TLi,p->w1r,p->w1i,p->w2r,p->w2i,p->hr,p->hi,p->lr,p->li,
+    p->scg,p->tw32r,p->tw32i,p->twfr,p->twfi,p};
+  size_t total=0;
+  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
+  return total;
+}
+
 /* ---- the small sizes: lanes are PAIRS, not frequencies -------------------
  *
  * The balanced split needs both factors at least one vector wide, so it has
@@ -3680,7 +3693,8 @@ const ap_backend *Backend(void){
     fft_quad_pair_batch,
     q15_data_band, q15_pairs_batch,
     fft_forward_batch_prefix,
-    q15_screen_blocks
+    q15_screen_blocks,
+    nbytes
   };
   return &be;
 }

@@ -163,6 +163,9 @@ typedef struct {
                            int l0, int nlanes, float threshold, float margin, int nomargin,
                            size_t start, size_t end, unsigned char *pass, size_t pass_stride,
                            void *scratch);
+  /* The heap bytes a plan made by create or create_pairbatch holds now (ap_block_bytes of
+     every block destroy frees, including those made on first use). */
+  size_t (*nbytes)(void *);
 } ap_backend;
 
 /* The kernel for the target Highway's runtime dispatch selected, or NULL if

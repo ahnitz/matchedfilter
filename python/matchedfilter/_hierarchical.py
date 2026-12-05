@@ -500,6 +500,19 @@ class HierarchicalFilter(MatchedFilter):
         else:
             self._q15 = bool(on)
 
+    def _release_unused(self, plan):
+        """Free what the profile in use does not read once plan, its compiled plan, has been
+        configured (_execution_plan). The candidate shared screeners its chain choice kept
+        (_tier0_cand_cache): only another chain choice reads them, and one builds again what
+        it asks for. And the per-template copies of the gate tiers that the plan's shared
+        screeners run (_core.HMF.release_unused): a call that reads them (one on part of the
+        templates, say) has the plan make them again from the templates it holds. Neither
+        depends on the joint trial's arms, which change the screen and the block size, not
+        the chain or the screeners."""
+        self._tier0_cand_cache = {}
+        if self._gpu is None and hasattr(plan, "release_unused"):
+            plan.release_unused()
+
     def _plan_trial_key(self):
         """A standalone plan's trial key: what its arms mean (block size, statistics, tiers,
         device, its chain; whether the direct refine is priced in)."""
@@ -889,6 +902,8 @@ class HierarchicalFilter(MatchedFilter):
                         plan.set_direct_prices(*prices)
                 plan.set_direct(r.direct_hw is not None, r.direct_hw or 1)
             self._applied_plan, self._applied_res, self._applied_real = plan, r, want_real
+            # configured: what this configuration does not read can go
+            self._release_unused(plan)
         return plan
 
     def _resolve(self):

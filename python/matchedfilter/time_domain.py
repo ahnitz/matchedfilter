@@ -1,7 +1,7 @@
 """TimeDomainFilterBank: Ingest raw time-domain filters, dynamically partition by length,
 automatically select optimal FFT block sizes, and filter continuous series."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque as collections_deque
 import itertools
 import collections.abc as _abc
 from typing import Any, Optional, Sequence, Union, Tuple, List, Dict
@@ -300,6 +300,69 @@ def _single_plan_blocks(n):
     search's refilter calls, tools/bench_refilter.py). The batch is held to about 256 KB of
     block spectra, so it stays in the second-level cache."""
     return int(max(4, min(32, (1 << 15) // int(n))))
+
+
+def _held_bytes(root):
+    """The bytes held by what root reaches through its own attributes: the data buffer of
+    every NumPy array (each buffer once, however many views reach it) and the heap bytes of
+    every compiled plan (each ``_core`` object's ``nbytes``, once). The walk follows dicts,
+    sequences, sets, the attributes of this package's objects and the closures, defaults and
+    arguments of functions and partials; it does not enter another bank, the objects shared
+    between every plan given one reference (_gatedraws.ProfileClass, which a module cache
+    holds), modules, classes, or objects of other packages."""
+    import functools
+    import types
+    total = 0
+    seen = {id(root)}
+    buffers = set()                 # the objects whose memory an array counted is
+    stack = [root.__dict__]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, np.ndarray):
+            base = obj
+            while isinstance(base.base, np.ndarray):
+                base = base.base
+            owner = base if base.base is None else base.base
+            if id(owner) not in buffers:
+                buffers.add(id(owner))
+                try:
+                    total += base.nbytes if owner is base else memoryview(owner).nbytes
+                except TypeError:
+                    total += base.nbytes
+            continue
+        if type(obj).__module__ == _core.__name__:
+            total += int(getattr(obj, "nbytes", 0) or 0)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set, frozenset, _abc.ValuesView, collections_deque)):
+            stack.extend(obj)
+        elif isinstance(obj, (TimeDomainFilterBank, ProfileClass, types.ModuleType, type,
+                              weakref.ReferenceType)):
+            continue
+        elif isinstance(obj, types.FunctionType):
+            for cell in obj.__closure__ or ():
+                try:
+                    stack.append(cell.cell_contents)
+                except ValueError:                # an empty cell
+                    pass
+            stack.extend(obj.__defaults__ or ())
+            stack.extend((obj.__kwdefaults__ or {}).values())
+        elif isinstance(obj, types.MethodType):
+            stack.append(obj.__self__)
+        elif isinstance(obj, functools.partial):
+            stack.append(obj.func)
+            stack.extend(obj.args)
+            stack.extend(obj.keywords.values())
+        elif type(obj).__module__.split(".")[0] == __name__.split(".")[0]:
+            stack.extend(getattr(obj, "__dict__", {}).values())
+            for name in getattr(type(obj), "__slots__", ()):
+                if isinstance(name, str) and hasattr(obj, name):
+                    stack.append(getattr(obj, name))
+    return total
 
 
 class _TemplateGroup:
@@ -1178,6 +1241,34 @@ class TimeDomainFilterBank:
         longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
         good = sorted(int(n) for n in self._choice_ns if int(n) - longest >= int(n) // 2)
         return good or sorted(int(n) for n in self._choice_ns if int(n) > longest)
+
+    @property
+    def nbytes(self) -> int:
+        """The bytes this bank holds now.
+
+        The sum of two parts. The data buffers of the NumPy arrays the bank reaches through its
+        own attributes: its groups' taps, its block-length and layout tables, its references,
+        and each plan's shared screeners and the caches it keeps, every buffer counted once.
+        And the heap bytes of every compiled object it reaches, as the object counts them
+        (``nbytes`` of each ``_core`` object: the allocator's size of every block it owns,
+        buffers made on first use once they exist): the hierarchical plan of each profile,
+        the ungated and correlation plans the bank has made, and the follow-up spectra its
+        groups store. It changes as the bank works: a profile adds its plans, the first
+        calls make buffers, and a configured plan frees the tier copies its shared screeners
+        make unread.
+
+        Not counted: the Python objects' own overhead (dicts, lists, small objects); what
+        every plan given one reference shares (its _gatedraws.ProfileClass, held by a module
+        cache); the CPU single-template plans every bank of one block length shares; the
+        index arrays of compiled call tables; and device memory. An array the bank shares
+        with another bank (a reference passed to both) is counted in each.
+
+        Returns
+        -------
+        int
+            Bytes.
+        """
+        return _held_bytes(self)
 
     @property
     def filters_f(self) -> Sequence[np.ndarray]:

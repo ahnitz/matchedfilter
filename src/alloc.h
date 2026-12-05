@@ -30,6 +30,23 @@ static inline void *ap_alloc64_raw(size_t bytes) {
 #endif
 }
 
+/* The bytes the allocator holds for block p (from ap_alloc64, malloc, calloc or realloc), or
+ * 0 for NULL: its usable size, which is what the heap gives up for it. The plans' byte counts
+ * (ap_hmf_nbytes, ap_mf_nbytes, ap_plan_nbytes) add this up over the blocks they own, so they
+ * are what the allocator holds, not sizes worked out from the plan's dimensions. Linux (glibc
+ * and musl) and macOS report it; elsewhere this reports 0. */
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+static inline size_t ap_block_bytes(const void *p) { return p ? malloc_size(p) : 0; }
+#elif defined(__linux__)
+#include <malloc.h>
+static inline size_t ap_block_bytes(const void *p) {
+  return p ? malloc_usable_size((void *)p) : 0;
+}
+#else
+static inline size_t ap_block_bytes(const void *p) { (void)p; return 0; }
+#endif
+
 #ifdef __cplusplus
 /* C++ has no implicit void* conversion, and the kernels assign the result to
    a dozen different pointer types.  Returning a proxy that converts on demand

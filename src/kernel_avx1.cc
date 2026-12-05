@@ -34,6 +34,7 @@ extern "C" const ap_backend *ap_avx1_backend(const ap_backend *base) {
     be.lanes = k::AP_W;
     be.create = k::create;
     be.destroy = k::destroy;
+    be.nbytes = k::nbytes;
     be.fft = k::fft;
     be.supported = k::supported;
     be.binmax = k::binmax;

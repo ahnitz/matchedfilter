@@ -91,6 +91,17 @@ static void destroy(Gate *g) {
   free(g);
 }
 
+/* The heap bytes gate g holds: every block destroy frees, as the allocator sizes it. */
+static size_t nbytes(const Gate *g) {
+  if (!g) return 0;
+  const void *blocks[] = {g->tre, g->tim, g->tinv, g->tsum2, g->dre, g->dim, g->dinv,
+                          g->dsum2, g->w1r, g->w1i, g->bR, g->bI, g->sR, g->sI, g->live,
+                          g->trow_re, g->trow_im, g};
+  size_t total = 0;
+  for (const void *b : blocks) total += ap_block_bytes(b);
+  return total;
+}
+
 static Gate *create(size_t m, int nd, int nt) {
   if (!esupported((int)m) || m > 32767 || nd < 1 || nt < 1) return nullptr;  /* int16 lags */
   Gate *g = (Gate *)calloc(1, sizeof(Gate));
@@ -605,6 +616,15 @@ void ap_gate16_destroy(void *g) {
   ap16::destroy((ap16::Gate *)g);
 #else
   (void)g;
+#endif
+}
+
+size_t ap_gate16_nbytes(const void *g) {
+#ifdef AP_GATE16
+  return ap16::nbytes((const ap16::Gate *)g);
+#else
+  (void)g;
+  return 0;
 #endif
 }
 

@@ -56,6 +56,9 @@ ap_mf_plan *ap_mf_create(size_t n, int ndata, int ntmpl);
 ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl);
 void        ap_mf_destroy(ap_mf_plan *p);
 size_t      ap_mf_nbins(const ap_mf_plan *p, size_t binsize, size_t start, size_t end);
+/* The heap bytes the plan holds now: the allocator's size of every block it owns, buffers
+   made on first use included once they exist, and its transform plans'. */
+size_t      ap_mf_nbytes(const ap_mf_plan *p);
 
 /* Ingest.  spec is the segment's SPECTRUM: n interleaved complex float32, the
    unnormalised forward transform of the segment, in natural frequency order.
@@ -242,6 +245,20 @@ int ap_hmf_get_q15(const ap_hmf_plan *p);
 int ap_hmf_q15_stats(const ap_hmf_plan *p, long *passed, unsigned long long *ticks);
 int ap_hmf_set_hermitian(ap_hmf_plan *p, int hermitian);
 void         ap_hmf_destroy(ap_hmf_plan *p);
+/* The heap bytes the plan holds now, as ap_mf_nbytes counts them: its own blocks, its tiers',
+   screeners' and refine's plans, and its transform plans. What it reads from the plan it
+   shares templates with (ap_hmf_create_chain_shared) is that plan's, not counted here. */
+size_t       ap_hmf_nbytes(const ap_hmf_plan *p);
+/* Free the copies the plan's configuration as it stands does not read: a gate tier's
+   per-template copies (its plan's template rows and Q15 rows) where shared screeners run that
+   tier -- tiers 0 and 1, not under MF_HMF_DUMP, nor the last tier while the direct refine is
+   on. They are made again, the same values, from the full-resolution templates the plan holds
+   whenever a call reads them: a call on part of the templates, the direct refine turned on
+   later, the screeners cleared, a template set. Returns 0. */
+int          ap_hmf_release_unused(ap_hmf_plan *p);
+/* The tiers whose copies ap_hmf_release_unused freed and no call has made again: bit i for
+   tier i. */
+unsigned     ap_hmf_released(const ap_hmf_plan *p);
 
 size_t ap_hmf_nbins(const ap_hmf_plan *p, size_t binsize, size_t start, size_t end);
 /* Reference SNR distribution: expected power per bin of the filter OUTPUT,

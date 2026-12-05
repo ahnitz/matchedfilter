@@ -244,6 +244,88 @@ void ap_mf_destroy(ap_mf_plan *p){
   free(p);
 }
 
+/* The heap bytes plan p holds now: every block ap_mf_destroy frees, as the allocator sizes
+   it, with its transform plans and its pair-batched alternate. */
+size_t ap_mf_nbytes(const ap_mf_plan *p){
+  if(!p) return 0;
+  const void *blocks[]={
+    p,p->alt_dready,p->alt_tready,p->dre,p->dim,p->tre,p->tim,p->pr,p->pi,p->scratch,
+    p->sfwd,p->sspec,p->bspec,p->rtw,p->ebr,p->ebi,p->tsr,p->tsi,p->dsr,p->dsi,p->pkbuf,
+    p->tmre,p->tmim,p->corrbuf,p->twiddles,p->sspec_tw,p->dif_pkbuf,p->sfwd_2n,p->sspec_2n,
+    p->sfwd_n,p->sspec_n,p->qtr,p->qti,p->qts,p->qtok,p->qd,p->qds,p->qdok,p->qscr,
+    p->qdm,p->qtm,p->qdmok,p->qtmok};
+  size_t total=0;
+  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
+  const ap_plan *plans[]={p->fft,p->half_fft,p->fwd_cplx_batch,p->fwd_real_batch,p->fft_fwd,
+                          p->fft_fwd_n};
+  for(size_t i=0;i<sizeof(plans)/sizeof(plans[0]);i++) total+=ap_plan_nbytes(plans[i]);
+  return total+ap_mf_nbytes(p->pair_alt);
+}
+
+/* Free the quantised copies of both sides (the Q15 screen's): they are made again from the
+   float copies on first use. */
+static void q15_forget(ap_mf_plan *p){
+  free(p->qtr);free(p->qti);free(p->qts);free(p->qtok);
+  free(p->qd);free(p->qds);free(p->qdok);free(p->qscr);
+  free(p->qdm);free(p->qtm);free(p->qdmok);free(p->qtmok);
+  p->qtr=p->qti=NULL; p->qts=NULL; p->qtok=NULL; p->qd=NULL; p->qds=NULL; p->qdok=NULL;
+  p->qscr=NULL; p->qdm=p->qtm=NULL; p->qdmok=p->qtmok=NULL;
+  p->qw=0;
+}
+
+/* Free every copy of the templates the plan holds -- the float rows, their template-major
+   copy, the pair-batched alternate (which holds both sides again) and the quantised copies --
+   for a caller that holds the templates elsewhere and loads them again before this plan runs
+   (the hierarchical plan's tiers, ap_hmf_release_unused). The data rows stay. Until
+   ap_mf_hold_templates, every call that reads templates fails. */
+void ap_mf_drop_templates(ap_mf_plan *p){
+  if(!p) return;
+  free(p->tre); free(p->tim); free(p->tmre); free(p->tmim);
+  p->tre=p->tim=p->tmre=p->tmim=NULL;
+  ap_mf_destroy(p->pair_alt); p->pair_alt=NULL;
+  free(p->alt_dready); free(p->alt_tready); p->alt_dready=p->alt_tready=NULL;
+  q15_forget(p);
+}
+
+/* Template rows again after ap_mf_drop_templates, zeroed (the caller sets each one): 0, or -1
+   when they cannot be allocated. */
+int ap_mf_hold_templates(ap_mf_plan *p){
+  if(!p) return -1;
+  if(p->tre) return 0;
+  const size_t bytes=(size_t)p->ntpad*p->n*sizeof(float);
+  p->tre=ap_alloc64(bytes); p->tim=ap_alloc64(bytes);
+  if(!p->tre || !p->tim){ free(p->tre); free(p->tim); p->tre=p->tim=NULL; return -1; }
+  memset(p->tre,0,bytes); memset(p->tim,0,bytes);
+  return 0;
+}
+
+/* Template t as it was set (n interleaved complex floats into spec): the stored row with its
+   layout and conjugation undone, which gives back the same floats. 0, or -1. */
+int ap_mf_get_template(const ap_mf_plan *p, int t, float *spec){
+  if(!p||t<0||t>=p->nt||!p->tre||!spec) return -1;
+  const size_t n=p->n;
+  if(p->pb){
+    const int W=p->pb;
+    const size_t base=(size_t)(t/W)*n*W+(size_t)(t%W);
+    for(size_t k=0;k<n;k++){
+      spec[2*k]=p->tre[base+k*W];
+      spec[2*k+1]=-p->tim[base+k*W];
+    }
+    return 0;
+  }
+  const float *re=p->tre+(size_t)t*n, *im=p->tim+(size_t)t*n;
+  for(size_t k=0;k<n;k++){
+    size_t j=k;
+    if(p->gmajor){
+      const size_t a=k%(size_t)p->n1, b=k/(size_t)p->n1;
+      j=(a/p->w)*p->n2*p->w+b*p->w+a%p->w;
+    }
+    spec[2*k]=re[j];
+    spec[2*k+1]=-im[j];
+  }
+  return 0;
+}
+
 size_t ap_mf_nbins(const ap_mf_plan *p, size_t binsize, size_t start, size_t end){
   if(!p||!binsize) return 0;
   if(end>p->n) end=p->n;
@@ -279,7 +361,7 @@ int ap_mf_set_data(ap_mf_plan *p, int d, const float *spec){
 }
 
 int ap_mf_set_template(ap_mf_plan *p, int t, const float *spec){
-  if(!p||t<0||t>=p->nt) return -1;
+  if(!p||t<0||t>=p->nt||!p->tre) return -1;
   if(p->qtok) p->qtok[t]=0;
   if(p->qtmok) p->qtmok[t]=0;
   if(p->pb){
@@ -712,7 +794,7 @@ int ap_mf_run(ap_mf_plan *p, int d0, int nd, int t0, int nt,
               size_t binsize, float threshold,
               ap_peak *peaks, int *counts, size_t start, size_t end){
   if(!p||nd<1||nt<1||!binsize) return 0;
-  if(!ap_range_ok(d0,nd,p->nd)||!ap_range_ok(t0,nt,p->nt)) return -1;
+  if(!ap_range_ok(d0,nd,p->nd)||!ap_range_ok(t0,nt,p->nt)||!p->tre) return -1;
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   return run_pairs(p,d0,nd,t0,nt,binsize,threshold,
@@ -720,7 +802,7 @@ int ap_mf_run(ap_mf_plan *p, int d0, int nd, int t0, int nt,
 }
 
 int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
-  if(!p||!out||nd<1||!ap_range_ok(d0,nd,p->nd)||nt<1||!ap_range_ok(t0,nt,p->nt))
+  if(!p||!out||nd<1||!ap_range_ok(d0,nd,p->nd)||nt<1||!ap_range_ok(t0,nt,p->nt)||!p->tre)
     return -1;
   if(p->pb){
     const size_t n=p->n; const int W=p->pb;
@@ -1872,7 +1954,7 @@ int ap_mf_run_pairs_pooled(ap_mf_plan *p, int d0,
                            ap_peak *peaks, int *counts, size_t start, size_t end,
                            int nt){
   if(!p || npairs < 1 || !binsize) return 0;
-  if(d0 < 0 || d0 >= p->nd || !ap_range_ok(t0,nt,p->nt)) return -1;
+  if(d0 < 0 || d0 >= p->nd || !ap_range_ok(t0,nt,p->nt) || !p->tre) return -1;
   for(int j = 0; j < npairs; j++){
     if(dsel[j] < 0 || d0 + dsel[j] >= p->nd) return -1;
     if(tsel[j] < 0 || tsel[j] >= nt) return -1;
@@ -1903,7 +1985,7 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
                            int t0, size_t binsize, float threshold,
                            ap_peak *peaks, size_t start, size_t end){
   if(!p || npairs < 1 || !binsize) return 0;
-  if(d0 < 0 || d0 >= p->nd) return -1;
+  if(d0 < 0 || d0 >= p->nd || !p->tre) return -1;
   for(int j = 0; j < npairs; j++){
     if(dsel[j] < 0 || d0 + dsel[j] >= p->nd) return -1;
     if(tsel[j] < 0 || t0 + tsel[j] < 0 || t0 + tsel[j] >= p->nt) return -1;
@@ -2262,6 +2344,7 @@ int ap_mf_q15_screen(ap_mf_plan *p,int d0,int nd,int t0,int nt,float threshold,
                      size_t start,size_t end,unsigned char *pass,float *stat){
   if(!p||nd<1||nt<1) return 0;
   if(!ap_range_ok(d0,nd,p->nd)||!ap_range_ok(t0,nt,p->nt)) return -1;
+  if(!p->tre) return -1;               /* templates dropped (ap_mf_drop_templates) */
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   if(q15_prepare(p)) return -1;
@@ -2431,7 +2514,7 @@ int ap_mf_q15_pairs_lag(ap_mf_plan *p,int d0,const int *dsel,const int *tsel,int
                         float threshold,size_t start,size_t end,unsigned char *pass,float *stat,
                         int16_t *lag_idx){
   if(!p||npairs<1) return 0;
-  if(!pass) return -1;
+  if(!pass||!p->tre) return -1;
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   for(int j=0;j<npairs;j++)

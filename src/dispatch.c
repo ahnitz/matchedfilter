@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <math.h>
+#include "alloc.h"
 #include "matchedfilter.h"
 #include "transform.h"
 #include "backend.h"
@@ -63,6 +64,11 @@ void ap_destroy(ap_plan *p){
   if(!p) return;
   p->be->destroy(p->h);
   free(p);
+}
+
+size_t ap_plan_nbytes(const ap_plan *p){
+  if(!p) return 0;
+  return ap_block_bytes(p) + (p->be->nbytes ? p->be->nbytes(p->h) : 0);
 }
 
 void ap_fft(ap_plan *p,const float *in,float *out,int sign){

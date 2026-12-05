@@ -19,6 +19,7 @@
 int ap_gate16_available(void);
 void *ap_gate16_create(size_t m,int nd,int nt);
 void ap_gate16_destroy(void *g);
+size_t ap_gate16_nbytes(const void *g);
 int ap_gate16_set_template(void *g,int t,const float *spec);
 int ap_gate16_set_data(void *g,int d,const float *spec);
 int ap_gate16_run(void *g,int d0,int nd,int t0,int nt,size_t ws,size_t we,ap_peak *out);
@@ -58,6 +59,11 @@ typedef struct {
   int16_t *qdm,*qtm;              /* [nd][2*m+32], [nt][2*m+32] Q15 rows for tiers i>0 */
   float *qds,*qts;                /* [nd], [nt] Q15 scales for tiers i>0 */
   void *qscr;                     /* Q15 gather scratch for tiers i>0 */
+  int qrows;                      /* the tier keeps Q15 template rows (qtm, qts) */
+  /* The tier's per-template copies (mf's templates, qtm and qts) are freed
+     (ap_hmf_release_unused) and made again from the held templates when read
+     (hmf_tier_restore). */
+  int dropped;
 } hmf_tier;
 
 struct ap_hmf_plan {
@@ -322,6 +328,7 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
         tr->qtm=ap_alloc64((size_t)ntmpl*(2*tr->m+32)*sizeof(int16_t));
         tr->qts=calloc((size_t)ntmpl,sizeof(float));
         if(!tr->qtm||!tr->qts){ ap_hmf_destroy(p); return NULL; }
+        tr->qrows=1;
       }
     }
   }
@@ -381,6 +388,38 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   free(p->dtime); free(p->dhave);  free(p->dx); free(p->dout); free(p->dfd); free(p->dft);
   free(p->dir_sub);
   free(p);
+}
+
+size_t ap_hmf_nbytes(const ap_hmf_plan *p){
+  if(!p) return 0;
+  /* every block ap_hmf_destroy frees, as the allocator sizes it (the dump's FILE, open only
+     under MF_HMF_DUMP, is the C library's and not counted) */
+  size_t total=0;
+  const void *blocks[]={
+    p,p->fwd,p->spec,p->dspec,p->dcopy,p->dready,p->dmirrored,p->tready,p->twiddles,
+    p->tw_scratch,p->prod_scratch,p->rtw,p->qpass,p->qd,p->qt,p->qstat,p->qidx,p->dtime,
+    p->dhave,p->dx,p->dout,p->dfd,p->dft,p->dir_sub,
+    p->tier0_off,p->tier0_members,p->tier0_uncl_pend,p->cluster_marks,
+    p->tier1_qtm,p->tier1_qts,p->tier1_off,p->tier1_members,p->tier1_map,p->tier1_uncl_pend};
+  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
+  if(!p->shared_from) total+=ap_block_bytes(p->tmpls_half)+ap_mf_nbytes(p->full);
+  if(p->taps && !p->taps_shared){
+    for(int t=0;t<p->nt;t++) total+=ap_block_bytes(p->taps[t]);
+    total+=ap_block_bytes(p->taps);
+  }
+  if(!p->taps_shared) total+=ap_block_bytes(p->tap_len);
+  for(int i=0;i<p->ntiers;i++){
+    const hmf_tier *tr=&p->tier[i];
+    const void *tb[]={tr->scratch,tr->fpow,tr->cebuf,tr->pending,tr->fire_d,tr->fire_t,
+                      tr->qdm,tr->qtm,tr->qds,tr->qts,tr->qscr};
+    for(size_t j=0;j<sizeof(tb)/sizeof(tb[0]);j++) total+=ap_block_bytes(tb[j]);
+    total+=ap_mf_nbytes(tr->mf)+ap_gate16_nbytes(tr->g16);
+  }
+  total+=ap_mf_nbytes(p->tier0_mf)+ap_gate16_nbytes(p->tier0_g16);
+  total+=ap_mf_nbytes(p->tier1_mf)+ap_gate16_nbytes(p->tier1_g16);
+  const ap_plan *plans[]={p->full_fft,p->half_fft,p->fwd_cplx_batch,p->fwd_real_batch};
+  for(size_t i=0;i<sizeof(plans)/sizeof(plans[0]);i++) total+=ap_plan_nbytes(plans[i]);
+  return total;
 }
 
 static inline size_t tap_imag_offset(int L){
@@ -638,14 +677,18 @@ int ap_hmf_set_q15(ap_hmf_plan *p,int on){
     return 0;
   }
   if(ap_mf_q15_lanes(p->tier[0].mf)<=0) return -1;
-  if(!p->qpass){
+  /* Each buffer the screen needs that is not there yet (the Tier-1 screeners make the first
+     three of them on their own); the screen's maxima (qstat) only for MF_HMF_DUMP/TRACE,
+     their one reader. */
+  {
     const size_t np=(size_t)p->nd*p->nt;
-    p->qpass=malloc(np); p->qd=malloc(np*sizeof(int)); p->qt=malloc(np*sizeof(int));
-    p->qstat=malloc(np*sizeof(float)); p->qidx=malloc(np*sizeof(int16_t));
-    if(!p->qpass||!p->qd||!p->qt||!p->qstat||!p->qidx){
-      free(p->qpass); free(p->qd); free(p->qt); free(p->qstat); free(p->qidx);
-      p->qpass=NULL; p->qd=p->qt=NULL; p->qstat=NULL; p->qidx=NULL; return -1;
-    }
+    const int stats=(p->dump || p->trace);
+    if(!p->qpass) p->qpass=malloc(np);
+    if(!p->qd) p->qd=malloc(np*sizeof(int));
+    if(!p->qt) p->qt=malloc(np*sizeof(int));
+    if(!p->qidx) p->qidx=malloc(np*sizeof(int16_t));
+    if(stats && !p->qstat) p->qstat=malloc(np*sizeof(float));
+    if(!p->qpass||!p->qd||!p->qt||!p->qidx||(stats && !p->qstat)) return -1;
   }
   /* The screen decides on its own int16 maximum: no margin (ap_mf_set_q15_margin). Later
      tiers gate the same way on their survivor lists, where their band has a screen; when the
@@ -793,7 +836,7 @@ int ap_hmf_set_band_offsets(ap_hmf_plan *p,const size_t *k0s,int ntiers){
       if(p->dmirrored[d] && p->dspec[d]==p->dcopy+(size_t)d*row){
         for(int i=0;i<p->ntiers;i++){
           hmf_tier *tr=&p->tier[i];
-          const unsigned char qbit = tr->qtm ? HMF_PEND_Q15 : 0u;
+          const unsigned char qbit = tr->qrows ? HMF_PEND_Q15 : 0u;
           if(i==0 && tr->g16 && !p->q15){
             if(ingest_tier_data(p,tr,d,p->dcopy+(size_t)d*row,0,1)) return -1;
             hmf_set_pending(tr,d,(unsigned char)(HMF_PEND_MF | qbit));
@@ -854,9 +897,10 @@ static float hmf_q15_template_row(const float *spec,size_t m,int16_t *qrow){
    DC's imaginary part is dropped), scaled to unit expected power in the band -- by the
    reference's band fraction, or the template's own without one. Nothing unscaled is kept: a
    later reference or offset change marks the template stale, and the caller loads it again. */
-static int load_tiers(ap_hmf_plan *p,int t,const float *spec){
-  for(int i=0;i<p->ntiers;i++){
-    hmf_tier *tr=&p->tier[i];
+static int hmf_tier_restore(ap_hmf_plan *p,int i);
+/* Tier tr's template t from spec, into its plan, its Q15 rows and (with_g16) its FP16 gate. */
+static int load_tier(ap_hmf_plan *p,hmf_tier *tr,int t,const float *spec,int with_g16){
+  {
     double f=p->ref_on ? tr->ref_f : tr->fpow[t];
     double scale=f>0 ? 1/sqrt(f) : 0;
     if(tr->k0 == 0){
@@ -874,11 +918,80 @@ static int load_tiers(ap_hmf_plan *p,int t,const float *spec){
         tr->scratch[k] = (float)(spec[2*(tr->k0 + first) + k]*scale);
     }
     if(ap_mf_set_template(tr->mf,t,tr->scratch)) return -1;
-    if(tr->g16 && ap_gate16_set_template(tr->g16,t,tr->scratch)) return -1;
+    if(with_g16 && tr->g16 && ap_gate16_set_template(tr->g16,t,tr->scratch)) return -1;
     if(tr->qtm)
       tr->qts[t]=hmf_q15_template_row(tr->scratch,tr->m,tr->qtm+(size_t)t*(2*tr->m+32));
   }
   return 0;
+}
+static int load_tiers(ap_hmf_plan *p,int t,const float *spec){
+  for(int i=0;i<p->ntiers;i++){
+    hmf_tier *tr=&p->tier[i];
+    /* a tier whose copies were freed holds the other templates again first */
+    if(tr->dropped && hmf_tier_restore(p,i)) return -1;
+    if(load_tier(p,tr,t,spec,1)) return -1;
+  }
+  return 0;
+}
+
+/* Tier i's per-template copies again after ap_hmf_release_unused freed them: every template
+   loaded and current (tready 1) is scaled into the tier from the full-resolution templates
+   the plan holds -- the half spectra (DIF), else the refine plan's rows read back as they
+   were set -- with the reference and offsets it was loaded under (a change of either marks
+   it stale), so each row is the one the tier held. The FP16 gate's copy was never freed. */
+static int hmf_tier_restore(ap_hmf_plan *p,int i){
+  hmf_tier *tr=&p->tier[i];
+  if(!tr->dropped) return 0;
+  if(ap_mf_hold_templates(tr->mf)) return -1;
+  if(tr->qrows && !tr->qtm){
+    tr->qtm=ap_alloc64((size_t)p->nt*(2*tr->m+32)*sizeof(int16_t));
+    tr->qts=calloc((size_t)p->nt,sizeof(float));
+    if(!tr->qtm||!tr->qts){
+      free(tr->qtm); free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
+      return -1;
+    }
+  }
+  float *row=p->is_dif ? NULL : ap_alloc64(2*p->n*sizeof(float));
+  if(!p->is_dif && !row) return -1;
+  int rc=0;
+  for(int t=0;t<p->nt && !rc;t++){
+    if(p->tready[t]!=1) continue;
+    const float *spec=row;
+    if(p->is_dif) spec=p->tmpls_half+(size_t)t*2*p->k;
+    else if(ap_mf_get_template(p->full,t,row)){ rc=-1; break; }
+    rc=load_tier(p,tr,t,spec,0);
+  }
+  free(row);
+  if(rc) return -1;
+  tr->dropped=0;
+  return 0;
+}
+
+/* Whether tier i reads its own per-template copies in the configuration as it stands: unless
+   shared screeners run the tier, a dump is written (it runs the tiers unclustered), or the
+   tier is the last and the direct refine elects its lags on it. */
+static int hmf_tier_reads_own(const ap_hmf_plan *p,int i){
+  const int screened=(i==0 && p->tier0_clustered) || (i==1 && p->tier1_clustered);
+  return !screened || p->dump || (i==p->ntiers-1 && p->direct && p->taps);
+}
+
+int ap_hmf_release_unused(ap_hmf_plan *p){
+  if(!p) return 0;
+  for(int i=0;i<p->ntiers && i<2;i++){
+    hmf_tier *tr=&p->tier[i];
+    if(tr->dropped || hmf_tier_reads_own(p,i)) continue;
+    ap_mf_drop_templates(tr->mf);
+    free(tr->qtm); free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
+    tr->dropped=1;
+  }
+  return 0;
+}
+
+unsigned ap_hmf_released(const ap_hmf_plan *p){
+  if(!p) return 0;
+  unsigned bits=0;
+  for(int i=0;i<p->ntiers;i++) if(p->tier[i].dropped) bits|=1u<<i;
+  return bits;
 }
 int ap_hmf_set_reference(ap_hmf_plan *p,const float *power){
   if(!p) return -1;
@@ -910,7 +1023,7 @@ static int set_data_tiers(ap_hmf_plan *p,int d,const float *spec,int eager){
   p->dspec[d]=spec; p->dready[d]=0;
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
-    const unsigned char qbit = tr->qtm ? HMF_PEND_Q15 : 0u;
+    const unsigned char qbit = tr->qrows ? HMF_PEND_Q15 : 0u;
     if(i>=eager){
       hmf_set_pending(tr,d,(unsigned char)(HMF_PEND_MF | (tr->g16 ? HMF_PEND_G16 : 0u) | qbit));
       continue;
@@ -2116,6 +2229,8 @@ static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
     return hmf_refine_fft(p,fire_d,fire_t,d0,t0,nt,nfire,binsize,threshold,
                           peaks,counts,start,end);
   hmf_tier *tr=&p->tier[p->ntiers-1];
+  /* the direct refine elects lags on the last tier's own copies */
+  if(tr->dropped && hmf_tier_restore(p,p->ntiers-1)) return -1;
   const size_t R=p->n/tr->m;
   size_t cstart=start/R; if(cstart>0) cstart--;
   size_t cend=(hi+R-1)/R+1; if(cend>tr->m) cend=tr->m;
@@ -2349,6 +2464,7 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
           if(any_time){
             unsigned long long t_el=ap_ticks();
             if(hmf_ensure_cebuf(p,tr)) return -1;
+            if(tr->dropped && hmf_tier_restore(p,0)) return -1;
             for(int j=0;j<nfire;j++){
               const int gd=d0+fire_d[j];
               if((p->tier0_uncl_pend && p->tier0_uncl_pend[gd])
@@ -2381,6 +2497,8 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
       }
       if(hmf_sync_unclustered_tier1(p,d0,nd)) return -1;
     }
+    /* the tier runs on its own copies: made again if they were freed */
+    if(tr->dropped && hmf_tier_restore(p,i)) return -1;
     const float thr=tr->thr;
     tr->lagged = !(tr->g16 && i==0 && !p->q15);
     tr->last_q15 = 0;
@@ -2396,7 +2514,8 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         }
     }
     unsigned long long t_0=ap_ticks();
-    float *qstat=NULL;               /* set: the screen decided, and this is its maximum */
+    int screened=0;                  /* the screen decided */
+    float *qstat=NULL;               /* its maxima, under MF_HMF_DUMP/TRACE */
     int16_t *qlag=NULL;
     int use_q15=0;
     int q15_direct_fire=0;
@@ -2408,9 +2527,9 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
          tier's decisions; its rounding (rms 0.46 sqrt(N) LSB, about 0.2% of the threshold)
          is small beside the band's own loss (docs/reduced-precision-gates.md). */
       unsigned long long q0=ap_ticks();
-      qstat=p->qstat;
-      int ns=ap_mf_q15_screen(tr->mf,d0,nd,t0,nt,thr,cstart,cend,p->qpass,
-                              (p->dump||p->trace) ? qstat : NULL);
+      screened=1;
+      qstat=(p->dump||p->trace) ? p->qstat : NULL;
+      int ns=ap_mf_q15_screen(tr->mf,d0,nd,t0,nt,thr,cstart,cend,p->qpass,qstat);
       if(ns<0) return -1;
       int k=0;
       if(fast_sparse && !p->dump && !p->trace){
@@ -2561,10 +2680,10 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         const int d = checked_d ? checked_d[j] : j/nt;
         const int t = checked_t ? checked_t[j] : j%nt;
         const size_t row=(size_t)d*nt+t;
-        const ap_peak ce = qstat ? (ap_peak){.index=0,
-                                             .magnitude=(p->dump||p->trace) ? qstat[row] : 0.0f}
-                                 : (use_q15 ? (ap_peak){0,0.f,0.f,0.f} : tr->cebuf[row]);
-        int fire = qstat || (use_q15 ? p->qpass[j]!=0 : (ce.index>=0 && ce.magnitude>=thr));
+        const ap_peak ce = screened ? (ap_peak){.index=0,
+                                                .magnitude=qstat ? qstat[row] : 0.0f}
+                                    : (use_q15 ? (ap_peak){0,0.f,0.f,0.f} : tr->cebuf[row]);
+        int fire = screened || (use_q15 ? p->qpass[j]!=0 : (ce.index>=0 && ce.magnitude>=thr));
         if(i==0 && fire){
           /* rec[2] repeats the maximum */
           if(p->dump){ float rec[8]={ce.magnitude,0.0f,ce.magnitude,thr,thr,thr,

@@ -25,6 +25,13 @@ Alpha releases may change the API. Pin a version for reproducible work.
   identical). With `--device gpu:0` it records the same cases on a GPU,
   from a seed of that device's own; on a Radeon 8060S three fresh runs from one seed record
   identical results. `--digest-above` keeps large arrays whole, to see how two records differ.
+- `TimeDomainFilterBank.nbytes`: the bytes a bank holds now, its arrays' buffers (each once)
+  and what its compiled plans hold. The plans count it themselves (`nbytes` of `_core.HMF`,
+  `_core.MF` and `_core.SpectrumStore`; `ap_hmf_nbytes`, `ap_mf_nbytes`, `ap_plan_nbytes`):
+  the allocator's size of every block they own, buffers made on first use once they exist,
+  so it is what the heap gives up for them, not a size worked out from their dimensions. A
+  leaf bank of the 171,828-template search (group 49: 4,594 filters, two profiles) held
+  130.26 MB by it; building it took 130.42 MB of the heap and deleting it gave 130.22 MB back.
 - `tools/gpu_alloc_trace.py` runs a program with every Vulkan device allocation traced by
   role, whether a kernel or the host ever touched it, and the breakdown at the peak of live
   device memory; a search's arena shows as its blocks, with the largest lease's sections by
