@@ -203,3 +203,6 @@ def test_a_filter_switched_to_another_chain_gives_the_same_peaks(family_filters)
     want = kept.run(binsize=256, threshold=5.0)
     np.testing.assert_array_equal(got["index"], want["index"])
     np.testing.assert_array_equal(got["value"], want["value"])
+    # the new plan runs the same screeners
+    counts = [(hf._mf.tier0_cluster_count(), hf._mf.tier1_cluster_count()) for hf in (freed, kept)]
+    assert counts[0] == counts[1] and counts[0][0] > 0, counts
