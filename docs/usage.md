@@ -313,7 +313,10 @@ data and what the run keeps so that nothing is computed twice: the root's output
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). The peaks are those without a budget, bit for bit. `on_peaks` is called block by
 block, each block over every chunk, and `on_series` and `on_chunk` once per chunk (see
-`HierarchicalSearch.run` for the order).
+`HierarchicalSearch.run` for the order). A hook reads the root's series and those of the
+middles of its leaf's block (`PeaksContext.series` raises `ValueError` for another
+block's middle), and `windows` is asked about a chunk once, when the first block reaches
+it, so a `windows` that depends on what hooks found sees only the first block's findings.
 
 A leaf's taps may be a loader, so a caller need not hold every leaf's taps either:
 `Leaf(lambda: read_rows(group), counts, complex_taps=True)`. The search calls it when it

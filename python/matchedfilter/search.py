@@ -298,6 +298,24 @@ class PeaksContext:
         """
         return self._scales.get(channel)
 
+    def _node_series(self, channel, node):
+        """node's series in channel for this chunk, or a ValueError saying which nodes are
+        readable: the chunk computes only the inner nodes its leaves need (under a memory
+        budget, only those of the leaf's block of middles)."""
+        try:
+            return self._held[channel][id(node)]
+        except KeyError:
+            pass
+        if self._search.memory_budget is not None:
+            raise ValueError(
+                "node %r has no series in this chunk: under a memory budget a hook reads the "
+                "root's series and those of the inner nodes of the leaf's own block of "
+                "middles (the leaf's ancestors among them), not those of other blocks"
+                % (getattr(node, "node_id", node),))
+        raise ValueError("node %r has no series in this chunk: a hook reads the root's series "
+                         "and those of the inner nodes the chunk computed (every ancestor of "
+                         "a leaf with a window in it)" % (getattr(node, "node_id", node),))
+
     def support(self, channel, node=None):
         """The intervals of a node's output that were computed in a channel for this chunk.
 
@@ -312,13 +330,17 @@ class PeaksContext:
         -------
         list of tuple of int
             (start, stop) intervals in the node's series.
+
+        Raises
+        ------
+        ValueError
+            If the chunk computed no series of the node (see :meth:`series`).
         """
         node = self._search._parent[id(self.leaf)] if node is None else node
         chan_sup = self._support.get(channel)
         if chan_sup is not None and id(node) in chan_sup:
             return list(chan_sup[id(node)])
-        ser = self._held[channel][id(node)]
-        return [(0, len(ser))]
+        return [(0, len(self._node_series(channel, node)))]
 
     def series(self, channel, node=None, span=None):
         """The output of a node in a channel, for this chunk.
@@ -340,14 +362,17 @@ class PeaksContext:
         Raises
         ------
         ValueError
-            If ``span`` lies outside the node's computed support.
+            If ``span`` lies outside the node's computed support, or the chunk computed no
+            series of the node: it computes the root's and those of the inner nodes its
+            leaves need -- every ancestor of a leaf with a window in it, and under a memory
+            budget only those of the leaf's own block of middles.
         """
         search = self._search
         node = search._parent[id(self.leaf)] if node is None else node
         if not self._settled:
             search._settle()
             self._settled = True
-        ser = self._held[channel][id(node)]
+        ser = self._node_series(channel, node)
         if span is not None:
             req = _clip([(int(span[0]), int(span[1]))], 0, len(ser))
             sup = self.support(channel, node)
@@ -1109,6 +1134,13 @@ class HierarchicalSearch:
         last block has searched the chunk. Each hook is called as often as without a budget
         and with the same peaks; only the order of ``on_peaks`` across chunks differs, and
         a root's series given to ``on_series`` stays valid for the whole run of the root.
+        Under a budget a hook reads the root's series and those of the inner nodes of its
+        leaf's block of middles (the leaf's ancestors among them); asking for another block's
+        middle raises ValueError (:meth:`PeaksContext.series`). ``windows`` is asked about a
+        chunk when the first block reaches it -- after that block's hooks for earlier chunks,
+        before its hooks for this one -- and its answers serve every later block: a
+        ``windows`` that depends on what hooks found sees, for a chunk, the findings of
+        earlier chunks in the first block only, not in every block as without a budget.
         An inner series is computed where the leaves of the block need it, so its support
         (:meth:`PeaksContext.support`) holds what the leaf's own windows, widened by
         ``context`` and its bank's longest block, need in each channel, but may be smaller
@@ -1220,18 +1252,16 @@ class HierarchicalSearch:
 
         Each chunk's root output is computed once, at the first block that searches the
         chunk, and kept (with its on_series envelopes) for the later blocks."""
-        # every chunk's windows, and the chunks in which a leaf searches
+        # A chunk's windows are asked for when the first block reaches it, as without a
+        # budget a chunk's are before its hooks; later blocks reuse the answers. chunk ->
+        # (active channels, windows, needs), or None where no leaf searches the chunk.
         chunks = {}
-        for k in range(nchunks):
-            active = [c for c in channels if k < len(inputs[c].spectra)]
-            if active:
-                win, need = self._chunk_windows(leaves, inputs, k, active, windows)
-                if any(win.values()):
-                    chunks[k] = (active, win, need)
-        if not chunks:
+        first = next((k for k in range(nchunks)
+                      if any(k < len(inputs[c].spectra) for c in channels)), None)
+        if first is None:
             return
-        first = min(chunks)
-        length = 2 * (len(inputs[chunks[first][0][0]].spectra[first]) - 1)
+        length = 2 * (len(inputs[next(c for c in channels
+                                      if first < len(inputs[c].spectra))].spectra[first]) - 1)
         # the units blocks are made of, in walk order, with their leaves, their templates and
         # an upper bound on their inner series: per channel a slot of the root's batch for
         # the unit's row, and for each batch below a middle a slot per child and its lane
@@ -1280,7 +1310,17 @@ class HierarchicalSearch:
                 self._batches(root, length, below=[c for c in block if isinstance(c, Inner)])
                 pads = {id(lf): max(self.min_pad, self._leaf_block_length(root, lf))
                         for lf in block_leaves}
-                for k, (active, all_win, all_need) in chunks.items():
+                for k in range(nchunks):
+                    if k not in chunks:
+                        active = [c for c in channels if k < len(inputs[c].spectra)]
+                        chunks[k] = None
+                        if active:
+                            win, need = self._chunk_windows(leaves, inputs, k, active, windows)
+                            if any(win.values()):
+                                chunks[k] = (active, win, need)
+                    if chunks[k] is None:
+                        continue
+                    active, all_win, all_need = chunks[k]
                     tags = {c: inputs[c].tags[k] for c in active}
                     win = {key: w for key, w in all_win.items() if key[0] in pads}
                     if any(win.values()):

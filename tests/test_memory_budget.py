@@ -581,3 +581,43 @@ def test_keeping_a_series_again_drops_what_was_kept_of_it():
     fresh.correlate_series(x, out=want, templates=[1])
     assert np.array_equal(out, want)
     bank.release_series()
+
+
+def test_reading_another_blocks_middle_under_a_budget_raises_a_clear_error():
+    """Without a budget a hook reads any middle of the chunk; under one, a middle of another
+    block has no series, and asking for it says so by name."""
+    rng = np.random.default_rng(35)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=1)
+    middles = [c for c in root.children if isinstance(c, Inner)]
+
+    def read_every_middle(ctx):
+        for m in middles:
+            ctx.series("A", node=m)
+    _search(root, None).run(inputs, on_peaks=read_every_middle)
+    with pytest.raises(ValueError, match="under a memory budget"):
+        _search(root, FLOOR).run(inputs, on_peaks=read_every_middle)
+
+
+def test_under_a_budget_windows_is_asked_about_a_chunk_when_the_first_block_reaches_it():
+    """The first block asks windows about chunk k after its hooks for chunk k - 1 and before
+    those for chunk k; later blocks ask nothing."""
+    rng = np.random.default_rng(36)
+    root = _two_levels(rng, ("A",))
+    inputs = _inputs(rng, ("A",), nblocks=3)
+    search = _search(root, FLOOR)
+    events = []
+
+    def windows(leaf, chunk, channel, extra):
+        events.append(("windows", len(search._blocks[id(root)]), chunk))
+        return None
+    search.run(inputs, windows=windows,
+               on_peaks=lambda ctx: events.append(("peaks", len(search._blocks[id(root)]),
+                                                   ctx.chunk)))
+    asked = [e for e in events if e[0] == "windows"]
+    assert {e[1] for e in asked} == {1}
+    for k in range(3):
+        first_ask = events.index(next(e for e in asked if e[2] == k))
+        hooks = [i for i, e in enumerate(events) if e[0] == "peaks" and e[1] == 1]
+        assert all(i < first_ask for i in hooks if events[i][2] < k)
+        assert all(i > first_ask for i in hooks if events[i][2] >= k)
