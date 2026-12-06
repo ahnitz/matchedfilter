@@ -44,7 +44,7 @@ import pytest
 
 import matchedfilter as mf
 from matchedfilter import TimeDomainFilterBank, _banktrial, _calibration, _choice, _costmodel
-from matchedfilter import _prices, _trial
+from matchedfilter import _core, _prices, _trial
 from matchedfilter.search import BlockInput, HierarchicalSearch, Inner, Leaf, Root
 
 from conftest import bank_subset
@@ -494,7 +494,8 @@ def test_two_profiles_renewed_every_segment_owe_the_flat_engine_through_a_trial(
 # ---- 4. many calls -----------------------------------------------------------------------------
 
 def _heap_bytes():
-    """The C heap in use (glibc mallinfo2), or None without it."""
+    """The C heap in use (glibc mallinfo2, with the library's own mappings: its large
+    blocks, _core.map_stats), or None without it."""
     class MallInfo2(ctypes.Structure):
         _fields_ = [(k, ctypes.c_size_t) for k in
                     "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost".split()]
@@ -505,7 +506,7 @@ def _heap_bytes():
         return None
     gc.collect()
     m = libc.mallinfo2()
-    return m.uordblks + m.hblkhd
+    return m.uordblks + m.hblkhd + _core.map_stats()[1]
 
 
 def test_a_bank_called_hundreds_of_times_owes_what_a_new_bank_does(monkeypatch):

@@ -92,9 +92,10 @@ def test_the_templates_are_held_once(monkeypatch):
         pytest.skip("no glibc mallinfo2")
 
     def used():
+        # the C heap in use, with the library's own mappings (its large blocks)
         gc.collect()
         m = libc.mallinfo2()
-        return m.uordblks + m.hblkhd
+        return m.uordblks + m.hblkhd + _core.map_stats()[1]
 
     n, nt, group = 1024, 256, 64
     chain = [128, 256]

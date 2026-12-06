@@ -822,7 +822,7 @@ static PyObject *HMF_run_series_sparse(HMFObject *self,PyObject *args){
   if(rc<0){ PyErr_SetString(PyExc_RuntimeError,"matchedfilter: run_series failed"); goto done; }
   ret=sparse_job_tuple(&jb);
 done:
-  free(jb.out_flat); free(jb.out_idx); free(jb.out_val);
+  ap_free(jb.out_flat); ap_free(jb.out_idx); ap_free(jb.out_val);
   PyBuffer_Release(&bs);PyBuffer_Release(&bst);PyBuffer_Release(&bws);PyBuffer_Release(&bwe);
   cnt_release(&bcnt);
   phase_release(&bph);
@@ -898,7 +898,7 @@ static PyObject *HMF_run_series_batch_sparse(PyObject *cls_unused,PyObject *seq_
 done:
   if(jobs){
     for(Py_ssize_t i=0;i<n;i++){
-      free(jobs[i].out_flat); free(jobs[i].out_idx); free(jobs[i].out_val);
+      ap_free(jobs[i].out_flat); ap_free(jobs[i].out_idx); ap_free(jobs[i].out_val);
     }
   }
   if(items){
@@ -1401,7 +1401,7 @@ typedef struct {
   int busy;                      /* a run holds the store (set and cleared with the GIL held) */
 } SpectrumStoreObject;
 static void SpectrumStore_dealloc(SpectrumStoreObject *self){
-  if(self->spec) for(int k=0;k<self->nalloc;k++) free(self->spec[k]);
+  if(self->spec) for(int k=0;k<self->nalloc;k++) ap_free(self->spec[k]);
   PyMem_Free(self->spec); PyMem_Free(self->row_of); PyMem_Free(self->used); PyMem_Free(self->ready);
   Py_TYPE(self)->tp_free((PyObject*)self);
 }
@@ -2092,7 +2092,7 @@ typedef struct {
 } hmf_single_out;
 static void hmf_single_out_free(hmf_single_out *o){
   if(!o->few){ PyMem_Free(o->single); PyMem_Free(o->row); PyMem_Free(o->offs); }
-  free(o->si);
+  ap_free(o->si);
   memset(o,0,sizeof(*o));
 }
 /* Bind each call (single, series, row, windows, binsize, aligned, threshold) to its step, give
@@ -2352,7 +2352,7 @@ static int hmf_run_flat(hmf_flat_step *f,const hmf_slot *sl,hmf_flat_out *out,do
   }
   rc=0;
 done:
-  PyMem_Free(cnt); PyMem_Free(starts); free(wide);
+  PyMem_Free(cnt); PyMem_Free(starts); ap_free(wide);
   return rc;
 }
 void ap_mf_stream_copy(float *dst, const float *src, size_t bytes);
@@ -2460,7 +2460,7 @@ static int hmf_corrs_exec(HMFTableObject *self,int c0,int c1,const hmf_slot *slo
         if(c->rows) memcpy(o->ptr+(size_t)c->rows[t]*row,z,row*sizeof(float));
       }
     }
-    free(scratch);
+    ap_free(scratch);
   }
   Py_END_ALLOW_THREADS
   *seconds=hmf_now()-t0;
@@ -2740,7 +2740,7 @@ static int hmf_run_schedule(HMFTableObject *self,const hmf_slot *slots,const hmf
       const double dt=hmf_now()-t1;
       for(int64_t k=0;k<n;k++) self->steps[it[5*k]].hmf->busy=0;
       if(brc<0){
-        for(int64_t k=0;k<n;k++){ free(jobs[k].out_flat); free(jobs[k].out_idx); free(jobs[k].out_val); }
+        for(int64_t k=0;k<n;k++){ ap_free(jobs[k].out_flat); ap_free(jobs[k].out_idx); ap_free(jobs[k].out_val); }
         PyErr_SetString(PyExc_RuntimeError,"matchedfilter: run_series failed"); goto done;
       }
       *leaf_seconds+=dt;
@@ -2770,7 +2770,7 @@ static int hmf_run_schedule(HMFTableObject *self,const hmf_slot *slots,const hmf
           }
         }
       }
-      for(int64_t k=0;k<n;k++){ free(jobs[k].out_flat); free(jobs[k].out_idx); free(jobs[k].out_val); }
+      for(int64_t k=0;k<n;k++){ ap_free(jobs[k].out_flat); ap_free(jobs[k].out_idx); ap_free(jobs[k].out_val); }
       if(err){ PyErr_NoMemory(); goto done; }
       break;
     }
@@ -2858,9 +2858,9 @@ static int hmf_run_schedule(HMFTableObject *self,const hmf_slot *slots,const hmf
   rc=0;
 done:
 #undef HMF_BAD
-  free(jobs); free(pending); free(spans);
-  for(int q=0;q<npos;q++) free(pos[q].pos);
-  free(pos);
+  ap_free(jobs); ap_free(pending); ap_free(spans);
+  for(int q=0;q<npos;q++) ap_free(pos[q].pos);
+  ap_free(pos);
   return rc;
 }
 /* The window-bin merges of one job's peaks, arena entries [job0, at): for each bin size of
@@ -3348,7 +3348,7 @@ static PyObject *M_assemble_peaks(PyObject *self,PyObject *jobs_arg){
   ret=Py_BuildValue("(NNNNNN)",hmf_bytes(offs,(nj+1)*8),hmf_bytes(o_t,at*8),hmf_bytes(o_s,at*8),
                     hmf_bytes(o_v,at*8),hmf_bytes(o_bs,at*8),hmf_bytes(o_bl,at*8));
 done:
-  free(g.flat); free(g.idx); free(g.val); free(bounds);
+  ap_free(g.flat); ap_free(g.idx); ap_free(g.val); ap_free(bounds);
   PyMem_Free(o_t); PyMem_Free(keep);
   Py_DECREF(jobs);
   return ret;
@@ -3367,7 +3367,7 @@ static PyObject *M_device_peaks(PyObject *self,PyObject *args){
   const long long nt=PyLong_AsLongLong(PyTuple_GET_ITEM(part,2)), nb=PyLong_AsLongLong(PyTuple_GET_ITEM(part,3));
   if(PyErr_Occurred()) return NULL;
   hmf_gather g; memset(&g,0,sizeof(g)); hmf_rb_counts rc;
-  if(hmf_read_part(part,0,nt,nb,peaks?&g:NULL,&rc)){ free(g.flat); free(g.idx); free(g.val); return NULL; }
+  if(hmf_read_part(part,0,nt,nb,peaks?&g:NULL,&rc)){ ap_free(g.flat); ap_free(g.idx); ap_free(g.val); return NULL; }
   PyObject *ret;
   if(peaks){
     PyObject *f=PyByteArray_FromStringAndSize(g.n?(const char*)g.flat:"",(Py_ssize_t)g.n*8);
@@ -3381,7 +3381,7 @@ static PyObject *M_device_peaks(PyObject *self,PyObject *args){
     ret=Py_BuildValue("(OOOLLLLL)",Py_None,Py_None,Py_None,(long long)rc.refined,(long long)rc.tier1,
                       (long long)rc.direct,(long long)rc.fft,(long long)rc.t0_checked);
   }
-  free(g.flat); free(g.idx); free(g.val);
+  ap_free(g.flat); ap_free(g.idx); ap_free(g.val);
   return ret;
 }
 static PyObject *HMFTable_run(HMFTableObject *self,PyObject *args){
@@ -3691,15 +3691,15 @@ static PyObject *HMFTable_run(HMFTableObject *self,PyObject *args){
                     hmf_bytes(seconds,nout*8),kernel,corr_seconds);
 done:
   hmf_single_out_free(&sing);
-  if(parts) for(int k=0;k<ns;k++){ free(parts[k].flat); free(parts[k].idx); free(parts[k].val); }
+  if(parts) for(int k=0;k<ns;k++){ ap_free(parts[k].flat); ap_free(parts[k].idx); ap_free(parts[k].val); }
   PyMem_Free(parts); PyMem_Free(ui);
   if(oslots) for(Py_ssize_t k=0;k<noslots;k++) if(oslots[k].held) PyBuffer_Release(&oslots[k].view);
   if(svec) for(Py_ssize_t k=0;k<nsvec;k++) PyBuffer_Release(&svec[k]);
   if(tiles) for(Py_ssize_t k=0;k<ntiles;k++) if(tiles[k].held) PyBuffer_Release(&tiles[k].view);
   PyMem_Free(oslots); PyMem_Free(svec); PyMem_Free(tiles);
   Py_XDECREF(oseq); Py_XDECREF(sseq); Py_XDECREF(tseq);
-  if(jobs) for(int k=0;k<ns;k++){ free(jobs[k].out_flat); free(jobs[k].out_idx); free(jobs[k].out_val); }
-  if(fout) for(int k=0;k<nf;k++){ free(fout[k].flat); free(fout[k].idx); free(fout[k].val); }
+  if(jobs) for(int k=0;k<ns;k++){ ap_free(jobs[k].out_flat); ap_free(jobs[k].out_idx); ap_free(jobs[k].out_val); }
+  if(fout) for(int k=0;k<nf;k++){ ap_free(fout[k].flat); ap_free(fout[k].idx); ap_free(fout[k].val); }
   PyMem_Free(fout);
   if(slots) for(int k=0;k<self->nslots;k++) if(slots[k].held) PyBuffer_Release(&slots[k].view);
   PyMem_Free(slots); PyMem_Free(jobs); PyMem_Free(spans); PyMem_Free(clusters); PyMem_Free(members);
@@ -4313,8 +4313,8 @@ static PyObject *M_chain_candidates(PyObject *self,PyObject *args){
   Py_buffer *db=(Py_buffer*)calloc((size_t)nsets,sizeof(Py_buffer));
   const long long **dptr=(const long long**)calloc((size_t)nsets,sizeof(*dptr));
   Py_ssize_t *dlen=(Py_ssize_t*)calloc((size_t)nsets,sizeof(Py_ssize_t));
-  if(!db || !dptr || !dlen){ free(db); free(dptr); free(dlen); return PyErr_NoMemory(); }
-  #define CC_FREE_SETS() do{ for(int q=0;q<nds;q++) PyBuffer_Release(&db[q]); free(db); free(dptr); free(dlen); }while(0)
+  if(!db || !dptr || !dlen){ ap_free(db); ap_free(dptr); ap_free(dlen); return PyErr_NoMemory(); }
+  #define CC_FREE_SETS() do{ for(int q=0;q<nds;q++) PyBuffer_Release(&db[q]); ap_free(db); ap_free(dptr); ap_free(dlen); }while(0)
   if(PyObject_GetBuffer(So,&S,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0){ CC_FREE_SETS(); return NULL; }
   if(PyObject_GetBuffer(Nco,&N,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0){ PyBuffer_Release(&S); CC_FREE_SETS(); return NULL; }
   if(PyObject_GetBuffer(lao,&la,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0){ PyBuffer_Release(&S); PyBuffer_Release(&N); CC_FREE_SETS(); return NULL; }
@@ -4362,7 +4362,7 @@ static PyObject *M_chain_candidates(PyObject *self,PyObject *args){
       double prefix[4], fracs[4];
       cc_rec(&c,0,prefix,1.0,0,NULL,0,fracs);
     } else c.err=1;
-    free(c.dead); for(int i=1;i<c.k;i++) free(c.alive[i]);
+    ap_free(c.dead); for(int i=1;i<c.k;i++) ap_free(c.alive[i]);
     if(c.err){ Py_XDECREF(out); out=NULL; if(!PyErr_Occurred()) PyErr_NoMemory(); }
   }
   for(int i=0;i<nlb;i++){ PyBuffer_Release(&lb[i]); PyBuffer_Release(&lvb[i]); }
@@ -4384,6 +4384,12 @@ static PyObject *M_l2_bytes(PyObject *self,PyObject *args){
 static PyObject *M_backend(PyObject *self,PyObject *args){
   (void)self;(void)args;
   return PyUnicode_FromString(ap_isa());
+}
+static PyObject *M_map_stats(PyObject *self,PyObject *args){
+  (void)self;(void)args;
+  size_t count=0,bytes=0;
+  ap_map_stats(&count,&bytes);
+  return Py_BuildValue("(nn)",(Py_ssize_t)count,(Py_ssize_t)bytes);
 }
 static PyObject *M_targets(PyObject *self,PyObject *args){
   (void)self;(void)args;
@@ -4520,13 +4526,13 @@ static int t2s_take(size_t n){
     if(spare < 0 || (t2s_tab[spare].plan && !t2s_tab[i].plan)) spare = i;
   }
   if(spare < 0) return -1;
-  if(t2s_tab[spare].plan){ ap_destroy(t2s_tab[spare].plan); free(t2s_tab[spare].buf); }
+  if(t2s_tab[spare].plan){ ap_destroy(t2s_tab[spare].plan); ap_free(t2s_tab[spare].buf); }
   t2s_tab[spare].plan = ap_create(n);
   t2s_made++;
   t2s_tab[spare].buf = t2s_tab[spare].plan ? (float*)ap_alloc64(2 * n * sizeof(float)) : NULL;
   if(!t2s_tab[spare].plan || !t2s_tab[spare].buf){
     if(t2s_tab[spare].plan) ap_destroy(t2s_tab[spare].plan);
-    free(t2s_tab[spare].buf);
+    ap_free(t2s_tab[spare].buf);
     t2s_tab[spare].plan = NULL; t2s_tab[spare].buf = NULL;
     return -1;
   }
@@ -4623,7 +4629,7 @@ static PyObject *M_taps_to_spectra(PyObject *self, PyObject *args){
   if(slot >= 0){
     t2s_tab[slot].busy = 0;
   } else {
-    free(in_buf);
+    ap_free(in_buf);
     ap_destroy(plan);
   }
   PyBuffer_Release(&btaps); PyBuffer_Release(&bcnt); PyBuffer_Release(&bout);
@@ -4667,7 +4673,7 @@ static PyObject *M_gate16_max(PyObject *self, PyObject *args){
       for(int t=0;t<nt;t++) f[t]= pk[t].index>=0 ? pk[t].magnitude : -1.0f;
       res=b; }
   } else { PyErr_SetString(PyExc_ValueError,"gate16_max failed"); }
-  free(pk); ap_gate16_destroy(g); PyBuffer_Release(&bd); PyBuffer_Release(&bt);
+  ap_free(pk); ap_gate16_destroy(g); PyBuffer_Release(&bd); PyBuffer_Release(&bt);
   return res;
 }
 
@@ -5112,7 +5118,7 @@ static PyObject *M_tier0_match(PyObject *self,PyObject *args){
       ok = ord[i]>=0 && ord[i]<nodes && !seen[ord[i]];
       if(ok) seen[ord[i]]=1;
     }
-    free(seen);
+    ap_free(seen);
   }
   long long n=0;
   if(ok){
@@ -5182,7 +5188,7 @@ static PyObject *M_tier0_pairs_within(PyObject *self,PyObject *args){
       ok = me[i]>=0 && me[i]<nodes && !seen[me[i]];
       if(ok) seen[me[i]]=1;
     }
-    free(seen);
+    ap_free(seen);
   }
   long long n=0;
   if(ok){
@@ -5301,7 +5307,7 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
       if(ok) seen[ca[g]]=seen[cb[g]]=1;
     }
     for(Py_ssize_t s=0;s<nsh && ok;s++) ok = sl[s]>=-R && sl[s]<=R;
-    free(seen);
+    ap_free(seen);
   }
   long long count=0;
   int64_t reach=0;
@@ -5379,7 +5385,7 @@ static PyObject *M_tier0_pair_level(PyObject *self,PyObject *args){
            && pd[i]>=-R && pd[i]<=R;
       if(ok) seen[pa[i]]=seen[pb[i]]=1;
     }
-    free(seen);
+    ap_free(seen);
   }
   long long nc=0;
   int64_t reach=0;
@@ -5554,6 +5560,7 @@ static PyObject *M_tier0_units(PyObject *self,PyObject *args){
 
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
+  {"map_stats",M_map_stats,METH_NOARGS,"map_stats() -> (count, bytes): the library's large blocks live, each a mapping of its own (alloc.h), and their bytes"},
   {"chain_candidates",M_chain_candidates,METH_VARARGS,"chain_candidates(S, Nc, low, lowv, last_order, last_val, splits, K, Nn, prune, useless, dsets) -> [(earlier thresholds, earlier reach, lasts)]: gatechain._chain_candidates's search"},
   {"simulate",M_simulate,METH_VARARGS,"simulate(scale, seed, row0, nrows, kmax, bands, bscale, fscale, tab, t, fi, spos, sval, soff, npos, nval, noff, keep_at=0) -> (signal counts, noise counts, rows done): the gate model's simulation, per statistic the running maximum's records of the noise alone and outward from a signal, to the first row whose records do not fit"},
   {"tier0_pair_scores",M_tier0_pair_scores,METH_VARARGS,"tier0_pair_scores(Ur, Ui, Sr, Si, v_c, floor, out_rho2, out_s): single-core shifted pair coherence over a chunk, exact where it reaches floor"},

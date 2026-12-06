@@ -42,10 +42,11 @@ class _Mallinfo2(ctypes.Structure):
 
 
 def _heap():
-    """Bytes in use on the C heap (glibc's mallinfo2: small blocks and mapped ones)."""
+    """Bytes in use on the C heap (glibc's mallinfo2: small blocks and mapped ones), with the
+    library's own mappings (its large blocks, _core.map_stats)."""
     gc.collect()
     info = _LIBC.mallinfo2()
-    return info.uordblks + info.hblkhd
+    return info.uordblks + info.hblkhd + _core.map_stats()[1]
 
 
 _LIBC = None

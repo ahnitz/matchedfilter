@@ -451,7 +451,7 @@ void ap_sim_run(ap_sim *sim){
 }
 
 void ap_sim_free(ap_sim *sim){
-free(sim->X); free(sim->Xorth); free(sim->Xw); free(sim->Y); free(sim->A); free(sim->Yhalf); free(sim->Yodd); free(sim->Xtw); free(sim->tw);
+ap_free(sim->X); ap_free(sim->Xorth); ap_free(sim->Xw); ap_free(sim->Y); ap_free(sim->A); ap_free(sim->Yhalf); ap_free(sim->Yodd); ap_free(sim->Xtw); ap_free(sim->tw);
 if(sim->pf) ap_destroy(sim->pf);
 if(sim->ph_own) ap_destroy(sim->ph_own);
 for(long long i=0;i<sim->nb;i++){ if(sim->pl[i]) ap_destroy(sim->pl[i]); }

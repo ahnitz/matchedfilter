@@ -396,12 +396,12 @@ void *create(size_t N){
           p->twfr[idx]=V_FMSUB(SR,p->TLr[k2],V_MUL(SI,p->TLi[k2]));
           p->twfi[idx]=V_FMADD(SR,p->TLi[k2],V_MUL(SI,p->TLr[k2]));
         }
-      } else { free(p->twfr); free(p->twfi); p->twfr=p->twfi=NULL; }
+      } else { ap_free(p->twfr); ap_free(p->twfi); p->twfr=p->twfi=NULL; }
     }
     if(!p->twfr){
       p->twg_r=(vf*)ap_alloc64((size_t)n2*sizeof(vf));
       p->twg_i=(vf*)ap_alloc64((size_t)n2*sizeof(vf));
-      if(!p->twg_r || !p->twg_i){ free(p->twg_r); free(p->twg_i); p->twg_r=p->twg_i=NULL; }
+      if(!p->twg_r || !p->twg_i){ ap_free(p->twg_r); ap_free(p->twg_i); p->twg_r=p->twg_i=NULL; }
     } }
   if constexpr (AP_W==8) {
     if(n1==32 && n2==32){
@@ -422,13 +422,13 @@ void *create(size_t N){
 
 void destroy(void *vp){
   BP *p=(BP*)vp; if(!p) return;
-  free(p->bmx);free(p->bre);free(p->bim);free(p->bix);
-  free(p->ire);free(p->iim);free(p->bR);free(p->bI);free(p->sR);free(p->sI);
-  free(p->ire_ext);free(p->iim_ext);free(p->twg_r);free(p->twg_i);
-  free(p->tile_dr);free(p->tile_di);
-  free(p->TLr);free(p->TLi);free(p->w1r);free(p->w1i);free(p->w2r);free(p->w2i);
-  free(p->hr);free(p->hi);free(p->lr);free(p->li);
-  free(p->scg);free(p->tw32r);free(p->tw32i);free(p->twfr);free(p->twfi);free(p);
+  ap_free(p->bmx);ap_free(p->bre);ap_free(p->bim);ap_free(p->bix);
+  ap_free(p->ire);ap_free(p->iim);ap_free(p->bR);ap_free(p->bI);ap_free(p->sR);ap_free(p->sI);
+  ap_free(p->ire_ext);ap_free(p->iim_ext);ap_free(p->twg_r);ap_free(p->twg_i);
+  ap_free(p->tile_dr);ap_free(p->tile_di);
+  ap_free(p->TLr);ap_free(p->TLi);ap_free(p->w1r);ap_free(p->w1i);ap_free(p->w2r);ap_free(p->w2i);
+  ap_free(p->hr);ap_free(p->hi);ap_free(p->lr);ap_free(p->li);
+  ap_free(p->scg);ap_free(p->tw32r);ap_free(p->tw32i);ap_free(p->twfr);ap_free(p->twfi);ap_free(p);
 }
 
 /* The heap bytes plan vp holds: every block destroy frees, as the allocator sizes it. */
@@ -2169,7 +2169,7 @@ static HWY_NOINLINE MF_FWD_SECTION int fft_quad_pair_batch(void *vp, const float
 static int bins_reserve(BP*p,size_t nb){
   nb+=1;                     /* one spare: small_scan_phased reads bin j+1 at the last bin */
   if(nb<=p->nbcap) return 0;
-  free(p->bmx);free(p->bre);free(p->bim);free(p->bix);
+  ap_free(p->bmx);ap_free(p->bre);ap_free(p->bim);ap_free(p->bix);
   p->bmx=ap_alloc64(nb*sizeof(vf)); p->bre=ap_alloc64(nb*sizeof(vf));
   p->bim=ap_alloc64(nb*sizeof(vf)); p->bix=ap_alloc64(nb*sizeof(vi));
   if(!p->bmx||!p->bre||!p->bim||!p->bix){ p->nbcap=0; return -1; }
@@ -3525,8 +3525,8 @@ static int ensure_corr_multi(BP *p,int need_ext){
   if(p->k_ext>=need_ext) return 0;
   float *ir=ap_alloc64((size_t)need_ext*p->inter_elems*sizeof(float));
   float *ii=ap_alloc64((size_t)need_ext*p->inter_elems*sizeof(float));
-  if(!ir||!ii){ free(ir); free(ii); return -1; }
-  free(p->ire_ext); free(p->iim_ext);
+  if(!ir||!ii){ ap_free(ir); ap_free(ii); return -1; }
+  ap_free(p->ire_ext); ap_free(p->iim_ext);
   p->ire_ext=ir; p->iim_ext=ii;
   p->k_ext=need_ext;
   return 0;
@@ -3575,11 +3575,11 @@ static int corr_tile_slots(void *vp,int want,float **dr_out,float **di_out){
     float *dr=ap_alloc64((size_t)want*p->N*sizeof(float));
     float *di=ap_alloc64((size_t)want*p->N*sizeof(float));
     if(!dr||!di){
-      free(dr); free(di);
+      ap_free(dr); ap_free(di);
       if(p->tile_cap>0){ *dr_out=p->tile_dr; *di_out=p->tile_di; }
       return p->tile_cap;
     }
-    free(p->tile_dr); free(p->tile_di);
+    ap_free(p->tile_dr); ap_free(p->tile_di);
     p->tile_dr=dr; p->tile_di=di;
     p->tile_cap=want;
   }

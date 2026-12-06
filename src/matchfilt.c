@@ -148,10 +148,10 @@ static inline const unsigned *lane_phases(const ap_mf_plan *p, int d, unsigned *
    call dereferenced the missing one. */
 static int alloc_pair(float **a,float **b,size_t bytes){
   if(*a && *b) return 0;
-  free(*a); free(*b);
+  ap_free(*a); ap_free(*b);
   *a=ap_alloc64(bytes); *b=ap_alloc64(bytes);
   if(*a && *b) return 0;
-  free(*a); free(*b); *a=*b=NULL;
+  ap_free(*a); ap_free(*b); *a=*b=NULL;
   return -1;
 }
 
@@ -162,7 +162,7 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, const ap_
   if(!p) return NULL;
   p->n=n; p->nd=ndata; p->nt=ntmpl;
   p->fft = pair ? ap_create_pairbatch_like(like,n) : ap_create_like(like,n);
-  if(!p->fft){ free(p); return NULL; }
+  if(!p->fft){ ap_free(p); return NULL; }
   /* Ask the plan for its split rather than recomputing it.  Deriving it
      independently means the two disagree the moment the heuristic changes, and
      group-major storage is only correct if they agree - forcing a different
@@ -239,30 +239,30 @@ ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl){
 void ap_mf_destroy(ap_mf_plan *p){
   if(!p) return;
   ap_mf_release_series(p);
-  free((void *)p->bptr);
+  ap_free((void *)p->bptr);
   if(p->fft) ap_destroy(p->fft);
   ap_mf_destroy(p->pair_alt);
-  free(p->alt_dready); free(p->alt_tready);
-  free(p->dre);free(p->dim);free(p->tre);free(p->tim);
-  free(p->pr);free(p->pi);free(p->scratch);
-  free(p->sfwd);free(p->sspec);
+  ap_free(p->alt_dready); ap_free(p->alt_tready);
+  ap_free(p->dre);ap_free(p->dim);ap_free(p->tre);ap_free(p->tim);
+  ap_free(p->pr);ap_free(p->pi);ap_free(p->scratch);
+  ap_free(p->sfwd);ap_free(p->sspec);
   if(p->half_fft) ap_destroy(p->half_fft);
   if(p->fwd_cplx_batch) ap_destroy(p->fwd_cplx_batch);
   if(p->fwd_real_batch) ap_destroy(p->fwd_real_batch);
-  free(p->bspec);
-  free(p->rtw);
-  free(p->ebr);free(p->ebi);free(p->tsr);free(p->tsi);free(p->dsr);free(p->dsi);free(p->pkbuf);
-  free(p->tmre);free(p->tmim);
-  free(p->corrbuf);
+  ap_free(p->bspec);
+  ap_free(p->rtw);
+  ap_free(p->ebr);ap_free(p->ebi);ap_free(p->tsr);ap_free(p->tsi);ap_free(p->dsr);ap_free(p->dsi);ap_free(p->pkbuf);
+  ap_free(p->tmre);ap_free(p->tmim);
+  ap_free(p->corrbuf);
   if(p->fft_fwd) ap_destroy(p->fft_fwd);
   if(p->fft_fwd_n) ap_destroy(p->fft_fwd_n);
-  free(p->twiddles);free(p->sspec_tw);free(p->dif_pkbuf);
-  free(p->sfwd_2n);free(p->sspec_2n);
-  free(p->sfwd_n);free(p->sspec_n);
-  free(p->qtr);free(p->qti);free(p->qts);free(p->qtok);
-  free(p->qd);free(p->qds);free(p->qdok);free(p->qscr);
-  free(p->qdm);free(p->qtm);free(p->qdmok);free(p->qtmok);
-  free(p);
+  ap_free(p->twiddles);ap_free(p->sspec_tw);ap_free(p->dif_pkbuf);
+  ap_free(p->sfwd_2n);ap_free(p->sspec_2n);
+  ap_free(p->sfwd_n);ap_free(p->sspec_n);
+  ap_free(p->qtr);ap_free(p->qti);ap_free(p->qts);ap_free(p->qtok);
+  ap_free(p->qd);ap_free(p->qds);ap_free(p->qdok);ap_free(p->qscr);
+  ap_free(p->qdm);ap_free(p->qtm);ap_free(p->qdmok);ap_free(p->qtmok);
+  ap_free(p);
 }
 
 /* The heap bytes plan p holds now: every block ap_mf_destroy frees, as the allocator sizes
@@ -287,9 +287,9 @@ size_t ap_mf_nbytes(const ap_mf_plan *p){
 /* Free the quantised copies of both sides (the Q15 screen's): they are made again from the
    float copies on first use. */
 static void q15_forget(ap_mf_plan *p){
-  free(p->qtr);free(p->qti);free(p->qts);free(p->qtok);
-  free(p->qd);free(p->qds);free(p->qdok);free(p->qscr);
-  free(p->qdm);free(p->qtm);free(p->qdmok);free(p->qtmok);
+  ap_free(p->qtr);ap_free(p->qti);ap_free(p->qts);ap_free(p->qtok);
+  ap_free(p->qd);ap_free(p->qds);ap_free(p->qdok);ap_free(p->qscr);
+  ap_free(p->qdm);ap_free(p->qtm);ap_free(p->qdmok);ap_free(p->qtmok);
   p->qtr=p->qti=NULL; p->qts=NULL; p->qtok=NULL; p->qd=NULL; p->qds=NULL; p->qdok=NULL;
   p->qscr=NULL; p->qdm=p->qtm=NULL; p->qdmok=p->qtmok=NULL;
   p->qw=0;
@@ -302,10 +302,10 @@ static void q15_forget(ap_mf_plan *p){
    ap_mf_hold_templates, every call that reads templates fails. */
 void ap_mf_drop_templates(ap_mf_plan *p){
   if(!p) return;
-  free(p->tre); free(p->tim); free(p->tmre); free(p->tmim);
+  ap_free(p->tre); ap_free(p->tim); ap_free(p->tmre); ap_free(p->tmim);
   p->tre=p->tim=p->tmre=p->tmim=NULL;
   ap_mf_destroy(p->pair_alt); p->pair_alt=NULL;
-  free(p->alt_dready); free(p->alt_tready); p->alt_dready=p->alt_tready=NULL;
+  ap_free(p->alt_dready); ap_free(p->alt_tready); p->alt_dready=p->alt_tready=NULL;
   q15_forget(p);
 }
 
@@ -316,7 +316,7 @@ int ap_mf_hold_templates(ap_mf_plan *p){
   if(p->tre) return 0;
   const size_t bytes=(size_t)p->ntpad*p->n*sizeof(float);
   p->tre=ap_alloc64(bytes); p->tim=ap_alloc64(bytes);
-  if(!p->tre || !p->tim){ free(p->tre); free(p->tim); p->tre=p->tim=NULL; return -1; }
+  if(!p->tre || !p->tim){ ap_free(p->tre); ap_free(p->tim); p->tre=p->tim=NULL; return -1; }
   memset(p->tre,0,bytes); memset(p->tim,0,bytes);
   return 0;
 }
@@ -434,7 +434,7 @@ static ap_mf_plan *pair_alternate(ap_mf_plan *p,int d0,int nd,int t0,int nt){
   if(!p->pair_alt){
     ap_mf_plan *q=create_mf(p->n,p->nd,p->nt,1,p->fft);  /* on the plan's own kernel */
     unsigned char *dr=calloc((size_t)p->nd,1), *tr=calloc((size_t)p->nt,1);
-    if(!q || !dr || !tr){ ap_mf_destroy(q); free(dr); free(tr); return NULL; }
+    if(!q || !dr || !tr){ ap_mf_destroy(q); ap_free(dr); ap_free(tr); return NULL; }
     p->pair_alt=q; p->alt_dready=dr; p->alt_tready=tr;
   }
   for(int d=d0;d<d0+nd;d++) if(!p->alt_dready[d]){
@@ -595,7 +595,7 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
   const int W=p->pb;
   unsigned lph[AP_MAX_LANES];
   if(p->pkcap < (size_t)2*W*nb){
-    free(p->pkbuf);
+    ap_free(p->pkbuf);
     p->pkbuf=ap_alloc64((size_t)2*W*nb*sizeof(ap_peak));
     if(!p->pkbuf){ p->pkcap=0; return -1; }
     p->pkcap=(size_t)2*W*nb;
@@ -1175,7 +1175,7 @@ int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real)
   if(!p->pb && !p->gmajor) return -2;
   for(int i=0;i<p->nkept;i++)
     if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real){
-      for(int b=0;b<p->kept[i].nblk;b++) free(p->kept[i].spec[b]);
+      for(int b=0;b<p->kept[i].nblk;b++) ap_free(p->kept[i].spec[b]);
       p->kept[i].nblk=0;
       return 0;
     }
@@ -1193,10 +1193,10 @@ int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real)
 void ap_mf_release_series(ap_mf_plan *p){
   if(!p) return;
   for(int i=0;i<p->nkept;i++){
-    for(int b=0;b<p->kept[i].nblk;b++) free(p->kept[i].spec[b]);
-    free(p->kept[i].spec); free(p->kept[i].starts);
+    for(int b=0;b<p->kept[i].nblk;b++) ap_free(p->kept[i].spec[b]);
+    ap_free(p->kept[i].spec); ap_free(p->kept[i].starts);
   }
-  free(p->kept);
+  ap_free(p->kept);
   p->kept=NULL; p->nkept=p->kept_cap=0;
 }
 
@@ -1341,10 +1341,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
           float *ndr = ap_alloc64(need_fl * sizeof(float));
           float *ndi = ap_alloc64(need_fl * sizeof(float));
           if(!ndr || !ndi){
-            free(ndr); free(ndi);
+            ap_free(ndr); ap_free(ndi);
             slot = -1;
           }else{
-            free(e->cdr); free(e->cdi);
+            ap_free(e->cdr); ap_free(e->cdi);
             e->cdr = ndr; e->cdi = ndi; e->cap = need_fl;
           }
         }
@@ -1405,10 +1405,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
               ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->scratch);
               ap_split_store_on(p->fft, p->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
             }
-            if(kept_add(kept, start, spec)){ free(spec); err = -1; }
+            if(kept_add(kept, start, spec)){ ap_free(spec); err = -1; }
           }
         }
-        free(miss);
+        ap_free(miss);
         for(int b = 0; b < nblocks; b++){
           const float *sp = starts[b] < nseries ? kept_block(kept, starts[b]) : NULL;
           bdr[b] = sp; bdi[b] = sp ? sp + n : NULL;
@@ -1757,7 +1757,7 @@ int ap_mf_correlate_series_continuous_real(ap_mf_plan *p,const float *series,
     p->rtw=malloc(2*(h+1)*sizeof(float));
     if(!p->half_fft||!p->rtw){
       if(p->half_fft) ap_destroy(p->half_fft);
-      free(p->rtw); p->half_fft=NULL; p->rtw=NULL; return -1;
+      ap_free(p->rtw); p->half_fft=NULL; p->rtw=NULL; return -1;
     }
     for(size_t k=0;k<=h;k++){
       const double a=2.0*3.14159265358979323846*(double)k/(double)p->n;
@@ -1853,7 +1853,7 @@ int ap_mf_run_dif(ap_mf_plan *p,int d0,int t0,int nt,size_t binsize,float thresh
   if(need>p->dif_pkcap){
     ap_peak *next=malloc(need*sizeof(ap_peak));
     if(!next) return -1;
-    free(p->dif_pkbuf); p->dif_pkbuf=next; p->dif_pkcap=need;
+    ap_free(p->dif_pkbuf); p->dif_pkbuf=next; p->dif_pkcap=need;
   }
   if(!samples){
     /* Regular reduced bins already align with output bins. Merge directly,
@@ -2025,7 +2025,7 @@ static void mf_ensure_tm(ap_mf_plan *p){
   if(!p->pb || p->tmre) return;
   const size_t n = p->n, sz = (size_t)p->ntpad * n * sizeof(float);
   float *mre = ap_alloc64(sz), *mim = ap_alloc64(sz);
-  if(!mre || !mim){ free(mre); free(mim); return; }
+  if(!mre || !mim){ ap_free(mre); ap_free(mim); return; }
   memset(mre, 0, sz);
   memset(mim, 0, sz);
   const int W = p->pb;
@@ -2049,7 +2049,7 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
   const int W = p->pb;
   unsigned lph[AP_MAX_LANES];
   if(p->pkcap < (size_t)W * nb){
-    free(p->pkbuf);
+    ap_free(p->pkbuf);
     p->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
     if(!p->pkbuf){ p->pkcap = 0; return -1; }
     p->pkcap = (size_t)W * nb;
@@ -2196,7 +2196,7 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
   const int W = p->pb;
   mf_ensure_tm(p);
   if(p->pkcap < (size_t)W * nb){
-    free(p->pkbuf);
+    ap_free(p->pkbuf);
     p->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
     if(!p->pkbuf){ p->pkcap = 0; return -1; }
     p->pkcap = (size_t)W * nb;
@@ -2292,7 +2292,7 @@ static int q15_prepare_common(ap_mf_plan *p){
   p->qds=calloc((size_t)p->nd,sizeof(float));
   p->qscr=ap_alloc64((size_t)ap_q15_block_tile(n,qw)*ap_q15_scratch_bytes(n,qw));
   if(!p->qts||!p->qds||!p->qscr){
-    free(p->qts);free(p->qds);free(p->qscr);
+    ap_free(p->qts);ap_free(p->qds);ap_free(p->qscr);
     p->qts=NULL;p->qds=NULL;p->qscr=NULL;
     return -1;
   }
@@ -2315,7 +2315,7 @@ static int q15_prepare(ap_mf_plan *p){
   p->qd=ap_alloc64((size_t)p->nd*n*3*sizeof(int16_t));
   p->qdok=calloc((size_t)p->nd,1);
   if(!p->qtr||!p->qti||!p->qtok||!p->qd||!p->qdok){
-    free(p->qtr);free(p->qti);free(p->qtok);free(p->qd);free(p->qdok);
+    ap_free(p->qtr);ap_free(p->qti);ap_free(p->qtok);ap_free(p->qd);ap_free(p->qdok);
     p->qtr=p->qti=NULL;p->qtok=NULL;p->qd=NULL;p->qdok=NULL;
     return -1;
   }
@@ -2336,7 +2336,7 @@ static int q15_prepare_gather(ap_mf_plan *p){
   p->qtm=ap_alloc64((size_t)p->nt*stride*sizeof(int16_t));
   p->qtmok=calloc((size_t)p->nt,1);
   if(!p->qdm||!p->qdmok||!p->qtm||!p->qtmok){
-    free(p->qdm);free(p->qdmok);free(p->qtm);free(p->qtmok);
+    ap_free(p->qdm);ap_free(p->qdmok);ap_free(p->qtm);ap_free(p->qtmok);
     p->qdm=p->qtm=NULL;p->qdmok=p->qtmok=NULL;
     return -1;
   }
@@ -2787,9 +2787,9 @@ ap_root *ap_root_create(size_t n){
 void ap_root_destroy(ap_root *r){
   if(!r) return;
   if(r->half) ap_destroy(r->half);
-  free(r->tw);
-  free(r->Z);
-  free(r);
+  ap_free(r->tw);
+  ap_free(r->Z);
+  ap_free(r);
 }
 
 size_t ap_root_length(const ap_root *r){ return r ? r->n : 0; }

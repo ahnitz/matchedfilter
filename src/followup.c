@@ -69,13 +69,13 @@ static void td_fp_free_contents(TdFollowupPlan *fp){
   if(fp->pb_fwd_r) ap_destroy(fp->pb_fwd_r);
   if(fp->half_fft) ap_destroy(fp->half_fft);
   if(fp->fft) ap_destroy(fp->fft);
-  free(fp->rtw);
-  free(fp->bspec); free(fp->bprod);
-  free(fp->sfwd); free(fp->sspec); free(fp->pr); free(fp->pi);
-  free(fp->fdr); free(fp->fdi);
-  free(fp->ftr); free(fp->fti);
-  free(fp->pkbuf);
-  free(fp->td_x); free(fp->td_out);
+  ap_free(fp->rtw);
+  ap_free(fp->bspec); ap_free(fp->bprod);
+  ap_free(fp->sfwd); ap_free(fp->sspec); ap_free(fp->pr); ap_free(fp->pi);
+  ap_free(fp->fdr); ap_free(fp->fdi);
+  ap_free(fp->ftr); ap_free(fp->fti);
+  ap_free(fp->pkbuf);
+  ap_free(fp->td_x); ap_free(fp->td_out);
   memset(fp, 0, sizeof(*fp));
 }
 
@@ -166,7 +166,7 @@ static TdFollowupPlan *td_fp_acquire(size_t n){
   pthread_mutex_unlock(&td_fp_lock);
   TdFollowupPlan *tmp = (TdFollowupPlan*)calloc(1, sizeof(*tmp));
   if(!tmp) return NULL;
-  if(td_fp_init(tmp, n, isa, 1) < 0){ free(tmp); return NULL; }
+  if(td_fp_init(tmp, n, isa, 1) < 0){ ap_free(tmp); return NULL; }
   return tmp;
 }
 
@@ -174,7 +174,7 @@ static void td_fp_release(TdFollowupPlan *fp){
   if(!fp) return;
   if(fp->temp){
     td_fp_free_contents(fp);
-    free(fp);
+    ap_free(fp);
     return;
   }
   pthread_mutex_lock(&td_fp_lock);
@@ -188,8 +188,8 @@ static int td_fp_reserve_pair(float **a, float **b, size_t *cap, size_t want, si
   while(nc < want) nc *= 2u;
   float *na = (float*)ap_alloc64(nc * n * sizeof(float));
   float *nb = (float*)ap_alloc64(nc * n * sizeof(float));
-  if(!na || !nb){ free(na); free(nb); return -1; }
-  free(*a); free(*b);
+  if(!na || !nb){ ap_free(na); ap_free(nb); return -1; }
+  ap_free(*a); ap_free(*b);
   *a = na; *b = nb; *cap = nc;
   return 0;
 }
@@ -200,7 +200,7 @@ static int td_fp_reserve_floats(float **buf, size_t *cap, size_t want){
   while(nc < want) nc *= 2u;
   float *nb = (float*)ap_alloc64(nc * sizeof(float));
   if(!nb) return -1;
-  free(*buf);
+  ap_free(*buf);
   *buf = nb;
   *cap = nc;
   return 0;
@@ -212,7 +212,7 @@ static int td_fp_reserve_peaks(ap_peak **buf, size_t *cap, size_t want){
   while(nc < want) nc *= 2u;
   ap_peak *nb = (ap_peak*)ap_alloc64(nc * sizeof(ap_peak));
   if(!nb) return -1;
-  free(*buf);
+  ap_free(*buf);
   *buf = nb;
   *cap = nc;
   return 0;
@@ -258,17 +258,17 @@ static TdBatchScratch td_bscr;
 
 static void td_bscr_free(TdBatchScratch *ws){
   if(!ws) return;
-  free(ws->jobs);
-  free(ws->blks);
-  free(ws->ngroups);
-  free(ws->jidx);
-  free(ws->peaks);
-  free(ws->ord);
-  free(ws->reqs);
-  free(ws->ents);
-  free(ws->u_first);
-  free(ws->seen_specs);
-  free(ws->made_specs);
+  ap_free(ws->jobs);
+  ap_free(ws->blks);
+  ap_free(ws->ngroups);
+  ap_free(ws->jidx);
+  ap_free(ws->peaks);
+  ap_free(ws->ord);
+  ap_free(ws->reqs);
+  ap_free(ws->ents);
+  ap_free(ws->u_first);
+  ap_free(ws->seen_specs);
+  ap_free(ws->made_specs);
   memset(ws, 0, sizeof(*ws));
 }
 
@@ -290,7 +290,7 @@ void td_bscr_release(TdBatchScratch *ws){
   if(!ws) return;
   if(ws->temp){
     td_bscr_free(ws);
-    free(ws);
+    ap_free(ws);
     return;
   }
   pthread_mutex_lock(&td_fp_lock);
@@ -304,7 +304,7 @@ int td_grow_raw(void **ptr, size_t *cap, size_t want, size_t elem_sz){
   while(nc < want) nc *= 2u;
   void *np = malloc(nc * elem_sz);
   if(!np) return -1;
-  free(*ptr);
+  ap_free(*ptr);
   *ptr = np;
   *cap = nc;
   return 0;
@@ -440,8 +440,8 @@ static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
     TdFwdReq *nr = (TdFwdReq*)malloc(nc * sizeof(TdFwdReq));
     TdFftEntry *ne = (TdFftEntry*)malloc(nc * sizeof(TdFftEntry));
     size_t *nu = (size_t*)malloc(nc * sizeof(size_t));
-    if(!nr || !ne || !nu){ free(nr); free(ne); free(nu); return -1; }
-    free(ws->reqs); free(ws->ents); free(ws->u_first);
+    if(!nr || !ne || !nu){ ap_free(nr); ap_free(ne); ap_free(nu); return -1; }
+    ap_free(ws->reqs); ap_free(ws->ents); ap_free(ws->u_first);
     ws->reqs = nr; ws->ents = ne; ws->u_first = nu; ws->e_cap = nc;
   }
   if(td_grow_raw((void**)&ws->seen_specs, &ws->specs_cap, n_fft_jobs, sizeof(float*)) < 0) return -1;
@@ -809,7 +809,7 @@ int td_followup_run(TdBatchScratch *ws, TdJob *jobs, size_t nj, TdNGroup *ngroup
         for(size_t b = 0; b < jb->nblocks; b++) ord[b] = (TdBlkOrd){blks[jb->blk0 + b].nb, b};
         qsort(ord, jb->nblocks, sizeof(TdBlkOrd), cmp_blk_ord);
         for(size_t s = 0; s < jb->nblocks; s++) ord_scratch[s] = ord[s].idx;
-        if(ord != stack_ord) free(ord);
+        if(ord != stack_ord) ap_free(ord);
       } else {
         for(size_t b = 0; b < jb->nblocks; b++) ord_scratch[b] = b;
       }
@@ -889,7 +889,7 @@ float *td_bscr_spectra(TdBatchScratch *ws, size_t count, size_t n){
   while(nc < want) nc *= 2u;
   float *nb = (float*)ap_alloc64(nc * sizeof(float));
   if(!nb) return NULL;
-  free(ws->made_specs);
+  ap_free(ws->made_specs);
   ws->made_specs = nb;
   ws->made_cap = nc;
   return nb;
@@ -936,8 +936,8 @@ int td_followup_exec(TdBatchScratch *ws, TdJob *jobs, size_t nj, int64_t *offs,
     while(nc < nj) nc *= 2u;
     TdNGroup *ng = (TdNGroup*)malloc(nc * sizeof(TdNGroup));
     size_t *ji = (size_t*)malloc(nc * sizeof(size_t));
-    if(!ng || !ji){ free(ng); free(ji); return -1; }
-    free(ws->ngroups); free(ws->jidx);
+    if(!ng || !ji){ ap_free(ng); ap_free(ji); return -1; }
+    ap_free(ws->ngroups); ap_free(ws->jidx);
     ws->ngroups = ng; ws->jidx = ji; ws->ng_cap = nc;
   }
   TdBlk *blks = ws->blks;
@@ -991,7 +991,7 @@ int td_followup_exec(TdBatchScratch *ws, TdJob *jobs, size_t nj, int64_t *offs,
         bk->pk_dst = pko;
         pko += bk->nb;
       }
-      if(ord != stack_ord) free(ord);
+      if(ord != stack_ord) ap_free(ord);
     } else {
       for(size_t b = 0; b < jb->nblocks; b++){
         TdBlk *bk = &blks[jb->blk0 + b];
@@ -1011,13 +1011,13 @@ int td_followup_exec(TdBatchScratch *ws, TdJob *jobs, size_t nj, int64_t *offs,
   int64_t *si = (int64_t*)malloc(cap * 4 * sizeof(int64_t));
   unsigned char few_ready[64];
   unsigned char *ready = nj <= 64 ? few_ready : (unsigned char*)malloc(nj);
-  if(!si || !ready){ free(si); if(ready != few_ready) free(ready); return -1; }
+  if(!si || !ready){ ap_free(si); if(ready != few_ready) ap_free(ready); return -1; }
   int64_t *bs = si + cap;
   float *snr = (float*)(si + 2 * cap);
   const int rc = td_followup_run(ws, jobs, nj, ws->ngroups, ws->jidx, blks, total_blks, ws->peaks,
                                  ws->ord, offs, ready, si, snr, bs, total_kept);
-  if(ready != few_ready) free(ready);
-  if(rc){ free(si); *total_kept = 0; return -1; }
+  if(ready != few_ready) ap_free(ready);
+  if(rc){ ap_free(si); *total_kept = 0; return -1; }
   *si_out = si; *snr_out = snr; *bs_out = bs;
   return 0;
 }

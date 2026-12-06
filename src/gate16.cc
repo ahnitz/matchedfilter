@@ -84,11 +84,11 @@ static float pow2_scale(const float *spec, size_t m, float *inv) {
 
 static void destroy(Gate *g) {
   if (!g) return;
-  free(g->tre); free(g->tim); free(g->tinv); free(g->tsum2);
-  free(g->dre); free(g->dim); free(g->dinv); free(g->dsum2);
-  free(g->w1r); free(g->w1i); free(g->bR); free(g->bI); free(g->sR); free(g->sI);
-  free(g->live); free(g->trow_re); free(g->trow_im);
-  free(g);
+  ap_free(g->tre); ap_free(g->tim); ap_free(g->tinv); ap_free(g->tsum2);
+  ap_free(g->dre); ap_free(g->dim); ap_free(g->dinv); ap_free(g->dsum2);
+  ap_free(g->w1r); ap_free(g->w1i); ap_free(g->bR); ap_free(g->bI); ap_free(g->sR); ap_free(g->sI);
+  ap_free(g->live); ap_free(g->trow_re); ap_free(g->trow_im);
+  ap_free(g);
 }
 
 /* The heap bytes gate g holds: every block destroy frees, as the allocator sizes it. */

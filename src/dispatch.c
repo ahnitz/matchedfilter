@@ -63,7 +63,7 @@ ap_plan *ap_create_pairbatch_like(const ap_plan *like,size_t N){
 void ap_destroy(ap_plan *p){
   if(!p) return;
   p->be->destroy(p->h);
-  free(p);
+  ap_free(p);
 }
 
 size_t ap_plan_nbytes(const ap_plan *p){

@@ -12,23 +12,37 @@
 
 #define AP_ALIGN 64
 
-static inline void *ap_alloc64_raw(size_t bytes) {
-  if (!bytes) bytes = AP_ALIGN;
-  size_t r = bytes % AP_ALIGN;
-  if (r) bytes += AP_ALIGN - r;
-/* aligned_alloc arrived in macOS 10.15, and wheels are built against a 10.13
-   deployment target, so on Apple take posix_memalign -- which has always been
-   there -- rather than emit an availability warning and risk the symbol. */
-#if (defined(__cplusplus) || defined(_ISOC11_SOURCE) \
-     || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)) \
-    && !defined(__APPLE__)
-  return aligned_alloc(AP_ALIGN, bytes);
+/* Blocks of AP_MAP_MIN bytes or more are anonymous mappings of their own (where the system
+ * has mmap), so that freeing one gives its pages back to the system at once. From the C
+ * library's heap they would not be: glibc raises its own mapping threshold to the size of
+ * any mapped block freed (up to 32 MiB), after which a plan's buffers come from the heap,
+ * where what a released plan leaves is kept resident and, among the caller's long-lived
+ * allocations made meanwhile, is too fragmented for the next large request to reuse (a
+ * budgeted PyCBC job kept 2.3 GiB so). Smaller blocks are the C library's. Every block from
+ * ap_alloc64 or ap_zalloc64 is freed with ap_free, which frees a malloc'd block too. */
+#define AP_MAP_MIN ((size_t)128 << 10)
+#if defined(__unix__) || defined(__APPLE__)
+#define AP_HAVE_MAP 1
 #else
-  void *p = NULL;
-  if (posix_memalign(&p, AP_ALIGN, bytes) != 0) return NULL;
-  return p;
+#define AP_HAVE_MAP 0
 #endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* A 64-byte aligned block of at least bytes bytes (a mapping from AP_MAP_MIN), or NULL. */
+void *ap_alloc64_raw(size_t bytes);
+/* ap_alloc64_raw's block, zero-filled. */
+void *ap_zalloc64_raw(size_t bytes);
+/* Free p: a block of ap_alloc64_raw, ap_zalloc64_raw, malloc, calloc or realloc, or NULL. */
+void ap_free(void *p);
+/* The bytes of p's mapping when ap_alloc64_raw mapped it, else 0. */
+size_t ap_mapped_bytes(const void *p);
+/* The mappings live and their bytes. */
+void ap_map_stats(size_t *count, size_t *bytes);
+#ifdef __cplusplus
 }
+#endif
 
 /* The bytes the allocator holds for block p (from ap_alloc64, malloc, calloc or realloc), or
  * 0 for NULL: its usable size, which is what the heap gives up for it. The plans' byte counts
@@ -37,14 +51,18 @@ static inline void *ap_alloc64_raw(size_t bytes) {
  * and musl) and macOS report it; elsewhere this reports 0. */
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
-static inline size_t ap_block_bytes(const void *p) { return p ? malloc_size(p) : 0; }
+static inline size_t ap_block_bytes(const void *p) {
+  size_t m = ap_mapped_bytes(p);
+  return m ? m : (p ? malloc_size(p) : 0);
+}
 #elif defined(__linux__)
 #include <malloc.h>
 static inline size_t ap_block_bytes(const void *p) {
-  return p ? malloc_usable_size((void *)p) : 0;
+  size_t m = ap_mapped_bytes(p);
+  return m ? m : (p ? malloc_usable_size((void *)p) : 0);
 }
 #else
-static inline size_t ap_block_bytes(const void *p) { (void)p; return 0; }
+static inline size_t ap_block_bytes(const void *p) { return ap_mapped_bytes(p); }
 #endif
 
 #ifdef __cplusplus
@@ -59,7 +77,11 @@ struct ap_alloc_proxy {
 static inline ap_alloc_proxy ap_alloc64(size_t bytes) {
   return ap_alloc_proxy{ap_alloc64_raw(bytes)};
 }
+static inline ap_alloc_proxy ap_zalloc64(size_t bytes) {
+  return ap_alloc_proxy{ap_zalloc64_raw(bytes)};
+}
 #else
 #define ap_alloc64(bytes) ap_alloc64_raw(bytes)
+#define ap_zalloc64(bytes) ap_zalloc64_raw(bytes)
 #endif
 #endif

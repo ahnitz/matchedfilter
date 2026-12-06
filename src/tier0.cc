@@ -230,8 +230,8 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
       }
     }
   }
-  free(utr); free(uti); free(tr); free(ti); free(ar); free(ai); free(best); free(bidx);
-  free(ta); free(tb);
+  ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti); ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
+  ap_free(ta); ap_free(tb);
   return rc;
 }
 
@@ -389,7 +389,7 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
       }
     }
   }
-  free(utr); free(uti); free(tr); free(ti); free(ar); free(ai); free(best); free(bidx);
+  ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti); ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
   return rc;
 }
 

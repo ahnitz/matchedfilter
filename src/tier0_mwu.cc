@@ -234,7 +234,7 @@ int MwuBatch(const double *u, const int64_t *counts, const double *ref, const do
       for (long long j = 0; j < counts[g]; j++) ov_out[g * M + j] = xo[j * N + l];
     }
   }
-  free(buf);
+  ap_free(buf);
   return 0;
 }
 
@@ -409,7 +409,7 @@ extern "C" int ap_tier0_mwu_plain(const double *u, const int64_t *counts, const 
   for (long long g = 0; g < nb; g++)
     ap_t0mwu::MwuOne(u + 2 * g * M * K, ref + 2 * g * K, w, counts[g], K, steps,
                      c_out + 2 * g * K, ov_out + g * M, work);
-  free(work);
+  ap_free(work);
   return 0;
 }
 #endif

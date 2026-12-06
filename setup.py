@@ -128,7 +128,7 @@ SOURCES = (
     + ([("src/kernel_avx1.cc", CXX + AVX1_ARCH, DEFS + AVX1)] if AVX1 else [])
     + [(s, CXX + ARCH, DEFS) for s in HWY_SRC]   # same baseline, or the
                                                  # dispatch tables disagree
-    + [(s, BASE + ARCH, []) for s in ("src/matchfilt.c", "src/hmf.c", "src/dispatch.c",
+    + [(s, BASE + ARCH, []) for s in ("src/alloc.c", "src/matchfilt.c", "src/hmf.c", "src/dispatch.c",
                                       "src/simulate.c", "src/followup.c",
                                       "python/matchedfilter/_core.c")]
 )
