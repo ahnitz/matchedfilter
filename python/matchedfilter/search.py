@@ -19,8 +19,8 @@ from . import _banktrial, _batches, _core, _gpuroot, _held, _hierarchical, _step
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
-                          _OwnedReference, _SAME_PROFILE, _aligned_zeros, _normalize_windows,
-                          _page_aligned_empty, _settle_device_writes)
+                          _OwnedReference, _SAME_PROFILE, _mapped_zeros, _normalize_windows,
+                          _settle_device_writes)
 from .device import parse as _parse_device
 
 __all__ = ["Root", "Inner", "Leaf", "BlockInput", "HierarchicalSearch", "SeriesContext",
@@ -588,7 +588,7 @@ class _InnerBatch:
             # the parent's spans and those the buffer held (zero elsewhere in both)
             parent, slot, part = source
             if state["lane"] is None:
-                state["lane"] = _aligned_zeros((self.length,), dtype=np.float32)
+                state["lane"] = _mapped_zeros((self.length,), dtype=np.float32)
             parent_regions = parent._chan[channel]["regions"]
             runs = _merge(list(parent_regions) + list(state["lane_support"]))
             state["lane_copy"] = (parent, slot, 0 if part is None else part,
@@ -637,7 +637,7 @@ class _InnerBatch:
         state = self._chan[channel]
         if state["slots"] is None or state["slots"].shape[0] < k:
             if self._alloc is None:
-                state["slots"] = _aligned_zeros((k, self.length), dtype=np.complex64)
+                state["slots"] = _mapped_zeros((k, self.length), dtype=np.complex64)
                 state["support"] = [[] for _ in range(k)]  # where each slot may be nonzero
             else:
                 # Device rows may hold anything (a recycled allocation): every sample is
@@ -670,7 +670,7 @@ class _InnerBatch:
         state = self._chan[channel]
         k = len(rows)
         if state["slots"] is None or state["slots"].shape[0] < k:
-            state["slots"] = _aligned_zeros((k, self.length), dtype=np.complex64)
+            state["slots"] = _mapped_zeros((k, self.length), dtype=np.complex64)
             state["support"] = [[] for _ in range(k)]
             state["key"] = self._slots_key(state)
             self.reallocated = True
@@ -1100,7 +1100,7 @@ class HierarchicalSearch:
                 bank = self.leaf_bank(root, next(self._leaves_below(root)))
                 out = bank.empty_shared((n,), np.float32)
             else:
-                out = _page_aligned_empty((n,), np.float32)
+                out = _mapped_zeros((n,), np.float32)
             self._root_outs[key] = out
         return out
 

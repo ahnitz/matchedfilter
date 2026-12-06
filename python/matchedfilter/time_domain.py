@@ -3,6 +3,7 @@ automatically select optimal FFT block sizes, and filter continuous series."""
 
 from collections import OrderedDict
 import itertools
+import mmap
 import collections.abc as _abc
 from typing import Any, Optional, Sequence, Union, Tuple, List, Dict
 import threading
@@ -72,6 +73,29 @@ def _aligned_zeros(shape, dtype=np.complex64, align: int = 64) -> np.ndarray:
     raw = np.zeros(nbytes + align, dtype=np.uint8)
     off = (-raw.ctypes.data) % align
     return raw[off:off + nbytes].view(dtype).reshape(shape)
+
+
+#: Arrays of at least this many bytes that _mapped_zeros makes are mappings of their own: the
+#: C library's threshold for its own (alloc.h's AP_MAP_MIN, which the plans' buffers use).
+_MAP_MIN = 128 << 10
+
+
+def _mapped_zeros(shape, dtype=np.complex64) -> np.ndarray:
+    """np.zeros, page aligned, and for _MAP_MIN bytes or more an anonymous mapping of its
+    own, which goes back to the system when the last view of it dies.
+
+    For the large buffers a search makes per run or per block (root outputs, the root batch's
+    row slots, lane buffers). From the C library's heap, once glibc has raised its mapping
+    threshold (to the size of any mapped block freed, up to 32 MiB), they would leave what
+    they held resident and fragmented among the caller's allocations made meanwhile. A
+    fresh mapping reads as zero; its pages are faulted in on first write (about 0.02 s per
+    GiB here, against the 0.2 s per GiB of writing them)."""
+    dtype = np.dtype(dtype)
+    count = int(np.prod(shape))
+    nbytes = count * dtype.itemsize
+    if nbytes < _MAP_MIN:
+        return _aligned_zeros(shape, dtype=dtype, align=16384)
+    return np.frombuffer(mmap.mmap(-1, nbytes), dtype=dtype, count=count).reshape(shape)
 
 
 class _RecycledBuffer:
