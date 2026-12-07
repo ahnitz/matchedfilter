@@ -150,16 +150,16 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   // rows are padded to a multiple of A with zeros (their scores are never read). The rows'
   // tail moduli at the stops and error terms (ScoreBlocks), as rows (ta, ea) and as
   // columns (tb, eb).
-  float *utr = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *uti = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *tr = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *ti = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *ar = ap_alloc64((size_t)(mca * len) * sizeof(float));
-  float *ai = ap_alloc64((size_t)(mca * len) * sizeof(float));
-  float *best = ap_alloc64((size_t)(mca * mcp) * sizeof(float));
-  int32_t *bidx = ap_alloc64((size_t)(mca * mcp) * sizeof(int32_t));
-  float *ta = ap_alloc64((size_t)(Q * mca + mca) * sizeof(float)), *ea = ta + Q * mca;
-  float *tb = ap_alloc64((size_t)(Q * mcp + mcp) * sizeof(float)), *eb = tb + Q * mcp;
+  float *utr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *uti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *tr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *ti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *ar = ap_scratch64((size_t)(mca * len) * sizeof(float));
+  float *ai = ap_scratch64((size_t)(mca * len) * sizeof(float));
+  float *best = ap_scratch64((size_t)(mca * mcp) * sizeof(float));
+  int32_t *bidx = ap_scratch64((size_t)(mca * mcp) * sizeof(int32_t));
+  float *ta = ap_scratch64((size_t)(Q * mca + mca) * sizeof(float)), *ea = ta + Q * mca;
+  float *tb = ap_scratch64((size_t)(Q * mcp + mcp) * sizeof(float)), *eb = tb + Q * mcp;
   int rc = -1;
   if (utr && uti && tr && ti && ar && ai && best && bidx && ta && tb) {
     rc = 0;
@@ -307,14 +307,14 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
   if (mc < 2) return 0;
   const long long mcp = (mc + N - 1) / N * N;
   const long long mca = (mc + A - 1) / A * A;
-  float *utr = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *uti = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *tr = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *ti = ap_alloc64((size_t)(len * mcp) * sizeof(float));
-  float *ar = ap_alloc64((size_t)(mca * len) * sizeof(float));
-  float *ai = ap_alloc64((size_t)(mca * len) * sizeof(float));
-  float *best = ap_alloc64((size_t)(mca * mcp) * sizeof(float));
-  int32_t *bidx = ap_alloc64((size_t)(mca * mcp) * sizeof(int32_t));
+  float *utr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *uti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *tr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *ti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
+  float *ar = ap_scratch64((size_t)(mca * len) * sizeof(float));
+  float *ai = ap_scratch64((size_t)(mca * len) * sizeof(float));
+  float *best = ap_scratch64((size_t)(mca * mcp) * sizeof(float));
+  int32_t *bidx = ap_scratch64((size_t)(mca * mcp) * sizeof(int32_t));
   int rc = -1;
   if (utr && uti && tr && ti && ar && ai && best && bidx) {
     rc = 0;

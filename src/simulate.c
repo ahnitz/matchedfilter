@@ -170,15 +170,15 @@ int ap_sim_setup(ap_sim *sim){
   const size_t yhfloats = half_split ? ((size_t)(2*nh) + 16u) : 0u;
   const int ph_w = (half_split && ph) ? ap_plan_pairbatch(ph) : 0;
   const size_t ph_lanes = ph_w > 0 ? (size_t)AP_MAX_LANES : 1u;
-  float *X = (float*)ap_alloc64(SIM_ROWS * xfloats * sizeof(float)),
-        *Xorth = need_xorth ? (float*)ap_alloc64(SIM_ROWS * xorth_floats * sizeof(float)) : NULL,
-        *Xw = need_xw ? (float*)ap_alloc64(SIM_ROWS * xwfloats * sizeof(float)) : NULL,
-        *Y = (float*)ap_alloc64(yalloc * sizeof(float)),
-        *A = (float*)ap_alloc64((ysingle/2 + 16u) * sizeof(float)),
-        *Yhalf = half_split ? (float*)ap_alloc64(SIM_ROWS * yhfloats * sizeof(float)) : NULL,
-        *Yodd = half_split ? (float*)ap_alloc64(ph_lanes * yhfloats * sizeof(float)) : NULL,
-        *Xtw = half_split ? (float*)ap_alloc64(ph_lanes * xfloats * sizeof(float)) : NULL,
-        *tw = half_split ? (float*)ap_alloc64((xfloats + 16u) * sizeof(float)) : NULL;
+  float *X = (float*)ap_scratch64(SIM_ROWS * xfloats * sizeof(float)),
+        *Xorth = need_xorth ? (float*)ap_scratch64(SIM_ROWS * xorth_floats * sizeof(float)) : NULL,
+        *Xw = need_xw ? (float*)ap_scratch64(SIM_ROWS * xwfloats * sizeof(float)) : NULL,
+        *Y = (float*)ap_scratch64(yalloc * sizeof(float)),
+        *A = (float*)ap_scratch64((ysingle/2 + 16u) * sizeof(float)),
+        *Yhalf = half_split ? (float*)ap_scratch64(SIM_ROWS * yhfloats * sizeof(float)) : NULL,
+        *Yodd = half_split ? (float*)ap_scratch64(ph_lanes * yhfloats * sizeof(float)) : NULL,
+        *Xtw = half_split ? (float*)ap_scratch64(ph_lanes * xfloats * sizeof(float)) : NULL,
+        *tw = half_split ? (float*)ap_scratch64((xfloats + 16u) * sizeof(float)) : NULL;
   const int mem_ok = X && Y && A && (!need_xw || Xw) && (!need_xorth || Xorth)
                      && (!half_split || (Yhalf && Yodd && Xtw && tw));
   sim->kfill = kfill; sim->nh = nh; sim->max_alpha_hi = max_alpha_hi;

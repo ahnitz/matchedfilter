@@ -19,7 +19,14 @@
  * where what a released plan leaves is kept resident and, among the caller's long-lived
  * allocations made meanwhile, is too fragmented for the next large request to reuse (a
  * budgeted PyCBC job kept 2.3 GiB so). Smaller blocks are the C library's. Every block from
- * ap_alloc64 or ap_zalloc64 is freed with ap_free, which frees a malloc'd block too. */
+ * ap_alloc64, ap_zalloc64 or ap_scratch64 is freed with ap_free, which frees a malloc'd
+ * block too.
+ *
+ * A function's own scratch, freed before it returns, comes from ap_scratch64: always the C
+ * library's heap. Freed at once, it leaves nothing resident that the next call does not
+ * take straight back, and a mapping would cost that next call an mmap, an munmap and a
+ * page fault per page (the tier-0 screeners' pair scores make thousands such blocks while
+ * a leaf bank is built: as mappings they cost a budgeted job 8% of its time). */
 #define AP_MAP_MIN ((size_t)128 << 10)
 #if defined(__unix__) || defined(__APPLE__)
 #define AP_HAVE_MAP 1
@@ -32,6 +39,9 @@ extern "C" {
 #endif
 /* A 64-byte aligned block of at least bytes bytes (a mapping from AP_MAP_MIN), or NULL. */
 void *ap_alloc64_raw(size_t bytes);
+/* A 64-byte aligned block of at least bytes bytes from the C library's heap, or NULL: a
+   function's scratch, freed before it returns. */
+void *ap_scratch64_raw(size_t bytes);
 /* ap_alloc64_raw's block, zero-filled. */
 void *ap_zalloc64_raw(size_t bytes);
 /* Free p: a block of ap_alloc64_raw, ap_zalloc64_raw, malloc, calloc or realloc, or NULL. */
@@ -80,8 +90,12 @@ static inline ap_alloc_proxy ap_alloc64(size_t bytes) {
 static inline ap_alloc_proxy ap_zalloc64(size_t bytes) {
   return ap_alloc_proxy{ap_zalloc64_raw(bytes)};
 }
+static inline ap_alloc_proxy ap_scratch64(size_t bytes) {
+  return ap_alloc_proxy{ap_scratch64_raw(bytes)};
+}
 #else
 #define ap_alloc64(bytes) ap_alloc64_raw(bytes)
 #define ap_zalloc64(bytes) ap_zalloc64_raw(bytes)
+#define ap_scratch64(bytes) ap_scratch64_raw(bytes)
 #endif
 #endif

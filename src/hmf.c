@@ -549,10 +549,10 @@ static double price_corr_ticks(const price_corr_job *j){
    cost model charges a direct refine (gatechain.CostModel.with_direct). */
 double ap_hmf_price_direct_mode(int x_real,int tap_cplx){
   const int L=256, nl=32;
-  float *x=ap_alloc64(2*(size_t)(nl+L)*sizeof(float));
-  float *tr=ap_alloc64((size_t)L*sizeof(float));
-  float *ti=tap_cplx ? ap_alloc64((size_t)L*sizeof(float)) : NULL;
-  float *out=ap_alloc64(2*(size_t)nl*sizeof(float));
+  float *x=ap_scratch64(2*(size_t)(nl+L)*sizeof(float));
+  float *tr=ap_scratch64((size_t)L*sizeof(float));
+  float *ti=tap_cplx ? ap_scratch64((size_t)L*sizeof(float)) : NULL;
+  float *out=ap_scratch64(2*(size_t)nl*sizeof(float));
   double best=-1;
   if(x&&tr&&(!tap_cplx||ti)&&out){
     for(int i=0;i<2*(nl+L);i++) x[i]=(float)((i*7919)%1000)/1000.f-0.5f;
@@ -571,16 +571,16 @@ double ap_hmf_price_direct_mode(int x_real,int tap_cplx){
 static void price_direct(ap_hmf_plan *p){
   const size_t n=p->n;
   const int L=256, nl=32, nslot=4;
-  float *x=ap_alloc64(2*(size_t)(nl+L)*sizeof(float));
-  float *tr=ap_alloc64((size_t)L*sizeof(float));
-  float *ti=p->tap_cplx ? ap_alloc64((size_t)L*sizeof(float)) : NULL;
-  float *dout=ap_alloc64(2*(size_t)nl*sizeof(float));
-  float *spec=ap_alloc64((size_t)nslot*2*n*sizeof(float));
-  float *dr=ap_alloc64((size_t)nslot*n*sizeof(float));
-  float *di=ap_alloc64((size_t)nslot*n*sizeof(float));
-  float *tr_s=ap_alloc64((size_t)nslot*n*sizeof(float));
-  float *ti_s=ap_alloc64((size_t)nslot*n*sizeof(float));
-  float *prod=ap_alloc64(2*n*sizeof(float));
+  float *x=ap_scratch64(2*(size_t)(nl+L)*sizeof(float));
+  float *tr=ap_scratch64((size_t)L*sizeof(float));
+  float *ti=p->tap_cplx ? ap_scratch64((size_t)L*sizeof(float)) : NULL;
+  float *dout=ap_scratch64(2*(size_t)nl*sizeof(float));
+  float *spec=ap_scratch64((size_t)nslot*2*n*sizeof(float));
+  float *dr=ap_scratch64((size_t)nslot*n*sizeof(float));
+  float *di=ap_scratch64((size_t)nslot*n*sizeof(float));
+  float *tr_s=ap_scratch64((size_t)nslot*n*sizeof(float));
+  float *ti_s=ap_scratch64((size_t)nslot*n*sizeof(float));
+  float *prod=ap_scratch64(2*n*sizeof(float));
   ap_peak pk[4];
   if(!x||!tr||(p->tap_cplx&&!ti)||!dout||!spec||!dr||!di||!tr_s||!ti_s||!prod){
     ap_free(x); ap_free(tr); ap_free(ti); ap_free(dout); ap_free(spec);
@@ -951,7 +951,7 @@ static int hmf_tier_restore(ap_hmf_plan *p,int i){
       return -1;
     }
   }
-  float *row=p->is_dif ? NULL : ap_alloc64(2*p->n*sizeof(float));
+  float *row=p->is_dif ? NULL : ap_scratch64(2*p->n*sizeof(float));
   if(!p->is_dif && !row) return -1;
   int rc=0;
   for(int t=0;t<p->nt && !rc;t++){
@@ -1809,7 +1809,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
     if(rc*nb0[i]>max_pk) max_pk=rc*nb0[i];
     if(rc>max_cnt) max_cnt=rc;
   }
-  slab_pk=ap_alloc64(max_pk*sizeof(ap_peak));
+  slab_pk=ap_scratch64(max_pk*sizeof(ap_peak));
   slab_cnt=malloc(max_cnt*sizeof(int));
   if(!slab_pk||!slab_cnt) goto fail;
 

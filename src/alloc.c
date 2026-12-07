@@ -75,10 +75,33 @@ static void map_remove(size_t j) {
 }
 #endif
 
-void *ap_alloc64_raw(size_t bytes) {
+/* A 64-byte aligned block from the C library's allocator, its size a multiple of 64. */
+static void *heap_alloc64(size_t bytes) {
+/* aligned_alloc arrived in macOS 10.15, and wheels are built against a 10.13
+   deployment target, so on Apple take posix_memalign -- which has always been
+   there -- rather than emit an availability warning and risk the symbol. */
+#if (defined(_ISOC11_SOURCE) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)) \
+    && !defined(__APPLE__)
+  return aligned_alloc(AP_ALIGN, bytes);
+#else
+  void *p = NULL;
+  if (posix_memalign(&p, AP_ALIGN, bytes) != 0) return NULL;
+  return p;
+#endif
+}
+
+static size_t round64(size_t bytes) {
   if (!bytes) bytes = AP_ALIGN;
   size_t r = bytes % AP_ALIGN;
-  if (r) bytes += AP_ALIGN - r;
+  return r ? bytes + AP_ALIGN - r : bytes;
+}
+
+void *ap_scratch64_raw(size_t bytes) {
+  return heap_alloc64(round64(bytes));
+}
+
+void *ap_alloc64_raw(size_t bytes) {
+  bytes = round64(bytes);
 #if AP_HAVE_MAP
   if (bytes >= AP_MAP_MIN) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -94,17 +117,7 @@ void *ap_alloc64_raw(size_t bytes) {
     /* no mapping (or no room to record one): the C library's allocator */
   }
 #endif
-/* aligned_alloc arrived in macOS 10.15, and wheels are built against a 10.13
-   deployment target, so on Apple take posix_memalign -- which has always been
-   there -- rather than emit an availability warning and risk the symbol. */
-#if (defined(_ISOC11_SOURCE) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)) \
-    && !defined(__APPLE__)
-  return aligned_alloc(AP_ALIGN, bytes);
-#else
-  void *p = NULL;
-  if (posix_memalign(&p, AP_ALIGN, bytes) != 0) return NULL;
-  return p;
-#endif
+  return heap_alloc64(bytes);
 }
 
 void *ap_zalloc64_raw(size_t bytes) {

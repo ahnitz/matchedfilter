@@ -57,7 +57,7 @@ int MwuBatch(const double *u, const int64_t *counts, const double *ref, const do
   // and imaginary), the frame / minimax candidate and the mean candidate (K each), the
   // weights, the mean candidate's overlaps and the minimax one's (M each)
   const size_t vecs = (size_t)(4 * M * K + 4 * K + 3 * M);
-  double *buf = ap_alloc64(vecs * (size_t)N * sizeof(double));
+  double *buf = ap_scratch64(vecs * (size_t)N * sizeof(double));
   if (!buf) return -1;
   double *ur = buf, *ui = ur + M * K * N, *tr = ui + M * K * N, *ti = tr + M * K * N;
   double *cr = ti + M * K * N, *ci = cr + K * N, *mr = ci + K * N, *mi = mr + K * N;

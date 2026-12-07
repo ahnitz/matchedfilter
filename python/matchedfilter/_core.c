@@ -2431,7 +2431,7 @@ static int hmf_corrs_exec(HMFTableObject *self,int c0,int c1,const hmf_slot *slo
     const size_t S=(size_t)in->samples, row=2*S;
     float *scratch=NULL, *dest=o->ptr+(size_t)c->row0*row;
     if(c->rows){
-      scratch=ap_alloc64((size_t)c->nt*row*sizeof(float));
+      scratch=ap_scratch64((size_t)c->nt*row*sizeof(float));
       if(!scratch){ err=2; break; }
       dest=scratch;
     }
@@ -4584,7 +4584,7 @@ static PyObject *M_taps_to_spectra(PyObject *self, PyObject *args){
     return NULL;
   }
 
-  float *in_buf = slot >= 0 ? t2s_tab[slot].buf : (float*)ap_alloc64(2 * (size_t)n * sizeof(float));
+  float *in_buf = slot >= 0 ? t2s_tab[slot].buf : (float*)ap_scratch64(2 * (size_t)n * sizeof(float));
   if(!in_buf){
     ap_destroy(plan);
     PyBuffer_Release(&btaps); PyBuffer_Release(&bcnt); PyBuffer_Release(&bout);
