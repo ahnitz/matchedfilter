@@ -47,7 +47,20 @@ def model_draws(fd):
     return _gm._nsamp_for(fd), _NOISE_BLOCKS
 
 _NOISE_CACHE = OrderedDict()
-_CACHE_MAX = 64
+_CACHE_MAX = 12
+
+
+def release_draws():
+    """Release transient Monte Carlo draw and record caches while keeping planned choices."""
+    _signal_law._DRAWS.clear()
+    _SIGNAL_CACHE.clear()
+    _NOISE_CACHE.clear()
+    _SIGNAL_RECORDS.clear()
+    _NOISE_RECORDS.clear()
+    for key in [k for k in _SIMILAR if k[0] in ("noise", "signal-records")]:
+        del _SIMILAR[key]
+    _SIMILAR_COUNT.pop("noise", None)
+    _SIMILAR_COUNT.pop("signal-records", None)
 
 
 def _band_slice(n, b, k0):
@@ -429,7 +442,7 @@ def _similar_get(kind, profile, params):
 #: the keys were not: a worker of the 171,828-template search added about 290 choices and
 #: plans a top template. A simulation is 10-30 MB and is held for the plain profile only (a
 #: retention's is released once its draws are read, signal_draws); the others are a few kB.
-_SIMILAR_MAX = {"signal-records": 8, "noise": 256, "plan": 4096, "choice": 8192}
+_SIMILAR_MAX = {"signal-records": 8, "noise": 24, "plan": 4096, "choice": 8192}
 _SIMILAR_COUNT = {}     # kind -> entries put since the kind was last counted (an upper bound)
 _SIMILAR_SEQ = [0]
 
@@ -1119,7 +1132,7 @@ def _rows(rec, keep):
 #: window's block maxima come from them (noise_block_maxima), so the windows of a profile's
 #: template groups share one simulation. ~6 MB each at n = 4096.
 _NOISE_RECORDS = OrderedDict()
-_RECORDS_MAX = 32
+_RECORDS_MAX = 8
 #: Records a row the simulation's first call has room for, in units of ln L + 3 for a running
 #: maximum over L lags (_simulate); every later call's room is measured.
 _ROOM = 2.0

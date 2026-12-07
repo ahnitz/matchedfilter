@@ -9,10 +9,12 @@ Alpha releases may change the API. Pin a version for reproducible work.
 - `BlockInput(..., psds=...)`: optional per-block real power spectral densities by which
   the search divides each block's spectrum over `root.band` when computing root outputs,
   so callers do not keep or mutate an overwhitened copy of every input spectrum.
-- `TimeDomainFilterBank.release_series(keep_templates=...)` releases kept spectra from
-  finished groups only. Under `memory_budget`, `HierarchicalSearch` now drops each middle
-  FFT-group's kept root spectra once its rows have finished rather than holding every
-  group's kept spectra for the whole root run.
+- `TimeDomainFilterBank.release_series(keep_templates=..., series=...)` releases kept
+  spectra from finished groups or a single kept series. Under `memory_budget`,
+  `HierarchicalSearch` bounds cross-block kept spectra and root outputs within remaining
+  budget headroom (streaming chunks through a single buffer when headroom is exhausted),
+  trims unused kept mappings before running leaf peak callbacks on chunk 0, and bounds
+  and releases transient calibration draw caches when runs finish.
 
 ### Changed
 

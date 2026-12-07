@@ -125,7 +125,7 @@ def test_searches_one_after_another_leave_the_heap_flat_and_give_the_same_peaks(
                                  [ch] * len(p.snr), p.template_indices.tolist(),
                                  p.sample_indices.tolist(), p.snr.tolist()))
                 kept.append(np.array(p.snr, dtype=np.complex128).repeat(64))
-            if budget is not None and ctx.chunk > 0:
+            if budget is not None:
                 idle_in_chunks.append(_core.map_stats()[3])
         search = HierarchicalSearch([_tree(3)], threshold=3.0, context=64, leaf_options=LEAF,
                                     memory_budget=budget)
@@ -339,3 +339,27 @@ def test_released_kept_series_of_short_blocks_leaves_no_free_heap():
     _, free_after = _heap()
     assert free_after - free_before < 2 * MiB, (free_after - free_before) / MiB
     del pin, bank
+
+
+def test_release_series_can_drop_single_kept_series():
+    """TimeDomainFilterBank.release_series(series=s0) frees only s0's kept block spectra while
+    leaving s1's spectra intact."""
+    from matchedfilter.time_domain import TimeDomainFilterBank
+
+    rng = np.random.default_rng(79)
+    taps = rng.standard_normal((8, 31)).astype(np.complex64)
+    counts = np.full(8, 31, dtype=np.int64)
+    bank = TimeDomainFilterBank(taps, counts, engine="corr")
+    s0 = rng.standard_normal(1 << 20).astype(np.float32)
+    s1 = rng.standard_normal(1 << 20).astype(np.float32)
+    bank.keep_series(s0)
+    bank.keep_series(s1)
+    bank.correlate_series(s0, templates=[0])
+    half = bank.kept_series_bytes
+    assert half > 0
+    bank.correlate_series(s1, templates=[0])
+    assert bank.kept_series_bytes == 2 * half
+    bank.release_series(series=s0)
+    assert bank.kept_series_bytes == half
+    bank.release_series()
+    assert bank.kept_series_bytes == 0

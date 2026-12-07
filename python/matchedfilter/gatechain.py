@@ -926,6 +926,14 @@ def _flop_cost(chain, reach, n):
 
 
 _CHOICE_CACHE = OrderedDict()
+_PLAN_CACHE_MAX = 64
+
+
+def _plan_cache_put(cache, key, value):
+    """Store a chain or choice entry capped at ``_PLAN_CACHE_MAX``."""
+    cache[key] = value
+    while len(cache) > _PLAN_CACHE_MAX:
+        cache.popitem(last=False)
 #: choose_chain's template-count slot for a choice that holds at every count (its plans take
 #: no priced feed), and the value it keeps under that key where the plans do take one.
 _ANY_COUNT = "any count"
@@ -992,7 +1000,7 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_gatedraws._MI
             shareable = True
             hit = _gatedraws._similar_get("choice", profile, free_params)
             if hit is not None:
-                _gatedraws._cache_put(_CHOICE_CACHE, free_key, hit)
+                _plan_cache_put(_CHOICE_CACHE, free_key, hit)
                 return hit
         elif hit is not _COUNT_NEEDED:
             _CHOICE_CACHE.move_to_end(free_key)
@@ -1005,7 +1013,7 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_gatedraws._MI
         return hit
     hit = _gatedraws._similar_get("choice", profile, params)
     if hit is not None:
-        _gatedraws._cache_put(_CHOICE_CACHE, key, hit)
+        _plan_cache_put(_CHOICE_CACHE, key, hit)
         return hit
     if shareable:
         best, plans, shared = _choose_chain(p, n, snr, fd, cost, max_tiers, floor, nsim, win,
@@ -1014,15 +1022,15 @@ def choose_chain(power, n, snr, fd, cost=None, max_tiers=3, floor=_gatedraws._MI
                                             first=first, free_first=True)
         out = best, plans
         if shared:
-            _gatedraws._cache_put(_CHOICE_CACHE, free_key, out)
+            _plan_cache_put(_CHOICE_CACHE, free_key, out)
             _gatedraws._similar_put("choice", profile, free_params, out)
             return out
-        _gatedraws._cache_put(_CHOICE_CACHE, free_key, _COUNT_NEEDED)
+        _plan_cache_put(_CHOICE_CACHE, free_key, _COUNT_NEEDED)
     else:
         out = _choose_chain(p, n, snr, fd, cost, max_tiers, floor, nsim, win, ntemplates,
                             nsamp, bands=bands, offsets_by_band=offsets_map,
                             tier0_clusters=t0_map, first=first)
-    _gatedraws._cache_put(_CHOICE_CACHE, key, out)
+    _plan_cache_put(_CHOICE_CACHE, key, out)
     _gatedraws._similar_put("choice", profile, params, out)
     return out
 
@@ -1209,7 +1217,7 @@ def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_gatedraws._MIN_
     sim_params = (n, chain, float(snr), float(fd), win, int(nsim), int(nsamp), _costmodel._cost_sig(cost)) + extra
     hit = _gatedraws._similar_get("plan", profile, sim_params)
     if hit is not None:
-        _gatedraws._cache_put(_PLAN_CACHE, key, hit)
+        _plan_cache_put(_PLAN_CACHE, key, hit)
         return hit
     c_bands, k0_cand, bands = profile.band_offsets(int(floor))
     if not set(chain) <= set(bands):
@@ -1252,7 +1260,7 @@ def chain_thresholds(power, n, snr, fd, chain, cost=None, floor=_gatedraws._MIN_
                 int(nsim), int(nsamp))
     out = plan_chain(sig, noise, bands, list(chain), fd, cost, n, snr, memo=memo, lags=lags,
                      offsets=k0_chain, far=sig_win != ((0, int(n)) if win is None else win))
-    _gatedraws._cache_put(_PLAN_CACHE, key, out)
+    _plan_cache_put(_PLAN_CACHE, key, out)
     _gatedraws._similar_put("plan", profile, sim_params, out)
     return out
 
@@ -1429,7 +1437,7 @@ def pair_cost_lower_bound(power, n, snr, fd, cost, max_tiers=3, floor=_gatedraws
     )
     out_val = min_all_floor if math.isfinite(min_all_floor) else None
     if max_cost is None or (out_val is not None and out_val <= float(max_cost)):
-        _gatedraws._cache_put(_BOUND_PRICE_CACHE, price_key, out_val)
+        _plan_cache_put(_BOUND_PRICE_CACHE, price_key, out_val)
     return out_val
 
 

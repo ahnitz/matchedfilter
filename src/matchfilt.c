@@ -1208,6 +1208,23 @@ void ap_mf_release_series(ap_mf_plan *p){
   p->kept=NULL; p->nkept=p->kept_cap=0;
 }
 
+/* Forget one kept series and free its spectra. */
+void ap_mf_drop_series(ap_mf_plan *p,const float *series){
+  if(!p||!series) return;
+  int w=0;
+  for(int i=0;i<p->nkept;i++){
+    if(p->kept[i].series==series){
+      kept_clear(&p->kept[i]);
+      ap_free(p->kept[i].slabs);
+      ap_free(p->kept[i].spec);
+      ap_free(p->kept[i].starts);
+    }else{
+      p->kept[w++]=p->kept[i];
+    }
+  }
+  p->nkept=w;
+}
+
 /* The bytes the kept spectra hold. */
 size_t ap_mf_kept_bytes(const ap_mf_plan *p){
   size_t total=0;

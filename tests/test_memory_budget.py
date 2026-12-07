@@ -293,16 +293,41 @@ class _CountingRoot:
         return self.plan.real(*args)
 
 
-@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+def _roomy_tree(rng, channels, three_levels=False):
+    """A two- or three-level tree with enough leaf mass per unit that a budget leaving
+    headroom for every chunk's root outputs and kept spectra still splits into multiple blocks."""
+    counts = np.linspace(301, 701, 24, dtype=np.int64)
+    big_leaf = lambda nid: Leaf(_complex_taps(rng, counts), counts,
+                                lags=rng.integers(0, 30, len(counts)), node_id=nid)
+    if three_levels:
+        middles = [
+            Inner(_real_taps(rng, c),
+                  children=[Inner(_real_taps(rng, d), children=[big_leaf(("leaf", c, d))],
+                                  node_id=(c, d))
+                            for d in (101, 81)],
+                  node_id=c)
+            for c in (201, 151, 251, 181, 221, 171)
+        ]
+        return Root(_spec(rng), BAND, children=middles, profile=_profile(channels), node_id="root")
+    middles = [
+        Inner(_real_taps(rng, c), children=[big_leaf(("leaf", c))], node_id=c)
+        for c in (251, 131, 201, 171, 111, 231, 161)
+    ]
+    return Root(_spec(rng), BAND, children=[big_leaf("direct")] + middles,
+                profile=_profile(channels), node_id="root")
+
+
+@pytest.mark.parametrize("tree", [False, True], ids=["two-levels", "three-levels"])
 def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree):
     """The root transform runs once per chunk and channel; every row of every inner batch is
-    correlated once per chunk and channel (the walk, which prepares each chunk's jobs)."""
+    correlated once per chunk and channel (the walk, which prepares each chunk's jobs), when
+    the budget leaves headroom for the cached chunk outputs."""
     monkeypatch.setattr(HierarchicalSearch, "_chunks_as_table", lambda self, root: False)
     rng = np.random.default_rng(10)
-    root = tree(rng, ("A", "B"))
+    root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
-    search = _search(root, FLOOR)
     calls = []
+    search = _search(root, (28 if tree else 13) << 20)
     root_plan = search._root_plan
     search._root_plan = lambda n: _CountingRoot(root_plan(n), calls)
     rows = {}
@@ -320,15 +345,16 @@ def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree
     assert rows and set(rows.values()) == {3}
 
 
-@pytest.mark.parametrize("tree", [_two_levels, _three_levels], ids=["two-levels", "three-levels"])
+@pytest.mark.parametrize("tree", [False, True], ids=["two-levels", "three-levels"])
 def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles(tree):
-    """The middles' correlation bank keeps the block spectra of each chunk's root output from
-    the first block that correlates it: later blocks add none (they read the kept ones), and
-    the run releases them."""
+    """When the budget leaves headroom for cached chunks, the middles' correlation bank keeps
+    the block spectra of each chunk's root output from the first block that correlates it: later
+    blocks add none (they read the kept ones, and release each chunk after its last block), and
+    the run ends with zero kept bytes."""
     rng = np.random.default_rng(17)
-    root = tree(rng, ("A", "B"))
+    root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
-    search = _search(root, FLOOR)
+    search = _search(root, (28 if tree else 13) << 20)
     kept = []
 
     def on_peaks(ctx):
@@ -341,7 +367,8 @@ def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles
     assert any(b > 0 for _, b in kept), "the middles' bank kept no spectra"
     start = min(i for i, b in kept if b > 0)
     first = max(b for i, b in kept if i == start)
-    assert all(b == first for i, b in kept if i > start) and start < nblocks
+    assert all(b == first for i, b in kept if start < i < nblocks) and start < nblocks
+    assert all(0 < b <= first for i, b in kept if i == nblocks)
     assert search._inner[id(root)].bank.kept_series_bytes == 0
 
 
@@ -1308,3 +1335,49 @@ def test_block_input_psds_divides_in_band_without_mutating_spectra(budget):
     for ch in raw:
         for s_now, s_orig in zip(raw[ch], orig[ch]):
             assert np.array_equal(s_now, s_orig)
+
+
+def test_tight_budget_streams_chunks_without_accumulating_root_outputs_or_kept_series():
+    """With a tight budget over many chunks, cross-block root outputs and kept spectra are not
+    accumulated (O(1) transient root buffers), idle mappings are cleared before chunk 0 peaks,
+    transient draw caches are released after the run, and results match unbudgeted runs."""
+    from matchedfilter import _core, _gatedraws, _signal_law
+
+    rng = np.random.default_rng(58)
+    root = _two_levels(rng, ("A", "B"))
+    inputs = _inputs(rng, ("A", "B"), nblocks=6)
+    want, _ = _peaks(_search(root, None), inputs, on_series=_envelope)
+
+    search = _search(root, FLOOR)
+    got = set()
+    kept_bytes = []
+    root_out_counts = []
+    idle_bytes = []
+    series_chunks, done_chunks = [], []
+
+    def on_peaks(ctx):
+        for ch in ctx.channels:
+            p = ctx.peaks[ch]
+            for t, s, v in zip(p.template_indices.tolist(), p.sample_indices.tolist(),
+                               p.snr.tolist()):
+                got.add(("peak", ctx.leaf.node_id, ctx.chunk, ch, t, s, v))
+        kept_bytes.append(search._inner[id(root)].bank.kept_series_bytes)
+        root_out_counts.append(len([k for k in search._root_outs if k[0] == id(root)]))
+        idle_bytes.append(_core.map_stats()[3])
+
+    search.run(
+        inputs,
+        on_series=lambda ctx: series_chunks.append(ctx.chunk) or _envelope(ctx),
+        on_peaks=on_peaks,
+        on_chunk=lambda ctx: done_chunks.append(ctx.chunk),
+    )
+    assert got == want
+    assert len(search._blocks[id(root)]) > 1
+    assert series_chunks == list(range(6))
+    assert done_chunks == list(range(6))
+    assert kept_bytes and max(kept_bytes) == 0
+    assert root_out_counts and max(root_out_counts) == 2
+    assert idle_bytes and max(idle_bytes) == 0
+    assert not _signal_law._DRAWS
+    assert not _gatedraws._SIGNAL_CACHE
+    assert not _gatedraws._NOISE_CACHE

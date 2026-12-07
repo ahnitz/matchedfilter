@@ -2931,7 +2931,7 @@ class TimeDomainFilterBank:
             if mf is not None:
                 mf.keep_series(series)
 
-    def release_series(self, keep_templates=None):
+    def release_series(self, keep_templates=None, series=None):
         """Free the block spectra kept by :meth:`keep_series` and forget its series.
 
         Parameters
@@ -2940,6 +2940,9 @@ class TimeDomainFilterBank:
             When given, groups holding any of these template indices keep their kept
             spectra and all other groups release theirs. Default None: every group
             releases its kept spectra.
+        series : ndarray, optional
+            When given, releases only the kept spectra of ``series`` on the unkept
+            groups. Default None: releases all kept series on those groups.
         """
         keep = None if keep_templates is None else {int(t) for t in keep_templates}
         for g in self._groups:
@@ -2947,7 +2950,10 @@ class TimeDomainFilterBank:
                 continue
             mf = getattr(g.__dict__.get("_corr_plan"), "_mf", None)
             if mf is not None:
-                mf.release_series()
+                if series is None:
+                    mf.release_series()
+                else:
+                    mf.release_series(series)
 
     @property
     def kept_series_bytes(self) -> int:

@@ -552,11 +552,37 @@ static PyObject *MF_keep_series(MFObject *self,PyObject *arg){
   }
   Py_RETURN_NONE;
 }
-/* release_series(): forget every kept series and free their spectra. */
-static PyObject *MF_release_series(MFObject *self,PyObject *unused){
-  (void)unused;
-  ap_mf_release_series(self->p);
-  Py_CLEAR(self->kept);
+/* release_series([series]): forget kept series and free their spectra (one series, or all). */
+static PyObject *MF_release_series(MFObject *self,PyObject *args){
+  PyObject *ser=Py_None;
+  if(!PyArg_ParseTuple(args,"|O",&ser)) return NULL;
+  if(ser==Py_None){
+    ap_mf_release_series(self->p);
+    Py_CLEAR(self->kept);
+    Py_RETURN_NONE;
+  }
+  Py_buffer b;
+  if(PyObject_GetBuffer(ser,&b,PyBUF_SIMPLE)) return NULL;
+  const void *ptr=b.buf;
+  ap_mf_drop_series(self->p,(const float*)ptr);
+  PyBuffer_Release(&b);
+  if(self->kept){
+    for(Py_ssize_t i=PyList_GET_SIZE(self->kept)-1;i>=0;i--){
+      PyObject *item=PyList_GET_ITEM(self->kept,i);
+      int match=(item==ser);
+      if(!match){
+        Py_buffer ib;
+        if(PyObject_GetBuffer(item,&ib,PyBUF_SIMPLE)==0){
+          match=(ib.buf==ptr);
+          PyBuffer_Release(&ib);
+        }else{
+          PyErr_Clear();
+        }
+      }
+      if(match && PySequence_DelItem(self->kept,i)<0) return NULL;
+    }
+    if(PyList_GET_SIZE(self->kept)==0) Py_CLEAR(self->kept);
+  }
   Py_RETURN_NONE;
 }
 /* kept_bytes() -> the bytes the kept spectra hold. */
@@ -646,7 +672,7 @@ static PyMethodDef MF_methods[]={
   {"q15_screen",(PyCFunction)MF_q15_screen_g,METH_VARARGS,"q15_screen(d0,nd,t0,nt,thr,start,end,pass,stat) -> passed"},
   {"q15_lanes",(PyCFunction)MF_q15_lanes_g,METH_NOARGS,"q15_lanes() -> pairs per Q15 screen call, 0 if none"},
   {"keep_series",(PyCFunction)MF_keep_series_g,METH_O,"keep_series(series): keep its block spectra for later correlations"},
-  {"release_series",(PyCFunction)MF_release_series_g,METH_NOARGS,"release_series(): free the kept spectra"},
+  {"release_series",(PyCFunction)MF_release_series_g,METH_VARARGS,"release_series([series]): free kept spectra for one series or all"},
   {"kept_bytes",(PyCFunction)MF_kept_bytes_g,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
   {NULL}
 };

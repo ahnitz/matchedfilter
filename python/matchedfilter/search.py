@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import _banktrial, _batches, _core, _gpuroot, _held, _hierarchical, _steps
+from . import _banktrial, _batches, _core, _gatedraws, _gpuroot, _held, _hierarchical, _steps
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -824,19 +824,18 @@ class HierarchicalSearch:
         at its end, not a process's peak: building a unit allocates temporaries (its layouts
         and calibration) that it does not keep, 15% to 45% of what it then holds on the
         shapes measured, and a process's peak exceeds the budget by those, plus what the
-        budget does not cover. The budget does not cover what the run keeps for its
-        later blocks, so that nothing is computed twice: each chunk's root output (channels
-        x chunks x N samples x 4 bytes) and the block spectra the middles' correlation bank
-        keeps of it (TimeDomainFilterBank.keep_series: per channel and chunk, for each
-        block-size group of the middles, the blocks of length n the series' searched span
-        covers x 8n bytes, about 8 N n / (n - taps + 1) bytes, two to four times the root
-        output for each group), the search's read-only copies of the roots' profiles (one per
-        root and profile: a fine-grid reference, about 4 MB each in production), nor the
-        caller's own data. Between blocks the compiled plans' freed large blocks (each a
-        mapping of its own) are kept for the next block's banks and row slots, up to the
-        budget's bytes of them (``_core.map_keep``; ``_core.map_stats()`` counts them); what
-        the next block's first chunk has not taken is given back to the system then, and
-        all of it when the root's run ends. The results are those without a budget, bit for bit, when
+        budget does not cover. Cross-block caches (each chunk's root output and the block
+        spectra ``TimeDomainFilterBank.keep_series`` retains of it) are held only while they
+        fit within the remaining headroom of ``memory_budget`` below the active block's need;
+        otherwise chunks are streamed through a single per-channel root output buffer and
+        recomputed as needed. Nor does the budget cover the search's read-only copies of the
+        roots' profiles (one per root and profile: a fine-grid reference, about 4 MB each in
+        production) or the caller's own data. Between blocks the compiled plans' freed large
+        blocks (each a mapping of its own) are kept for the next block's banks and row slots,
+        up to the remaining headroom within ``memory_budget`` (``_core.map_keep``;
+        ``_core.map_stats()`` counts them); what the next block's first chunk has not taken
+        is given back to the system before its leaf hooks run, and all of it when the root's
+        run ends. The results are those without a budget, bit for bit, when
         every call runs the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the
         key's trial already settled), for ``windows`` and hooks whose answers do not depend
         on the order in which hooks have run. While a trial is open, the budgeted run may
@@ -1086,7 +1085,7 @@ class HierarchicalSearch:
                 batch.bank.wait()
                 batch.in_flight = False
 
-    def _root_output(self, root, channel, n, chunk):
+    def _root_output(self, root, channel, n, chunk, slot=None):
         """Where root's output for a chunk goes. On a GPU search: two buffers per root and
         channel in the leaf device's memory, alternating by chunk, which the middle stage
         (and leaves directly below the root) read in place -- a hook reads it during its
@@ -1098,9 +1097,9 @@ class HierarchicalSearch:
         or the device computes a root changes no buffer the middle stage reads. Elsewhere a
         host array of the search's own.
 
-        Under a memory budget (a CPU search) every chunk has a host array of its own, kept
-        for the run's later blocks of middles (_run_blocks)."""
-        which = chunk if self.memory_budget is not None else chunk % 2
+        Under a memory budget (a CPU search), ``slot`` selects either the chunk index for a
+        cached host array across blocks or ``"transient"`` for a single reusable buffer."""
+        which = (chunk if self.memory_budget is not None else chunk % 2) if slot is None else slot
         key = (id(root), channel, n, which)
         out = self._root_outs.get(key)
         if out is None:
@@ -1249,6 +1248,8 @@ class HierarchicalSearch:
         finally:
             self._running = False
             self._root_psd_buf = None
+            if self.memory_budget is not None:
+                _gatedraws.release_draws()
             try:
                 self._give_root_outputs()
             finally:
@@ -1339,8 +1340,9 @@ class HierarchicalSearch:
         and its bound. The search keeps, per block, the bytes held at its end and the bound
         (_block_held).
 
-        Each chunk's root output is computed once, at the first block that searches the
-        chunk, and kept (with its on_series envelopes) for the later blocks."""
+        Each chunk's root output (and kept middle spectra) is cached across blocks only while
+        it fits within the remaining ``memory_budget`` headroom below the active block's need;
+        ``on_series`` envelopes are always kept once per chunk."""
         # A chunk's windows are asked for when the first block reaches it, as without a
         # budget a chunk's are before its hooks; later blocks reuse the answers. chunk ->
         # (active channels, windows, needs), or None where no leaf searches the chunk.
@@ -1374,7 +1376,40 @@ class HierarchicalSearch:
         # per channel, the row a unit of middles takes in the root batch's slots
         row_bytes = length * np.dtype(np.complex64).itemsize * len(channels)
         unit_rows = [row_bytes if isinstance(unit[0], Inner) else 0 for unit in units]
-        root_outs, envelopes = {}, {}       # chunk -> per channel, the root's output; envelopes
+        root_outs, kept_chunks, envelopes = {}, set(), {}
+        root_batch = self._inner.get(id(root))
+
+        def _root_mem():
+            outs_b = sum(a.nbytes for key, a in self._root_outs.items() if key[0] == id(root))
+            return outs_b + (root_batch.bank.kept_series_bytes if root_batch is not None else 0)
+
+        def _drop_chunk_kept(k):
+            if k in kept_chunks and root_batch is not None:
+                for out in root_outs.get(k, {}).values():
+                    root_batch.bank.release_series(series=out)
+                kept_chunks.discard(k)
+
+        def _drop_chunk(k):
+            _drop_chunk_kept(k)
+            outs = root_outs.pop(k, None)
+            if outs:
+                for c, out in outs.items():
+                    self._root_outs.pop((id(root), c, len(out), k), None)
+
+        def _evict_cached(avail):
+            limit = max(0, avail)
+            while (root_outs or kept_chunks) and _root_mem() > limit:
+                if not root_outs:
+                    if root_batch is not None:
+                        root_batch.bank.release_series()
+                    kept_chunks.clear()
+                    break
+                ev_k = next(reversed(root_outs))
+                if ev_k in kept_chunks:
+                    _drop_chunk_kept(ev_k)
+                if _root_mem() > limit:
+                    _drop_chunk(ev_k)
+
         # Per unit kind -- a leaf directly below the root (False), a row of middles (True),
         # whose bytes grow differently -- what its units measured so far held when built
         # (bytes, templates): the mean a template, by which a unit of the kind not built yet
@@ -1391,9 +1426,9 @@ class HierarchicalSearch:
         self._trial_run = _banktrial.RunTrials()
         start = 0
         # The compiled plans' freed blocks are kept for the next block's (_core.map_keep), up
-        # to the budget's bytes of them: its banks' buffers and row slots then take pages
-        # already faulted in rather than new mappings. What is left after a block's first
-        # chunk is given back, and all of it when the run ends.
+        # to the budget's headroom above cached root outputs: its banks' buffers and row slots
+        # then take pages already faulted in rather than new mappings. What is left before a
+        # block's first chunk's leaf hooks is given back, and all of it when the run ends.
         keep_before = _core.map_keep(int(self.memory_budget))
         try:
             while start < len(units):
@@ -1404,8 +1439,7 @@ class HierarchicalSearch:
                 # alone, to measure its g.
                 # The root batch's correlation bank (every middle's spectra), held by every
                 # block, as it is now (its first correlations add to it), less the root
-                # outputs' spectra it keeps (outside the budget, with the root outputs).
-                root_batch = self._inner.get(id(root))
+                # outputs' spectra kept within the budget's remaining headroom.
                 fixed = 0
                 if root_batch is not None:
                     fixed = _held_bytes([root_batch.bank]) - root_batch.bank.kept_series_bytes
@@ -1422,9 +1456,15 @@ class HierarchicalSearch:
                         guess = unit_templates[stop] * built_bytes[kind] / max(built_templates[kind], 1)
                         rows = sum(unit_rows[start:stop + 1])
                         grown = sum(b * g[k] for k, b in block_build.items())
-                        if grown + guess * g[kind] + fixed + rows > self.memory_budget:
+                        est_need = grown + guess * g[kind] + fixed + rows
+                        if est_need > self.memory_budget:
                             break
+                        _evict_cached(self.memory_budget - est_need)
                         predicted = guess
+                    elif kind in g and built_templates.get(kind, 0):
+                        est0 = (unit_templates[start] * built_bytes[kind] / built_templates[kind]
+                                * g[kind] + fixed + unit_rows[start])
+                        _evict_cached(self.memory_budget - est0)
                     # the unit's inner batches and leaf banks (every profile), and their pads
                     self._batches(root, length,
                                   below=[c for c in units[stop] if isinstance(c, Inner)])
@@ -1440,6 +1480,7 @@ class HierarchicalSearch:
                     built_templates[kind] = built_templates.get(kind, 0) + unit_templates[stop]
                     block_build[kind] = block_build.get(kind, 0) + last_unit
                     stop += 1
+                    _core.map_keep(max(0, int(self.memory_budget) - measured - fixed - _root_mem()))
                 # the leaves of later blocks, whose calls a trial of this block stakes
                 self._trial_run.later = [
                     (lf.counts, self._leaf_analytic(lf), lf.complex_taps,
@@ -1451,6 +1492,10 @@ class HierarchicalSearch:
                 self._block_nodes = {id(node) for c in block if isinstance(c, Inner)
                                      for node in self._inner_nodes(c)}
                 last = stop == len(units)
+                block_need = (max(measured, round(sum(b * g.get(k, 1.0) for k, b in block_build.items())))
+                              + fixed + sum(unit_rows[start:stop]))
+                _evict_cached(self.memory_budget - block_need)
+                later_mid = any(unit_kind[u] for u in range(stop, len(units)))
                 trimmed = False
                 for k in range(nchunks):
                     if k not in chunks:
@@ -1466,36 +1511,59 @@ class HierarchicalSearch:
                     tags = {c: inputs[c].tags[k] for c in active}
                     win = {key: w for key, w in all_win.items() if key[0] in pads}
                     if any(win.values()):
-                        # the chunk's root output and on_series, at the first block that searches it
-                        if k not in root_outs:
-                            held, _ = self._roots(root, inputs, k, active)
-                            root_outs[k] = {c: held[c][id(root)] for c in active}
-                            # Each block correlates the root's output over its own middles: the
-                            # middle bank keeps the output's block spectra, so that they are
-                            # transformed once per chunk and channel, as without a budget.
-                            if inner:
-                                for c in active:
-                                    self._inner[id(root)].bank.keep_series(root_outs[k][c])
+                        # Compute or reuse chunk k's root output within budget headroom
+                        if k in root_outs:
+                            cur_roots = root_outs[k]
+                        else:
+                            chunk_bytes = sum(2 * (len(inputs[c].spectra[k]) - 1) * 4 for c in active)
+                            has_trans = any(key[0] == id(root) and key[3] == "transient"
+                                            for key in self._root_outs)
+                            rem_uncached = sum(1 for j in range(k, nchunks)
+                                               if j not in root_outs and chunks.get(j, True) is not None)
+                            all_fit = (block_need + _root_mem() + rem_uncached * chunk_bytes
+                                       <= self.memory_budget)
+                            trans_reserve = 0 if (all_fit or has_trans) else chunk_bytes
+                            can_cache = ((not last) and (block_need + _root_mem() + chunk_bytes
+                                                         + trans_reserve <= self.memory_budget))
+                            if (not can_cache and not has_trans and root_outs
+                                    and block_need + _root_mem() + chunk_bytes > self.memory_budget):
+                                _evict_cached(self.memory_budget - block_need - chunk_bytes)
+                            held_r, _ = self._roots(root, inputs, k, active,
+                                                    slot=(k if can_cache else "transient"))
+                            cur_roots = {c: held_r[c][id(root)] for c in active}
+                            if can_cache:
+                                root_outs[k] = cur_roots
+                                if inner and later_mid and root_batch is not None:
+                                    for c in active:
+                                        root_batch.bank.keep_series(cur_roots[c])
+                                    kept_chunks.add(k)
+                        if k not in envelopes:
                             envelopes[k] = {}
                             if on_series is not None:
                                 t0 = time.perf_counter()
                                 envelopes[k] = on_series(SeriesContext(
-                                    root, k, active, tags, dict(root_outs[k]))) or {}
+                                    root, k, active, tags, dict(cur_roots))) or {}
                                 self.timings["hooks"] += time.perf_counter() - t0
                         need = {key: w for key, w in all_need.items() if key[0] in pads}
-                        held = {c: {id(root): root_outs[k][c]} for c in active}
-                        support = {c: {id(root): [(0, len(root_outs[k][c]))]} for c in active}
+                        held = {c: {id(root): cur_roots[c]} for c in active}
+                        support = {c: {id(root): [(0, len(cur_roots[c]))]} for c in active}
                         step = _Step(root, k, active, tags, held, support, need, win, envelopes[k],
                                      pads, self._live(root, block_leaves, win, active), on_peaks,
                                      [], [], {})
-                        self._finish_leaves(step, self._search_chunk(step))
-                        step = held = None
+                        ready = self._search_chunk(step)
+                        if k in kept_chunks and block_need + _root_mem() > self.memory_budget:
+                            _drop_chunk_kept(k)
                         if not trimmed:
-                            # The block's banks and its rows' slots are made: return any
-                            # unused kept mappings and keep reuse off during the remaining
-                            # chunks so per-chunk hook allocations are not pinned idle.
+                            # Return unused kept mappings (and release transient calibration
+                            # draws on the last block) before running leaf peak callbacks.
+                            if last:
+                                _gatedraws.release_draws()
                             _core.map_keep(0)
                             trimmed = True
+                        self._finish_leaves(step, ready)
+                        ready = step = held = cur_roots = None
+                        if last and k in root_outs:
+                            _drop_chunk(k)
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
                 self._trial_run.end_block()
@@ -1523,16 +1591,17 @@ class HierarchicalSearch:
                     for state in root_batch._chan.values():
                         tally.array(state["slots"])
                     slots = tally.total
-                    # Re-enable mapping reuse before releasing the block's slots, any
-                    # middle groups no later block needs, and leaf banks so the next
-                    # block reuses their pages.
-                    _core.map_keep(int(self.memory_budget))
+                    # Re-enable mapping reuse (bounded by remaining budget headroom) before
+                    # releasing the block's slots, unused middle groups, and leaf banks.
+                    _core.map_keep(max(0, int(self.memory_budget) - _root_mem()))
                     root_batch._chan.clear()
                     later_rows = [unit_row[u] for u in range(stop, len(units))
                                   if unit_row[u] is not None]
                     root_batch.bank.release_series(keep_templates=later_rows)
+                    if not later_rows:
+                        kept_chunks.clear()
                 else:
-                    _core.map_keep(int(self.memory_budget))
+                    _core.map_keep(max(0, int(self.memory_budget) - _root_mem()))
                 # The bound (memory_budget): the budget, or a block of one unit above it as
                 # admitted (the floor); plus what the last unit's build exceeded its prediction
                 # by (times its kind's g), each kind's growth beyond its g, the correlation
@@ -1732,7 +1801,7 @@ class HierarchicalSearch:
         np.divide(s[lo:hi], p[lo:hi], out=buf[lo:hi], where=p[lo:hi] != 0)
         return buf
 
-    def _roots(self, root, inputs, k, active):
+    def _roots(self, root, inputs, k, active, slot=None):
         """Root's output for chunk k in every active channel: (held, support). Computed on
         the device or the host as _root_place says (the same buffers either way); a device
         root is left in flight, ordered before the device's readers of it."""
@@ -1740,7 +1809,7 @@ class HierarchicalSearch:
         support = {c: {} for c in active}
         t0 = time.perf_counter()
         lengths = {2 * (len(inputs[c].spectra[k]) - 1) for c in active}
-        outs = [self._root_output(root, c, 2 * (len(inputs[c].spectra[k]) - 1), k)
+        outs = [self._root_output(root, c, 2 * (len(inputs[c].spectra[k]) - 1), k, slot=slot)
                 for c in active]
         scales = [float(inputs[c].root_scale(root, k)) for c in active]
         k0, k1 = root.band
