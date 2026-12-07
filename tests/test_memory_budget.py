@@ -1224,3 +1224,87 @@ def test_a_budget_builds_no_more_candidate_layouts_than_no_budget(monkeypatch):
             search.run(inputs)
         totals[budget] = sum(built.values())
     assert 0 < totals[FLOOR] <= totals[None], totals
+
+
+def test_finished_middle_groups_release_kept_series_before_later_groups():
+    """With middle filters across multiple FFT block-length groups, finished groups release
+    their kept root spectra as soon as later blocks need only subsequent groups, while
+    still giving bit-exact peaks relative to no budget."""
+    rng = np.random.default_rng(56)
+    # 24 short-tap middles (12 packed rows) and 4 long-tap middles (2 packed rows)
+    # so root_batch.bank splits into two distinct FFT block-length groups.
+    counts = [31] * 24 + [4501] * 4
+    middles = [
+        Inner(_real_taps(rng, c),
+              children=[Leaf(_complex_taps(rng, (61, 91)), (61, 91), node_id=("leaf", i))],
+              node_id=i)
+        for i, c in enumerate(counts)
+    ]
+    root = Root(_spec(rng), BAND, children=middles, profile=_profile(("A",)), node_id="r")
+    inputs = _inputs(rng, ("A",), nblocks=2)
+    want, _ = _peaks(_search(root, None), inputs)
+
+    search = _search(root, FLOOR)
+    got, group_kept = set(), []
+
+    def on_peaks(ctx):
+        for ch in ctx.channels:
+            p = ctx.peaks[ch]
+            for t, s, v in zip(p.template_indices.tolist(), p.sample_indices.tolist(),
+                               p.snr.tolist()):
+                got.add(("peak", ctx.leaf.node_id, ctx.chunk, ch, t, s, v))
+        bank = search._inner[id(root)].bank
+        per_group = []
+        for g in bank._groups:
+            mf = getattr(g.__dict__.get("_corr_plan"), "_mf", None)
+            per_group.append(int(mf.kept_bytes()) if mf is not None else 0)
+        group_kept.append((len(search._blocks[id(root)]), per_group))
+
+    search.run(inputs, on_peaks=on_peaks)
+    assert got == want
+    assert len(group_kept[0][1]) >= 2
+    # Never hold kept spectra in both group 0 and group 1 at the same time
+    assert all(sum(1 for b in per if b > 0) <= 1 for _, per in group_kept), group_kept
+    assert search._inner[id(root)].bank.kept_series_bytes == 0
+
+
+@pytest.mark.parametrize("budget", [None, FLOOR], ids=["no-budget", "floor"])
+def test_block_input_psds_divides_in_band_without_mutating_spectra(budget):
+    """BlockInput(..., psds=...) divides each block's spectrum by its PSD over root.band
+    when computing root outputs, tolerating zero PSD outside root.band and leaving caller
+    spectra untouched."""
+    rng = np.random.default_rng(57)
+    root = _two_levels(rng, ("A", "B"))
+    raw = {ch: [_spec(rng) for _ in range(2)] for ch in ("A", "B")}
+    orig = {ch: [s.copy() for s in raw[ch]] for ch in raw}
+    psds = {}
+    ref = {}
+    k0, k1 = BAND
+    for ch in raw:
+        psds[ch], ref[ch] = [], []
+        for s in raw[ch]:
+            p = rng.uniform(0.5, 2.5, size=len(s)).astype(np.float32)
+            p[:k0] = 0.0
+            p[k1:] = 0.0
+            psds[ch].append(p)
+            div = np.zeros_like(s)
+            np.divide(s[k0:k1], p[k0:k1], out=div[k0:k1])
+            ref[ch].append(div)
+
+    inputs_ref = {
+        ch: BlockInput(ref[ch], [VALID] * 2,
+                       root_scale=lambda _r, _b, j=j: 200.0 * (1.0 + 0.5 * j) / N)
+        for j, ch in enumerate(("A", "B"))
+    }
+    inputs_psd = {
+        ch: BlockInput(raw[ch], [VALID] * 2,
+                       root_scale=lambda _r, _b, j=j: 200.0 * (1.0 + 0.5 * j) / N,
+                       psds=psds[ch])
+        for j, ch in enumerate(("A", "B"))
+    }
+    want, _ = _peaks(_search(root, None), inputs_ref)
+    got, _ = _peaks(_search(root, budget), inputs_psd)
+    assert got == want
+    for ch in raw:
+        for s_now, s_orig in zip(raw[ch], orig[ch]):
+            assert np.array_equal(s_now, s_orig)

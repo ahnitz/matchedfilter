@@ -39,7 +39,9 @@ typedef struct {
   int real;                   /* a float32 series, transformed at half size */
   int nblk, cap;
   size_t *starts;             /* [nblk] ascending */
-  float **spec;               /* [nblk] 2n floats: dr, then di */
+  float **spec;               /* [nblk] 2n floats: dr, then di (slices of slabs) */
+  float **slabs;              /* [nslab] ap_alloc64 slabs backing spec[] */
+  int nslab, slab_cap;
 } mf_kept_series;
 
 struct ap_mf_plan {
@@ -1155,6 +1157,12 @@ static uint64_t corr_quick_sig(const float *series, size_t nseries, int real_ser
   return h;
 }
 
+static void kept_clear(mf_kept_series *k){
+  for(int s=0;s<k->nslab;s++) ap_free(k->slabs[s]);
+  k->nslab=0;
+  k->nblk=0;
+}
+
 /* Keep the block spectra of a series that correlations on plan p compute, from the next call
    on, for every later call on the same series (the same pointer, length and kind) until
    ap_mf_release_series: a caller that correlates one series in several calls over different
@@ -1175,8 +1183,7 @@ int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real)
   if(!p->pb && !p->gmajor) return -2;
   for(int i=0;i<p->nkept;i++)
     if(p->kept[i].series==series && p->kept[i].nseries==nseries && p->kept[i].real==!!real){
-      for(int b=0;b<p->kept[i].nblk;b++) ap_free(p->kept[i].spec[b]);
-      p->kept[i].nblk=0;
+      kept_clear(&p->kept[i]);
       return 0;
     }
   if(p->nkept==p->kept_cap){
@@ -1185,7 +1192,7 @@ int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real)
     if(!k) return -1;
     p->kept=k; p->kept_cap=cap;
   }
-  p->kept[p->nkept++]=(mf_kept_series){series,nseries,!!real,0,0,NULL,NULL};
+  p->kept[p->nkept++]=(mf_kept_series){series,nseries,!!real,0,0,NULL,NULL,NULL,0,0};
   return 0;
 }
 
@@ -1193,7 +1200,8 @@ int ap_mf_keep_series(ap_mf_plan *p,const float *series,size_t nseries,int real)
 void ap_mf_release_series(ap_mf_plan *p){
   if(!p) return;
   for(int i=0;i<p->nkept;i++){
-    for(int b=0;b<p->kept[i].nblk;b++) ap_free(p->kept[i].spec[b]);
+    kept_clear(&p->kept[i]);
+    ap_free(p->kept[i].slabs);
     ap_free(p->kept[i].spec); ap_free(p->kept[i].starts);
   }
   ap_free(p->kept);
@@ -1363,7 +1371,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         /* transform the blocks not kept yet, as the transient cache does, and keep them */
         /* the starts not kept, each once: a layout's starts come ascending, so a repeat is
            the one before; any other order is sorted and made unique */
-        size_t *miss = malloc((size_t)nblocks * sizeof(*miss));
+        size_t *miss = ap_scratch64((size_t)nblocks * sizeof(*miss));
         int nmiss = 0, ascending = 1;
         if(!miss) err = -1;
         for(int b = 0; b < nblocks && !err; b++)
@@ -1379,6 +1387,22 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
             if(u == 0 || miss[u - 1] != miss[m]) miss[u++] = miss[m];
           nmiss = u;
         }
+        const size_t stride_bytes = (spec_bytes + 63u) & ~(size_t)63u;
+        const size_t stride_fl = stride_bytes / sizeof(float);
+        float *slab = NULL;
+        if(!err && nmiss > 0){
+          if(kept->nslab == kept->slab_cap){
+            const int scap = kept->slab_cap ? 2 * kept->slab_cap : 8;
+            float **ns = realloc(kept->slabs, (size_t)scap * sizeof(*ns));
+            if(!ns) err = -1;
+            else { kept->slabs = ns; kept->slab_cap = scap; }
+          }
+          if(!err){
+            slab = ap_alloc64((size_t)nmiss * stride_bytes);
+            if(!slab) err = -1;
+            else kept->slabs[kept->nslab++] = slab;
+          }
+        }
         const int step = use_fb ? W_fb : 1;
         for(int j = 0; j < nmiss && !err; j += step){
           const int g = nmiss - j < step ? nmiss - j : step;
@@ -1386,8 +1410,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
             err = -1; break;
           }
           for(int d = 0; d < g && !err; d++){
-            float *spec = ap_alloc64(spec_bytes);
-            if(!spec){ err = -1; break; }
+            float *spec = slab + (size_t)(j + d) * stride_fl;
             float *dr_b = spec, *di_b = spec + n;
             const size_t start = miss[j + d];
             size_t have = nseries - start; if(have > n) have = n;
@@ -1405,7 +1428,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
               ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->scratch);
               ap_split_store_on(p->fft, p->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
             }
-            if(kept_add(kept, start, spec)){ ap_free(spec); err = -1; }
+            if(kept_add(kept, start, spec)) err = -1;
           }
         }
         ap_free(miss);

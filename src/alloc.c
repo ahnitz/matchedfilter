@@ -108,6 +108,12 @@ void *ap_scratch64_raw(size_t bytes) {
 }
 
 #if AP_HAVE_MAP
+static size_t page_size(void) {
+  static size_t page = 0;
+  if (!page) page = (size_t)sysconf(_SC_PAGESIZE);
+  return page;
+}
+
 /* Freed mappings kept for reuse (ap_map_keep): sorted by length, each a whole mapping. */
 typedef struct { uintptr_t addr; size_t len; } idle_map;
 static idle_map *idle_tab = NULL;
@@ -151,7 +157,6 @@ static void *map_get(size_t len, int *reused) {
   uintptr_t got = 0, tail = 0;
   size_t tail_len = 0;
   idle_map drop[64];
-  int ndrop = 0;
   pthread_mutex_lock(&map_lock);
   size_t i = idle_lower(len);
   if (i < idle_n) {
@@ -161,25 +166,29 @@ static void *map_get(size_t len, int *reused) {
     got = e.addr;
     if (e.len > len) {
       tail = e.addr + len; tail_len = e.len - len;
-      if (tail_len >= AP_MAP_MIN && idle_n < idle_cap) {
-        size_t j = idle_lower(tail_len);
-        memmove(idle_tab + j + 1, idle_tab + j, (idle_n - j) * sizeof(idle_map));
-        idle_tab[j].addr = tail; idle_tab[j].len = tail_len;
-        idle_n++; idle_bytes += tail_len;
-        tail_len = 0;
-      }
+      if (tail_len >= AP_MAP_MIN && idle_put(tail, tail_len) == 0) tail_len = 0;
     }
+    pthread_mutex_unlock(&map_lock);
   } else {
     /* none holds len: unmap as many idle bytes as the new mapping takes, smallest first,
        so that what is mapped, live and idle, does not grow while any is idle */
     size_t freed = 0;
-    while (idle_n && freed < len && ndrop < 64) {
-      drop[ndrop] = idle_take(0);
-      freed += drop[ndrop++].len;
+    for (;;) {
+      int ndrop = 0;
+      while (idle_n && freed < len && ndrop < 64) {
+        drop[ndrop] = idle_take(0);
+        freed += drop[ndrop++].len;
+      }
+      if (!ndrop) {
+        pthread_mutex_unlock(&map_lock);
+        break;
+      }
+      pthread_mutex_unlock(&map_lock);
+      for (int k = 0; k < ndrop; k++) munmap((void *)drop[k].addr, drop[k].len);
+      if (freed >= len) break;
+      pthread_mutex_lock(&map_lock);
     }
   }
-  pthread_mutex_unlock(&map_lock);
-  for (int k = 0; k < ndrop; k++) munmap((void *)drop[k].addr, drop[k].len);
   if (tail_len) munmap((void *)tail, tail_len);
   *reused = got != 0;
   if (got) return (void *)got;
@@ -188,41 +197,49 @@ static void *map_get(size_t len, int *reused) {
 }
 
 /* A block of bytes (a multiple of 64): a mapping from AP_MAP_MIN, else the heap's. */
-static void *alloc_block(size_t bytes, int *reused) {
-  *reused = 0;
+static void *alloc_block(size_t bytes, int *need_zero, size_t *alloc_bytes) {
   if (bytes >= AP_MAP_MIN) {
-    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t page = page_size();
     const size_t len = (bytes + page - 1) / page * page;
-    void *p = map_get(len, reused);
+    int reused = 0;
+    void *p = map_get(len, &reused);
     if (p) {
       pthread_mutex_lock(&map_lock);
       int rc = map_insert((uintptr_t)p, len);
       pthread_mutex_unlock(&map_lock);
-      if (rc == 0) return p;
+      if (rc == 0) {
+        *need_zero = reused;
+        *alloc_bytes = len;
+        return p;
+      }
       munmap(p, len);
-      *reused = 0;
     }
     /* no mapping (or no room to record one): the C library's allocator */
   }
+  *need_zero = 1;
+  *alloc_bytes = bytes;
   return heap_alloc64(bytes);
 }
 #else
-static void *alloc_block(size_t bytes, int *reused) {
-  *reused = 0;
+static void *alloc_block(size_t bytes, int *need_zero, size_t *alloc_bytes) {
+  *need_zero = 1;
+  *alloc_bytes = bytes;
   return heap_alloc64(bytes);
 }
 #endif
 
 void *ap_alloc64_raw(size_t bytes) {
-  int reused;
-  return alloc_block(round64(bytes), &reused);
+  int need_zero;
+  size_t alloc_bytes;
+  return alloc_block(round64(bytes), &need_zero, &alloc_bytes);
 }
 
 void *ap_zalloc64_raw(size_t bytes) {
-  int reused;
-  void *p = alloc_block(round64(bytes), &reused);
+  int need_zero;
+  size_t alloc_bytes;
+  void *p = alloc_block(round64(bytes), &need_zero, &alloc_bytes);
   /* a fresh mapping reads as zero; a reused one or the heap's does not */
-  if (p && (reused || ap_mapped_bytes(p) == 0)) memset(p, 0, bytes ? bytes : 1);
+  if (p && need_zero) memset(p, 0, alloc_bytes);
   return p;
 }
 

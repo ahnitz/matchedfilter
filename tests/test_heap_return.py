@@ -102,10 +102,11 @@ def test_searches_one_after_another_leave_the_heap_flat_and_give_the_same_peaks(
     heap holds the caller's arrays and less than 4 MiB besides, used or free, more than after
     the first; the library's mappings are back where the first left them, none kept idle.
     During a run the freed plans' mappings kept for the next block (map_keep) stay within the
-    budget and are used."""
+    budget and are used, and none is kept after a block's first chunk."""
     _raise_glibc_threshold()
     inputs = _inputs()
     kept = []                                      # the caller's triggers
+    idle_in_chunks = []     # freed mappings kept, in a block's chunks after its first
     idle_seen = []          # freed mappings kept, as each unit's build starts (_batches)
     batches = HierarchicalSearch._batches
 
@@ -124,6 +125,8 @@ def test_searches_one_after_another_leave_the_heap_flat_and_give_the_same_peaks(
                                  [ch] * len(p.snr), p.template_indices.tolist(),
                                  p.sample_indices.tolist(), p.snr.tolist()))
                 kept.append(np.array(p.snr, dtype=np.complex128).repeat(64))
+            if budget is not None and ctx.chunk > 0:
+                idle_in_chunks.append(_core.map_stats()[3])
         search = HierarchicalSearch([_tree(3)], threshold=3.0, context=64, leaf_options=LEAF,
                                     memory_budget=budget)
         search.run(inputs, on_peaks=on_peaks)
@@ -147,6 +150,7 @@ def test_searches_one_after_another_leave_the_heap_flat_and_give_the_same_peaks(
     assert mapped[1:] == mapped[:-1], mapped
     assert _core.map_stats()[2:] == (0, 0)
     assert 0 < max(idle_seen) <= budget, max(idle_seen)
+    assert idle_in_chunks and max(idle_in_chunks) == 0, max(idle_in_chunks)
 
 
 @needs_glibc
@@ -248,3 +252,90 @@ def test_a_dropped_mapped_buffer_leaves_no_free_heap():
     _, free_after = _heap()
     assert free_after - free_before < MiB, (free_after - free_before) / MiB
     del pin
+
+
+def test_reused_block_zeroes_full_mapping_including_tail():
+    """A _core.Block of non-64-multiple size reusing a dirty mapping zeroes the entire
+    allocated mapping (including any alignment/page tail up to nbytes)."""
+    prev = _core.map_keep(16 * MiB)
+    try:
+        dirty = _core.Block(200_000)
+        np.frombuffer(dirty, dtype=np.uint8)[:] = 0xAB
+        del dirty
+        assert _core.map_stats()[3] > 0
+        reused = _core.Block(131_100)
+        buf = np.frombuffer(reused, dtype=np.uint8)
+        assert not buf.any(), "reused block kept non-zero bytes from prior mapping"
+        del reused
+    finally:
+        _core.map_keep(prev)
+
+
+def test_small_idle_fragments_beyond_64_are_evicted_before_growing():
+    """When more than 64 small idle mappings are pooled, a request larger than any single
+    fragment evicts all of them in batches rather than capping eviction at 64."""
+    prev = _core.map_keep(32 * MiB)
+    try:
+        blocks = [_core.Block(_MAP_MIN) for _ in range(80)]
+        for b in blocks:
+            np.frombuffer(b, dtype=np.uint8)[0] = 1
+        del blocks, b
+        assert _core.map_stats()[2] >= 80
+        big = _core.Block(16 * MiB)
+        assert _core.map_stats()[2:] == (0, 0)
+        del big
+    finally:
+        _core.map_keep(prev)
+
+
+@needs_glibc
+def test_block_input_psds_leaves_no_free_heap():
+    """Temporary overwhitening buffers inside BlockInput(..., psds=...) use mapped blocks
+    for large spectra, leaving no free glibc heap even after glibc raises its threshold."""
+    _raise_glibc_threshold()
+    rng = np.random.default_rng(77)
+    n_big = 1 << 19
+    nbins = n_big // 2 + 1
+    k0, k1 = 32, nbins - 64
+    spec = (rng.standard_normal(nbins) + 1j * rng.standard_normal(nbins)).astype(np.complex64)
+    psd = rng.uniform(0.5, 2.0, size=nbins).astype(np.float32)
+    f = np.arange(nbins, dtype=np.float64)
+    prof = (np.where(f > 20, (f + 1.0) ** -2.0, 0.0), 1.0)
+    root_tmpl = (rng.standard_normal(nbins) + 1j * rng.standard_normal(nbins)).astype(np.complex64)
+    lt = (rng.standard_normal((1, 61)) + 1j * rng.standard_normal((1, 61))).astype(np.complex64)
+    lt /= np.linalg.norm(lt)
+    leaf = Leaf(lt, (61,), node_id="leaf")
+    root = Root(root_tmpl, (k0, k1), children=[leaf], profile=prof, node_id="root")
+    inputs = {"A": BlockInput([spec], [(4096, n_big - 4096)],
+                              lambda _r, _k: 1.0 / n_big, psds=[psd])}
+    _, free_before = _heap()
+    search = HierarchicalSearch([root], threshold=4.0, context=64, leaf_options=LEAF)
+    search.run(inputs)
+    pin = np.ones(4096)
+    del search
+    _, free_after = _heap()
+    assert free_after - free_before < 2 * MiB, (free_after - free_before) / MiB
+    del pin
+
+
+@needs_glibc
+def test_released_kept_series_of_short_blocks_leaves_no_free_heap():
+    """Kept block spectra of short FFT sizes (16 KiB per block, below _MAP_MIN) pack into
+    mapped slabs so release_series returns them cleanly rather than trapping free heap."""
+    from matchedfilter.time_domain import TimeDomainFilterBank
+
+    _raise_glibc_threshold()
+    rng = np.random.default_rng(78)
+    taps = rng.standard_normal((12, 31)).astype(np.complex64)
+    counts = np.full(12, 31, dtype=np.int64)
+    bank = TimeDomainFilterBank(taps, counts, engine="corr")
+    series = rng.standard_normal(1 << 21).astype(np.float32)
+    _, free_before = _heap()
+    bank.keep_series(series)
+    bank.correlate_series(series, templates=[0])
+    assert bank.kept_series_bytes > 8 * MiB
+    pin = np.ones(4096)
+    bank.release_series()
+    _, free_after = _heap()
+    assert free_after - free_before < 2 * MiB, (free_after - free_before) / MiB
+    del pin, bank

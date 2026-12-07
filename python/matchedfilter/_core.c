@@ -1451,7 +1451,6 @@ typedef struct {
   PyObject_HEAD
   void *p;
   Py_ssize_t len;
-  Py_ssize_t exports;
 } BlockObject;
 static void Block_dealloc(BlockObject *self){
   ap_free(self->p);
@@ -1470,13 +1469,9 @@ static int Block_init(BlockObject *self,PyObject *args,PyObject *kw){
 static int Block_getbuffer(BlockObject *self,Py_buffer *view,int flags){
   if(!self->p){ PyErr_SetString(PyExc_BufferError,"Block: not initialised"); return -1; }
   if(PyBuffer_FillInfo(view,(PyObject*)self,self->p,self->len,0,flags)<0) return -1;
-  self->exports++;
   return 0;
 }
-static void Block_releasebuffer(BlockObject *self,Py_buffer *view){
-  (void)view; self->exports--;
-}
-static PyBufferProcs Block_as_buffer={(getbufferproc)Block_getbuffer,(releasebufferproc)Block_releasebuffer};
+static PyBufferProcs Block_as_buffer={(getbufferproc)Block_getbuffer,NULL};
 static PyObject *Block_get_nbytes(BlockObject *self,void *closure){
   (void)closure; return PyLong_FromSize_t(ap_block_bytes(self->p));
 }

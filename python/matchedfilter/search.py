@@ -195,14 +195,19 @@ class BlockInput:
         ``root_scale(root, block)`` gives the root output's scale for a block.
     tags : sequence, optional
         Opaque per-block objects handed back to hooks.
+    psds : sequence, optional
+        Per-block real power spectral densities by which ``spectra`` are divided over
+        ``root.band`` when computing root outputs (allowing callers to supply raw strain
+        spectra without keeping overwhitened copies). ``None`` (or ``None`` entries) use
+        ``spectra`` directly.
 
     Raises
     ------
     ValueError
-        If ``valid`` or ``tags`` does not give one entry per block.
+        If ``valid``, ``tags``, or ``psds`` does not give one entry per block.
     """
 
-    def __init__(self, spectra, valid, root_scale, tags=None):
+    def __init__(self, spectra, valid, root_scale, tags=None, psds=None):
         self.spectra = list(spectra)
         self.valid = [(int(a), int(b)) for a, b in valid]
         if len(self.valid) != len(self.spectra):
@@ -210,6 +215,9 @@ class BlockInput:
         self.tags = list(tags) if tags is not None else [None] * len(self.spectra)
         if len(self.tags) != len(self.spectra):
             raise ValueError("one tag per block")
+        self.psds = list(psds) if psds is not None else [None] * len(self.spectra)
+        if len(self.psds) != len(self.spectra):
+            raise ValueError("one psd per block")
         self.root_scale = root_scale
 
 
@@ -906,6 +914,7 @@ class HierarchicalSearch:
         self._chunk_plans = OrderedDict()   # a CPU chunk's key -> its _ChunkPlan
         self._chunk_roots = {}              # root -> whether its chunks run as one table
         self._root_outs = {}             # (root, channel, n, parity) -> output buffer
+        self._root_psd_buf = None        # reusable host scratch for BlockInput(..., psds=...)
         self._root_pos = {}              # channel -> its position (a GPU search's root buffers)
         self._root_placed = {}           # chunk -> where the current root's output was computed
         self._root_pooled = {}           # _root_outs keys taken from the device's pool -> pool
@@ -1239,6 +1248,7 @@ class HierarchicalSearch:
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
             self._running = False
+            self._root_psd_buf = None
             try:
                 self._give_root_outputs()
             finally:
@@ -1348,12 +1358,15 @@ class HierarchicalSearch:
         self._batches(root, length, below=())
         inner, direct = self._kids[id(root)]
         units = [[lf] for lf in direct]
+        unit_row = [None] * len(direct)
         if inner:
             batch = self._inner[id(root)]
             by_row = {}
             for pos in sorted(range(len(inner)), key=lambda p: batch.row_of[p]):
                 by_row.setdefault(batch.row_of[pos][0], []).append(inner[pos])
-            units.extend(by_row[row] for row in sorted(by_row))
+            for row in sorted(by_row):
+                units.append(by_row[row])
+                unit_row.append(row)
         unit_leaves = [[lf for child in unit
                         for lf in ([child] if isinstance(child, Leaf) else self._leaves_below(child))]
                        for unit in units]
@@ -1478,11 +1491,10 @@ class HierarchicalSearch:
                         self._finish_leaves(step, self._search_chunk(step))
                         step = held = None
                         if not trimmed:
-                            # The block's banks and its rows' slots are made: what is still
-                            # kept idle (the build's temporaries, what earlier blocks left
-                            # unused) would only be held through the block's chunks.
+                            # The block's banks and its rows' slots are made: return any
+                            # unused kept mappings and keep reuse off during the remaining
+                            # chunks so per-chunk hook allocations are not pinned idle.
                             _core.map_keep(0)
-                            _core.map_keep(int(self.memory_budget))
                             trimmed = True
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
@@ -1511,7 +1523,16 @@ class HierarchicalSearch:
                     for state in root_batch._chan.values():
                         tally.array(state["slots"])
                     slots = tally.total
+                    # Re-enable mapping reuse before releasing the block's slots, any
+                    # middle groups no later block needs, and leaf banks so the next
+                    # block reuses their pages.
+                    _core.map_keep(int(self.memory_budget))
                     root_batch._chan.clear()
+                    later_rows = [unit_row[u] for u in range(stop, len(units))
+                                  if unit_row[u] is not None]
+                    root_batch.bank.release_series(keep_templates=later_rows)
+                else:
+                    _core.map_keep(int(self.memory_budget))
                 # The bound (memory_budget): the budget, or a block of one unit above it as
                 # admitted (the floor); plus what the last unit's build exceeded its prediction
                 # by (times its kind's g), each kind's growth beyond its g, the correlation
@@ -1692,6 +1713,25 @@ class HierarchicalSearch:
         for pos in members:
             self._walk(batch.children[pos], step, defer)
 
+    def _overwhiten_band(self, raw, psd, k0, k1, reuse):
+        """Divide ``raw`` by ``psd`` over ``[k0, k1)`` into a mapped complex64 buffer."""
+        s = np.asarray(raw, dtype=np.complex64)
+        p = np.asarray(psd, dtype=np.float32)
+        nbins = len(s)
+        lo = min(max(int(k0), 0), nbins)
+        hi = min(max(int(k1), lo), nbins)
+        if len(p) < hi:
+            raise ValueError("psd shorter than root band")
+        if reuse:
+            buf = self._root_psd_buf
+            if buf is None or len(buf) != nbins:
+                buf = self._root_psd_buf = _mapped_zeros((nbins,), dtype=np.complex64)
+            buf[lo:hi] = 0
+        else:
+            buf = _mapped_zeros((nbins,), dtype=np.complex64)
+        np.divide(s[lo:hi], p[lo:hi], out=buf[lo:hi], where=p[lo:hi] != 0)
+        return buf
+
     def _roots(self, root, inputs, k, active):
         """Root's output for chunk k in every active channel: (held, support). Computed on
         the device or the host as _root_place says (the same buffers either way); a device
@@ -1699,16 +1739,21 @@ class HierarchicalSearch:
         held = {c: {} for c in active}
         support = {c: {} for c in active}
         t0 = time.perf_counter()
-        specs = [inputs[c].spectra[k] for c in active]
-        lengths = {2 * (len(spec) - 1) for spec in specs}
-        outs = [self._root_output(root, c, 2 * (len(spec) - 1), k)
-                for c, spec in zip(active, specs)]
+        lengths = {2 * (len(inputs[c].spectra[k]) - 1) for c in active}
+        outs = [self._root_output(root, c, 2 * (len(inputs[c].spectra[k]) - 1), k)
+                for c in active]
         scales = [float(inputs[c].root_scale(root, k)) for c in active]
         k0, k1 = root.band
-        place = self._root_place(root, lengths.pop(), k) if len(lengths) == 1 else "host"
+        place = self._root_place(root, next(iter(lengths)), k) if len(lengths) == 1 else "host"
+        specs = None
         if place == "device":
             n = len(outs[0])
             dev = self._device_root(root)
+            specs = [
+                inputs[c].spectra[k] if inputs[c].psds[k] is None
+                else self._overwhiten_band(inputs[c].spectra[k], inputs[c].psds[k], k0, k1, False)
+                for c in active
+            ]
             try:
                 if (id(root), n) not in self._root_tmpl:
                     dev.set_template(n, root.spectrum)
@@ -1717,7 +1762,13 @@ class HierarchicalSearch:
             except UnsupportedSize:        # an input the device cannot hold: on the host
                 place = "host"
         if place == "host":
-            for spec, out, scale in zip(specs, outs, scales):
+            for idx, (c, out, scale) in enumerate(zip(active, outs, scales)):
+                if specs is not None:
+                    spec = specs[idx]
+                else:
+                    raw = inputs[c].spectra[k]
+                    psd = inputs[c].psds[k]
+                    spec = raw if psd is None else self._overwhiten_band(raw, psd, k0, k1, True)
                 self._root_plan(len(out)).real(np.ascontiguousarray(spec, dtype=np.complex64),
                                                root.spectrum, k0, k1, scale, out)
         self._root_placed[k] = place

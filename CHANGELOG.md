@@ -4,6 +4,16 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ## Unreleased
 
+### Added
+
+- `BlockInput(..., psds=...)`: optional per-block real power spectral densities by which
+  the search divides each block's spectrum over `root.band` when computing root outputs,
+  so callers do not keep or mutate an overwhitened copy of every input spectrum.
+- `TimeDomainFilterBank.release_series(keep_templates=...)` releases kept spectra from
+  finished groups only. Under `memory_budget`, `HierarchicalSearch` now drops each middle
+  FFT-group's kept root spectra once its rows have finished rather than holding every
+  group's kept spectra for the whole root run.
+
 ### Changed
 
 - What a search frees goes back to the system. The compiled plans' blocks of 128 KiB or
