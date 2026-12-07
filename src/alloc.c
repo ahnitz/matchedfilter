@@ -5,6 +5,13 @@
  * tell such a block from one the C library's allocator holds. The table is an open-addressed
  * hash with linear probing, deleted from by shifting back (no tombstones), under one mutex:
  * a lookup is a few loads, against an mmap or munmap system call per large block.
+ *
+ * While a caller asks for it (ap_map_keep), freed mappings are kept idle, up to a limit of
+ * bytes, and a block is taken from the smallest idle mapping that holds it (its tail beyond
+ * the block unmapped): a search under a memory budget keeps what one block's leaf banks
+ * held for the next block's, whose pages are then written without being faulted in and
+ * zeroed again, and gives them all back when its run ends. Without a keep, a freed mapping
+ * is unmapped at once.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -100,30 +107,113 @@ void *ap_scratch64_raw(size_t bytes) {
   return heap_alloc64(round64(bytes));
 }
 
-void *ap_alloc64_raw(size_t bytes) {
-  bytes = round64(bytes);
 #if AP_HAVE_MAP
+/* Freed mappings kept for reuse (ap_map_keep): sorted by length, each a whole mapping. */
+typedef struct { uintptr_t addr; size_t len; } idle_map;
+static idle_map *idle_tab = NULL;
+static size_t idle_n = 0, idle_cap = 0, idle_bytes = 0, idle_limit = 0;
+
+/* The first idle mapping of at least len bytes (idle_n when none); the lock is held. */
+static size_t idle_lower(size_t len) {
+  size_t a = 0, b = idle_n;
+  while (a < b) {
+    size_t m = (a + b) / 2;
+    if (idle_tab[m].len < len) a = m + 1; else b = m;
+  }
+  return a;
+}
+
+static idle_map idle_take(size_t i) {
+  idle_map e = idle_tab[i];
+  memmove(idle_tab + i, idle_tab + i + 1, (idle_n - i - 1) * sizeof(idle_map));
+  idle_n--; idle_bytes -= e.len;
+  return e;
+}
+
+/* Keep (addr, len) idle; the lock is held. 0, or -1 when there is no room to. */
+static int idle_put(uintptr_t addr, size_t len) {
+  if (idle_bytes + len > idle_limit) return -1;
+  if (idle_n == idle_cap) {
+    size_t cap = idle_cap ? 2 * idle_cap : 256;
+    idle_map *t = (idle_map *)realloc(idle_tab, cap * sizeof(idle_map));
+    if (!t) return -1;
+    idle_tab = t; idle_cap = cap;
+  }
+  size_t i = idle_lower(len);
+  memmove(idle_tab + i + 1, idle_tab + i, (idle_n - i) * sizeof(idle_map));
+  idle_tab[i].addr = addr; idle_tab[i].len = len;
+  idle_n++; idle_bytes += len;
+  return 0;
+}
+
+/* A mapping of len bytes (page multiple), *reused set when it held other data. */
+static void *map_get(size_t len, int *reused) {
+  uintptr_t got = 0, tail = 0;
+  size_t tail_len = 0;
+  idle_map drop[64];
+  int ndrop = 0;
+  pthread_mutex_lock(&map_lock);
+  size_t i = idle_lower(len);
+  if (i < idle_n) {
+    /* the smallest idle mapping that holds len: its head, its tail unmapped */
+    idle_map e = idle_take(i);
+    got = e.addr;
+    if (e.len > len) { tail = e.addr + len; tail_len = e.len - len; }
+  } else {
+    /* none holds len: unmap as many idle bytes as the new mapping takes, smallest first,
+       so that what is mapped, live and idle, does not grow while any is idle */
+    size_t freed = 0;
+    while (idle_n && freed < len && ndrop < 64) {
+      drop[ndrop] = idle_take(0);
+      freed += drop[ndrop++].len;
+    }
+  }
+  pthread_mutex_unlock(&map_lock);
+  for (int k = 0; k < ndrop; k++) munmap((void *)drop[k].addr, drop[k].len);
+  if (tail_len) munmap((void *)tail, tail_len);
+  *reused = got != 0;
+  if (got) return (void *)got;
+  void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : p;
+}
+
+/* A block of bytes (a multiple of 64): a mapping from AP_MAP_MIN, else the heap's. */
+static void *alloc_block(size_t bytes, int *reused) {
+  *reused = 0;
   if (bytes >= AP_MAP_MIN) {
     const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     const size_t len = (bytes + page - 1) / page * page;
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p != MAP_FAILED) {
+    void *p = map_get(len, reused);
+    if (p) {
       pthread_mutex_lock(&map_lock);
       int rc = map_insert((uintptr_t)p, len);
       pthread_mutex_unlock(&map_lock);
       if (rc == 0) return p;
       munmap(p, len);
+      *reused = 0;
     }
     /* no mapping (or no room to record one): the C library's allocator */
   }
-#endif
   return heap_alloc64(bytes);
+}
+#else
+static void *alloc_block(size_t bytes, int *reused) {
+  *reused = 0;
+  return heap_alloc64(bytes);
+}
+#endif
+
+void *ap_alloc64_raw(size_t bytes) {
+  int reused;
+  return alloc_block(round64(bytes), &reused);
 }
 
 void *ap_zalloc64_raw(size_t bytes) {
-  void *p = ap_alloc64_raw(bytes);
-  if (p && ap_mapped_bytes(p) == 0) memset(p, 0, bytes ? bytes : 1);
-  return p;   /* a fresh mapping reads as zero */
+  int reused;
+  void *p = alloc_block(round64(bytes), &reused);
+  /* a fresh mapping reads as zero; a reused one or the heap's does not */
+  if (p && (reused || ap_mapped_bytes(p) == 0)) memset(p, 0, bytes ? bytes : 1);
+  return p;
 }
 
 size_t ap_mapped_bytes(const void *p) {
@@ -145,25 +235,51 @@ void ap_free(void *p) {
 #if AP_HAVE_MAP
   pthread_mutex_lock(&map_lock);
   size_t j = map_find((uintptr_t)p), len = 0;
+  int kept = 0;
   if (j != (size_t)-1) {
     len = map_tab[j].bytes;
     map_remove(j);
+    kept = idle_put((uintptr_t)p, len) == 0;
   }
   pthread_mutex_unlock(&map_lock);
   if (len) {
-    munmap(p, len);
+    if (!kept) munmap(p, len);
     return;
   }
 #endif
   free(p);
 }
 
-void ap_map_stats(size_t *count, size_t *bytes) {
+size_t ap_map_keep(size_t limit) {
+#if AP_HAVE_MAP
+  idle_map drop[64];
+  pthread_mutex_lock(&map_lock);
+  const size_t prev = idle_limit;
+  idle_limit = limit;
+  for (;;) {
+    /* unmap idle mappings, largest first, until they fit the new limit */
+    int ndrop = 0;
+    while (idle_bytes > idle_limit && ndrop < 64) drop[ndrop++] = idle_take(idle_n - 1);
+    if (!ndrop) break;
+    pthread_mutex_unlock(&map_lock);
+    for (int k = 0; k < ndrop; k++) munmap((void *)drop[k].addr, drop[k].len);
+    pthread_mutex_lock(&map_lock);
+  }
+  if (!idle_n && !idle_limit) { free(idle_tab); idle_tab = NULL; idle_cap = 0; }
+  pthread_mutex_unlock(&map_lock);
+  return prev;
+#else
+  (void)limit;
+  return 0;
+#endif
+}
+
+void ap_map_stats(size_t *count, size_t *bytes, size_t *idle_count, size_t *idle) {
 #if AP_HAVE_MAP
   pthread_mutex_lock(&map_lock);
-  *count = map_live; *bytes = map_bytes;
+  *count = map_live; *bytes = map_bytes; *idle_count = idle_n; *idle = idle_bytes;
   pthread_mutex_unlock(&map_lock);
 #else
-  *count = 0; *bytes = 0;
+  *count = 0; *bytes = 0; *idle_count = 0; *idle = 0;
 #endif
 }

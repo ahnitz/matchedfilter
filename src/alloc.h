@@ -48,8 +48,11 @@ void *ap_zalloc64_raw(size_t bytes);
 void ap_free(void *p);
 /* The bytes of p's mapping when ap_alloc64_raw mapped it, else 0. */
 size_t ap_mapped_bytes(const void *p);
-/* The mappings live and their bytes. */
-void ap_map_stats(size_t *count, size_t *bytes);
+/* Keep freed mappings for reuse, up to limit bytes of them (0: none, unmapping those kept);
+   returns the limit before. */
+size_t ap_map_keep(size_t limit);
+/* The mappings live and their bytes, and the freed ones kept and theirs. */
+void ap_map_stats(size_t *count, size_t *bytes, size_t *idle_count, size_t *idle);
 #ifdef __cplusplus
 }
 #endif

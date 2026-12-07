@@ -824,7 +824,10 @@ class HierarchicalSearch:
         covers x 8n bytes, about 8 N n / (n - taps + 1) bytes, two to four times the root
         output for each group), the search's read-only copies of the roots' profiles (one per
         root and profile: a fine-grid reference, about 4 MB each in production), nor the
-        caller's own data. The results are those without a budget, bit for bit, when
+        caller's own data. Between blocks the compiled plans' freed large blocks (each a
+        mapping of its own) are kept for the next block's banks, up to the budget's bytes of
+        them (``_core.map_keep``; ``_core.map_stats()`` counts them), and given back to the
+        system when the root's run ends. The results are those without a budget, bit for bit, when
         every call runs the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the
         key's trial already settled), for ``windows`` and hooks whose answers do not depend
         on the order in which hooks have run. While a trial is open, the budgeted run may
@@ -1373,6 +1376,10 @@ class HierarchicalSearch:
         # counts the later blocks' leaves, and what it settles holds for them (RunTrials).
         self._trial_run = _banktrial.RunTrials()
         start = 0
+        # The compiled plans' freed blocks are kept for the next block's (_core.map_keep), up
+        # to the budget's bytes of them: its banks' buffers then take pages already faulted
+        # in rather than new mappings, all given back when the run ends.
+        keep_before = _core.map_keep(int(self.memory_budget))
         try:
             while start < len(units):
                 # The block: its units built one at a time. After each build the block's bytes
@@ -1548,6 +1555,7 @@ class HierarchicalSearch:
             self._chunk_plans.clear()
             self._block_nodes = set()
             self._trial_run = None
+            _core.map_keep(keep_before)
 
     def _inner_nodes(self, node):
         """node (an Inner) and every inner node below it."""

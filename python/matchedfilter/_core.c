@@ -4387,9 +4387,17 @@ static PyObject *M_backend(PyObject *self,PyObject *args){
 }
 static PyObject *M_map_stats(PyObject *self,PyObject *args){
   (void)self;(void)args;
-  size_t count=0,bytes=0;
-  ap_map_stats(&count,&bytes);
-  return Py_BuildValue("(nn)",(Py_ssize_t)count,(Py_ssize_t)bytes);
+  size_t count=0,bytes=0,idle_count=0,idle=0;
+  ap_map_stats(&count,&bytes,&idle_count,&idle);
+  return Py_BuildValue("(nnnn)",(Py_ssize_t)count,(Py_ssize_t)bytes,(Py_ssize_t)idle_count,
+                       (Py_ssize_t)idle);
+}
+static PyObject *M_map_keep(PyObject *self,PyObject *args){
+  (void)self;
+  Py_ssize_t limit;
+  if(!PyArg_ParseTuple(args,"n",&limit)) return NULL;
+  if(limit<0){ PyErr_SetString(PyExc_ValueError,"map_keep: limit must be >= 0"); return NULL; }
+  return PyLong_FromSsize_t((Py_ssize_t)ap_map_keep((size_t)limit));
 }
 static PyObject *M_targets(PyObject *self,PyObject *args){
   (void)self;(void)args;
@@ -5560,7 +5568,8 @@ static PyObject *M_tier0_units(PyObject *self,PyObject *args){
 
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
-  {"map_stats",M_map_stats,METH_NOARGS,"map_stats() -> (count, bytes): the library's large blocks live, each a mapping of its own (alloc.h), and their bytes"},
+  {"map_stats",M_map_stats,METH_NOARGS,"map_stats() -> (count, bytes, idle count, idle bytes): the library's large blocks live, each a mapping of its own (alloc.h), and their bytes; and the freed ones kept for reuse (map_keep) and theirs"},
+  {"map_keep",M_map_keep,METH_VARARGS,"map_keep(limit) -> the limit before: keep freed mappings for reuse, up to limit bytes of them (0: none; those kept beyond the limit are unmapped)"},
   {"chain_candidates",M_chain_candidates,METH_VARARGS,"chain_candidates(S, Nc, low, lowv, last_order, last_val, splits, K, Nn, prune, useless, dsets) -> [(earlier thresholds, earlier reach, lasts)]: gatechain._chain_candidates's search"},
   {"simulate",M_simulate,METH_VARARGS,"simulate(scale, seed, row0, nrows, kmax, bands, bscale, fscale, tab, t, fi, spos, sval, soff, npos, nval, noff, keep_at=0) -> (signal counts, noise counts, rows done): the gate model's simulation, per statistic the running maximum's records of the noise alone and outward from a signal, to the first row whose records do not fit"},
   {"tier0_pair_scores",M_tier0_pair_scores,METH_VARARGS,"tier0_pair_scores(Ur, Ui, Sr, Si, v_c, floor, out_rho2, out_s): single-core shifted pair coherence over a chunk, exact where it reaches floor"},
