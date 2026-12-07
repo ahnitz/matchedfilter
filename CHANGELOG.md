@@ -2,6 +2,22 @@
 
 Alpha releases may change the API. Pin a version for reproducible work.
 
+## Unreleased
+
+### Changed
+
+- What a search frees goes back to the system. The compiled plans' blocks of 128 KiB or
+  more, and a search's root outputs, row slots and lane buffers (`_core.Block`), are
+  anonymous mappings of their own, unmapped when freed. From glibc's heap they were kept:
+  glibc raises its mapping threshold to the size of any mapped block freed (up to 32 MiB),
+  after which each leaf bank a budgeted search released, and each top template's per-run
+  buffers, stayed resident as free heap, fragmented among the caller's allocations (a
+  PyCBC job on a 1.8M-filter bank with `--memory-budget 1` kept 2.3 GiB so at its peak).
+  Under a memory budget a root's run keeps the freed mappings, up to the budget's bytes,
+  for its next blocks (`_core.map_keep`), and unmaps them when it ends. A function's own
+  scratch stays on the heap (`ap_scratch64`). A plan's `nbytes` counts its mappings at their
+  mapped size; `_core.map_stats()` gives the mappings live and kept, and their bytes.
+
 ## 0.1.0a11
 
 ### Added

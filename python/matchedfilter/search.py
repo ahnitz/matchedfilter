@@ -825,9 +825,10 @@ class HierarchicalSearch:
         output for each group), the search's read-only copies of the roots' profiles (one per
         root and profile: a fine-grid reference, about 4 MB each in production), nor the
         caller's own data. Between blocks the compiled plans' freed large blocks (each a
-        mapping of its own) are kept for the next block's banks, up to the budget's bytes of
-        them (``_core.map_keep``; ``_core.map_stats()`` counts them), and given back to the
-        system when the root's run ends. The results are those without a budget, bit for bit, when
+        mapping of its own) are kept for the next block's banks and row slots, up to the
+        budget's bytes of them (``_core.map_keep``; ``_core.map_stats()`` counts them); what
+        the next block's first chunk has not taken is given back to the system then, and
+        all of it when the root's run ends. The results are those without a budget, bit for bit, when
         every call runs the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the
         key's trial already settled), for ``windows`` and hooks whose answers do not depend
         on the order in which hooks have run. While a trial is open, the budgeted run may
@@ -1377,8 +1378,9 @@ class HierarchicalSearch:
         self._trial_run = _banktrial.RunTrials()
         start = 0
         # The compiled plans' freed blocks are kept for the next block's (_core.map_keep), up
-        # to the budget's bytes of them: its banks' buffers then take pages already faulted
-        # in rather than new mappings, all given back when the run ends.
+        # to the budget's bytes of them: its banks' buffers and row slots then take pages
+        # already faulted in rather than new mappings. What is left after a block's first
+        # chunk is given back, and all of it when the run ends.
         keep_before = _core.map_keep(int(self.memory_budget))
         try:
             while start < len(units):
@@ -1436,6 +1438,7 @@ class HierarchicalSearch:
                 self._block_nodes = {id(node) for c in block if isinstance(c, Inner)
                                      for node in self._inner_nodes(c)}
                 last = stop == len(units)
+                trimmed = False
                 for k in range(nchunks):
                     if k not in chunks:
                         active = [c for c in channels if k < len(inputs[c].spectra)]
@@ -1474,6 +1477,13 @@ class HierarchicalSearch:
                                      [], [], {})
                         self._finish_leaves(step, self._search_chunk(step))
                         step = held = None
+                        if not trimmed:
+                            # The block's banks and its rows' slots are made: what is still
+                            # kept idle (the build's temporaries, what earlier blocks left
+                            # unused) would only be held through the block's chunks.
+                            _core.map_keep(0)
+                            _core.map_keep(int(self.memory_budget))
+                            trimmed = True
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
                 self._trial_run.end_block()
