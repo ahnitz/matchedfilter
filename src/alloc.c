@@ -7,8 +7,8 @@
  * a lookup is a few loads, against an mmap or munmap system call per large block.
  *
  * While a caller asks for it (ap_map_keep), freed mappings are kept idle, up to a limit of
- * bytes, and a block is taken from the smallest idle mapping that holds it (its tail beyond
- * the block unmapped): a search under a memory budget keeps what one block's leaf banks
+ * bytes, and a block is taken from the smallest idle mapping that holds it (the rest of it
+ * kept idle as a mapping of its own): a search under a memory budget keeps what one block's leaf banks
  * held for the next block's, whose pages are then written without being faulted in and
  * zeroed again, and gives them all back when its run ends. Without a keep, a freed mapping
  * is unmapped at once.
@@ -155,10 +155,20 @@ static void *map_get(size_t len, int *reused) {
   pthread_mutex_lock(&map_lock);
   size_t i = idle_lower(len);
   if (i < idle_n) {
-    /* the smallest idle mapping that holds len: its head, its tail unmapped */
+    /* the smallest idle mapping that holds len: its head; its tail stays idle (its pages
+       are faulted in already), or is unmapped when too short for a block of its own */
     idle_map e = idle_take(i);
     got = e.addr;
-    if (e.len > len) { tail = e.addr + len; tail_len = e.len - len; }
+    if (e.len > len) {
+      tail = e.addr + len; tail_len = e.len - len;
+      if (tail_len >= AP_MAP_MIN && idle_n < idle_cap) {
+        size_t j = idle_lower(tail_len);
+        memmove(idle_tab + j + 1, idle_tab + j, (idle_n - j) * sizeof(idle_map));
+        idle_tab[j].addr = tail; idle_tab[j].len = tail_len;
+        idle_n++; idle_bytes += tail_len;
+        tail_len = 0;
+      }
+    }
   } else {
     /* none holds len: unmap as many idle bytes as the new mapping takes, smallest first,
        so that what is mapped, live and idle, does not grow while any is idle */

@@ -1442,6 +1442,57 @@ static PyTypeObject SpectrumStoreType={
   .tp_doc="a template group's store of template spectra: SpectrumStore(slots, n)",
 };
 
+/* Block(nbytes): nbytes of zeroed memory from the library's allocator (ap_zalloc64: from
+   AP_MAP_MIN a mapping of its own, or a freed one kept for reuse under map_keep), exposed
+   as a writable buffer and given back with ap_free when the object dies. For a search's
+   large per-run buffers (time_domain._mapped_zeros), so that they are reused across a
+   budgeted run's blocks as the plans' blocks are. nbytes: the allocator's bytes for it. */
+typedef struct {
+  PyObject_HEAD
+  void *p;
+  Py_ssize_t len;
+  Py_ssize_t exports;
+} BlockObject;
+static void Block_dealloc(BlockObject *self){
+  ap_free(self->p);
+  Py_TYPE(self)->tp_free((PyObject*)self);
+}
+static int Block_init(BlockObject *self,PyObject *args,PyObject *kw){
+  (void)kw; Py_ssize_t n;
+  if(!PyArg_ParseTuple(args,"n",&n)) return -1;
+  if(self->p){ PyErr_SetString(PyExc_RuntimeError,"Block: already initialised"); return -1; }
+  if(n<1){ PyErr_SetString(PyExc_ValueError,"Block: nbytes must be positive"); return -1; }
+  self->p=ap_zalloc64((size_t)n);
+  if(!self->p){ PyErr_NoMemory(); return -1; }
+  self->len=n;
+  return 0;
+}
+static int Block_getbuffer(BlockObject *self,Py_buffer *view,int flags){
+  if(!self->p){ PyErr_SetString(PyExc_BufferError,"Block: not initialised"); return -1; }
+  if(PyBuffer_FillInfo(view,(PyObject*)self,self->p,self->len,0,flags)<0) return -1;
+  self->exports++;
+  return 0;
+}
+static void Block_releasebuffer(BlockObject *self,Py_buffer *view){
+  (void)view; self->exports--;
+}
+static PyBufferProcs Block_as_buffer={(getbufferproc)Block_getbuffer,(releasebufferproc)Block_releasebuffer};
+static PyObject *Block_get_nbytes(BlockObject *self,void *closure){
+  (void)closure; return PyLong_FromSize_t(ap_block_bytes(self->p));
+}
+static PyGetSetDef Block_getset[]={
+  {"nbytes",(getter)Block_get_nbytes,NULL,"the allocator's bytes for the block (a mapping's, page rounded)",NULL},
+  {NULL,NULL,NULL,NULL,NULL}
+};
+static PyTypeObject BlockType={
+  PyVarObject_HEAD_INIT(NULL,0)
+  .tp_name="matchedfilter._core.Block", .tp_basicsize=sizeof(BlockObject),
+  .tp_flags=Py_TPFLAGS_DEFAULT, .tp_new=PyType_GenericNew,
+  .tp_init=(initproc)Block_init, .tp_dealloc=(destructor)Block_dealloc,
+  .tp_as_buffer=&Block_as_buffer, .tp_getset=Block_getset,
+  .tp_doc="Block(nbytes): zeroed memory from the library's allocator, as a writable buffer",
+};
+
 /* A single-template step: a template group's templates as the follow-up kernel filters them.
    A template whose row of spectrum_rows is not negative has its spectrum given (spectra);
    the others are made from their taps when a run needs them, into a slot of the group's
@@ -5627,6 +5678,7 @@ PyMODINIT_FUNC PyInit__core(void){
   if(PyType_Ready(&RootType)<0) return NULL;
   if(PyType_Ready(&HMFTableType)<0) return NULL;
   if(PyType_Ready(&SpectrumStoreType)<0) return NULL;
+  if(PyType_Ready(&BlockType)<0) return NULL;
   PyObject *m=PyModule_Create(&mod);
   if(!m) return NULL;
   Py_INCREF(&MFType);   PyModule_AddObject(m,"MF",(PyObject*)&MFType);
@@ -5634,5 +5686,6 @@ PyMODINIT_FUNC PyInit__core(void){
   Py_INCREF(&RootType); PyModule_AddObject(m,"Root",(PyObject*)&RootType);
   Py_INCREF(&HMFTableType); PyModule_AddObject(m,"HMFTable",(PyObject*)&HMFTableType);
   Py_INCREF(&SpectrumStoreType); PyModule_AddObject(m,"SpectrumStore",(PyObject*)&SpectrumStoreType);
+  Py_INCREF(&BlockType); PyModule_AddObject(m,"Block",(PyObject*)&BlockType);
   return m;
 }

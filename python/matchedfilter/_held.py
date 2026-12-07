@@ -43,6 +43,9 @@ class Tally:
         if owner is base:
             self.total += base.nbytes
             return
+        if isinstance(owner, _core.Block):              # the allocator's bytes for it
+            self.total += owner.nbytes
+            return
         try:
             self.total += memoryview(owner).nbytes     # an array over another object's buffer
         except (TypeError, ValueError):                 # not a buffer, or a closed one
