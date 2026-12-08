@@ -899,7 +899,16 @@ class HierarchicalFilter(MatchedFilter):
             prev_live = self._live_templates
             self._live_templates = t
             try:
-                plan.set_template_batch(0, t)
+                skip_tier0 = bool(
+                    isinstance(plan, _core.HMF)
+                    and self._chain is not None
+                    and len(self._chain) >= 2
+                    and self._tier0_clusters.get(int(self._chain[0])) is not None
+                )
+                if skip_tier0:
+                    plan.set_template_batch(0, t, True)
+                else:
+                    plan.set_template_batch(0, t)
                 self._sync_tier0_clusters(plan)
             finally:
                 self._live_templates = prev_live
@@ -924,7 +933,16 @@ class HierarchicalFilter(MatchedFilter):
         if templates is None:
             self._load_held_templates(plan)
         else:
-            plan.set_template_batch(0, templates)
+            skip_tier0 = bool(
+                isinstance(plan, _core.HMF)
+                and self._chain is not None
+                and len(self._chain) >= 2
+                and self._tier0_clusters.get(int(self._chain[0])) is not None
+            )
+            if skip_tier0:
+                plan.set_template_batch(0, templates, True)
+            else:
+                plan.set_template_batch(0, templates)
             self._sync_tier0_clusters(plan)
         self._replay_data(plan)
 

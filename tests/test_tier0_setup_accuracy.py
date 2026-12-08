@@ -845,6 +845,18 @@ def test_multiprofile_hermitian_toggle_accuracy(monkeypatch):
         )
 
 
+def _spec_from_taps(taps_arr, counts_arr, n):
+    """Build length-``n`` FFT template spectra centered at lag 0 from FIR ``taps_arr``."""
+    nt_arr = taps_arr.shape[0]
+    out = np.zeros((nt_arr, n), dtype=np.complex64)
+    for i in range(nt_arr):
+        c = int(counts_arr[i])
+        buf = np.zeros(n, dtype=taps_arr.dtype)
+        buf[:c] = taps_arr[i, :c]
+        out[i] = np.fft.fft(np.roll(buf, -(c // 2))).astype(np.complex64)
+    return out
+
+
 @pytest.mark.parametrize("pinned", [None, (256, 1024)])
 def test_set_taps_grow_complex_and_non_owner_accuracy(monkeypatch, pinned):
     """Replacing real short taps with longer complex taps updates non-owner and pinned plans accurately."""
@@ -854,24 +866,15 @@ def test_set_taps_grow_complex_and_non_owner_accuracy(monkeypatch, pinned):
     rng = np.random.default_rng(4505)
     power = np.ones(n, dtype=np.float32)
 
-    def _spec_from_taps(taps_arr, counts_arr):
-        out = np.zeros((nt, n), dtype=np.complex64)
-        for i in range(nt):
-            c = int(counts_arr[i])
-            buf = np.zeros(n, dtype=taps_arr.dtype)
-            buf[:c] = taps_arr[i, :c]
-            out[i] = np.fft.fft(np.roll(buf, -(c // 2))).astype(np.complex64)
-        return out
-
     counts_r = np.full(nt, 64, dtype=np.int64)
     taps_r = rng.standard_normal((nt, 64)).astype(np.float32)
     taps_r /= np.linalg.norm(taps_r, axis=1, keepdims=True)
-    spec_r = _spec_from_taps(taps_r, counts_r)
+    spec_r = _spec_from_taps(taps_r, counts_r, n)
 
     counts_c = np.full(nt, 128, dtype=np.int64)
     taps_c = (rng.standard_normal((nt, 128)) + 1j * rng.standard_normal((nt, 128))).astype(np.complex64)
     taps_c /= np.linalg.norm(taps_c, axis=1, keepdims=True)
-    spec_c = _spec_from_taps(taps_c, counts_c)
+    spec_c = _spec_from_taps(taps_c, counts_c, n)
 
     hf = mf.HierarchicalFilter(n, ndata=4, ntemplates=nt, snr=6.0, fd=1e-3,
                                valid=(256, n - 256), chain=pinned, device="cpu")
@@ -888,7 +891,7 @@ def test_set_taps_grow_complex_and_non_owner_accuracy(monkeypatch, pinned):
     # Test same-counts replacement on non-owner as well.
     taps_c2 = (rng.standard_normal((nt, 128)) + 1j * rng.standard_normal((nt, 128))).astype(np.complex64)
     taps_c2 /= np.linalg.norm(taps_c2, axis=1, keepdims=True)
-    spec_c2 = _spec_from_taps(taps_c2, counts_c)
+    spec_c2 = _spec_from_taps(taps_c2, counts_c, n)
     hf.set_templates(spec_c2)
     hf.set_taps(taps_c2, counts_c)
 
@@ -970,4 +973,394 @@ def test_time_domain_set_reference_uses_cached_direct_pair_prices(monkeypatch, c
         assert got.snr.size > 0 and want.snr.size > 0
         np.testing.assert_array_equal(got.sample_indices, want.sample_indices)
         np.testing.assert_allclose(got.snr, want.snr, rtol=2e-3, atol=2e-3)
+
+
+def _run_hmf_slice(plan, n, binsize, threshold, nd=4, t0=0, nt=32, start=0, end=None):
+    """Execute ``_core.HMF.run`` and return ``(index, value, counts, total)``."""
+    end = n if end is None else end
+    nb = plan.nbins(binsize, start, end)
+    size = nd * nt * nb
+    idx = np.zeros(size, dtype=np.int64)
+    val = np.zeros(size, dtype=np.complex64)
+    mag = np.zeros(size, dtype=np.float32)
+    cnt = np.zeros(nd * nt, dtype=np.int32)
+    total = plan.run(0, nd, t0, nt, binsize, threshold, start, end, idx, val, mag, cnt)
+    return idx, val, cnt, total
+
+
+@pytest.mark.parametrize("q15", [False, True])
+def test_cross_profile_shared_tier_accuracy_and_nbytes(q15):
+    """Cross-profile shared ``_core.HMF`` reuses owner's coarse tier store with minimal memory."""
+    n, nt, nd, binsize = 2048, 32, 4, 256
+    ref_own, bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=711)
+    tilt = np.linspace(1.0, 2.8, n, dtype=np.float64)
+    ref_child = (ref_own.astype(np.float64) * tilt)
+    ref_child = (ref_child / ref_child.sum()).astype(np.float32)
+
+    rng = np.random.default_rng(712 + int(q15))
+    noise = lambda *shape: (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
+    td0 = np.fft.ifft(bank[5]) * math.sqrt(n)
+    td1 = np.fft.ifft(bank[19]) * math.sqrt(n)
+
+    def _make_data(sig_scale, row_idx, sig_td, lag):
+        d = noise(nd, n) * math.sqrt(n / 2.0) * 0.1
+        d_td = np.fft.ifft(d, axis=1)
+        d_td[row_idx, lag:lag + 64] += sig_scale * sig_td[:64]
+        return np.ascontiguousarray(np.fft.fft(d_td, axis=1), dtype=np.complex64)
+
+    data_a = _make_data(20.0, 1, td0, 300)
+    data_b = _make_data(22.0, 2, td1, 512)
+    data_a2 = _make_data(18.0, 0, td0, 420)
+
+    owner = _core.HMF(n, nd, nt, [128, 256], 4, n)
+    owner.set_reference(ref_own)
+    owner.set_template_batch(0, bank)
+
+    child = _core.HMF(n, nd, nt, [128, 256], 4, n, owner)
+    child.set_reference(ref_child)
+    child.set_template_batch(0, bank)
+
+    unshared = _core.HMF(n, nd, nt, [128, 256], 4, n)
+    unshared.set_reference(ref_child)
+    unshared.set_template_batch(0, bank)
+
+    if q15:
+        if not owner.set_q15(True):
+            pytest.skip("no Q15 screen for this target")
+        assert child.set_q15(True)
+        assert unshared.set_q15(True)
+
+    assert child.nbytes < 0.25 * owner.nbytes
+
+    thrs = [2.2, 2.8]
+    for pl in (owner, child, unshared):
+        pl.set_thresholds(thrs)
+
+    # Alternate owner -> child -> owner on distinct data rows (exercises hmf_claim_tier).
+    owner.set_data_batch(0, data_a)
+    _run_hmf_slice(owner, n, binsize, 4.0, nd=nd, nt=nt)
+
+    child.set_data_batch(0, data_b)
+    unshared.set_data_batch(0, data_b)
+    got_c = _run_hmf_slice(child, n, binsize, 4.0, nd=nd, nt=nt)
+    want_u = _run_hmf_slice(unshared, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_c[3] == want_u[3] and got_c[3] > 0
+    np.testing.assert_array_equal(got_c[0], want_u[0])
+    np.testing.assert_array_equal(got_c[2], want_u[2])
+    np.testing.assert_allclose(got_c[1], want_u[1], rtol=1e-5, atol=1e-5)
+
+    owner.set_data_batch(0, data_a2)
+    got_o2 = _run_hmf_slice(owner, n, binsize, 4.0, nd=nd, nt=nt)
+    owner_ref = _core.HMF(n, nd, nt, [128, 256], 4, n)
+    owner_ref.set_reference(ref_own)
+    owner_ref.set_template_batch(0, bank)
+    if q15:
+        owner_ref.set_q15(True)
+    owner_ref.set_thresholds(thrs)
+    owner_ref.set_data_batch(0, data_a2)
+    want_o2 = _run_hmf_slice(owner_ref, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_o2[3] == want_o2[3]
+    np.testing.assert_array_equal(got_o2[0], want_o2[0])
+    np.testing.assert_allclose(got_o2[1], want_o2[1], rtol=1e-5, atol=1e-5)
+
+    # Release unused tiers under Tier-0 clustering, then partially restore via subset run.
+    off0 = np.arange(0, nt + 1, 2, dtype=np.int32)
+    mem0 = np.arange(nt, dtype=np.int32)
+    s0 = np.ascontiguousarray(bank[::2, :128], dtype=np.complex64)
+    assert owner.set_tier0_clusters(s0, off0, mem0, 0)
+    assert child.set_tier0_clusters(s0, off0, mem0, 0)
+    owner.release_unused()
+    child.release_unused()
+    got_part = _run_hmf_slice(child, n, binsize, 4.0, nd=nd, t0=4, nt=7)
+    want_part = _run_hmf_slice(unshared, n, binsize, 4.0, nd=nd, t0=4, nt=7)
+    assert got_part[3] == want_part[3]
+    np.testing.assert_array_equal(got_part[0], want_part[0])
+    np.testing.assert_allclose(got_part[1], want_part[1], rtol=1e-5, atol=1e-5)
+
+    # Band offset divergence unshares cleanly without losing accuracy.
+    child.set_band_offsets([32, 64])
+    child.set_reference(ref_child)
+    child.set_template_batch(0, bank)
+    unshared.set_band_offsets([32, 64])
+    unshared.set_reference(ref_child)
+    unshared.set_template_batch(0, bank)
+    got_div = _run_hmf_slice(child, n, binsize, 4.0, nd=nd, nt=nt)
+    want_div = _run_hmf_slice(unshared, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_div[3] == want_div[3]
+    np.testing.assert_array_equal(got_div[0], want_div[0])
+    np.testing.assert_allclose(got_div[1], want_div[1], rtol=1e-5, atol=1e-5)
+
+    # Mismatched chain (child tier 0 == 256) must NOT borrow owner's sparse-only tier 1.
+    mismatch = _core.HMF(n, nd, nt, [256], 4, n, owner)
+    mismatch.set_reference(ref_child)
+    mismatch.set_template_batch(0, bank)
+    mismatch.set_thresholds([2.5])
+    mismatch.set_data_batch(0, data_b)
+    mismatch_ref = _core.HMF(n, nd, nt, [256], 4, n)
+    mismatch_ref.set_reference(ref_child)
+    mismatch_ref.set_template_batch(0, bank)
+    mismatch_ref.set_thresholds([2.5])
+    mismatch_ref.set_data_batch(0, data_b)
+    got_mm = _run_hmf_slice(mismatch, n, binsize, 4.0, nd=nd, nt=nt)
+    want_mm = _run_hmf_slice(mismatch_ref, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_mm[3] == want_mm[3]
+    np.testing.assert_array_equal(got_mm[0], want_mm[0])
+    np.testing.assert_allclose(got_mm[1], want_mm[1], rtol=1e-5, atol=1e-5)
+
+    # Child tier 1 == 128 CAN borrow owner's tier 0 == 128 (even with child Q15 on, owner Q15 off),
+    # and dynamic owner.set_reference(...) invalidates stale shared state cleanly.
+    child_t1 = _core.HMF(n, nd, nt, [64, 128], 4, n, owner)
+    child_t1.set_reference(ref_child)
+    child_t1.set_template_batch(0, bank)
+    child_t1_ref = _core.HMF(n, nd, nt, [64, 128], 4, n)
+    child_t1_ref.set_reference(ref_child)
+    child_t1_ref.set_template_batch(0, bank)
+    if q15 and child_t1.set_q15(True):
+        assert child_t1_ref.set_q15(True)
+    child_t1.set_thresholds([1.8, 2.2])
+    child_t1_ref.set_thresholds([1.8, 2.2])
+    child_t1.set_data_batch(0, data_b)
+    child_t1_ref.set_data_batch(0, data_b)
+    got_ct1 = _run_hmf_slice(child_t1, n, binsize, 4.0, nd=nd, nt=nt)
+    want_ct1 = _run_hmf_slice(child_t1_ref, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_ct1[3] == want_ct1[3] and got_ct1[3] > 0
+    np.testing.assert_array_equal(got_ct1[0], want_ct1[0])
+
+    # Dynamic owner.set_reference forces child unshare on next execution once owner reloads.
+    owner.set_reference(ref_child)
+    owner.set_template_batch(0, bank)
+    child_t1.set_data_batch(0, data_b)
+    got_after_re = _run_hmf_slice(child_t1, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_after_re[3] == want_ct1[3]
+    np.testing.assert_array_equal(got_after_re[0], want_ct1[0])
+
+    # DIF (k = n // 2, hermitian=True) cross-profile shared tier accuracy & reduced nbytes.
+    bank_half = np.ascontiguousarray(bank[:, :n // 2], dtype=np.complex64)
+    dif_own = _core.HMF(n, nd, nt, [128, 256], 4, n // 2)
+    dif_own.set_hermitian(True)
+    dif_own.set_reference(ref_own)
+    dif_own.set_template_batch(0, bank_half)
+    dif_ch = _core.HMF(n, nd, nt, [128, 256], 4, n // 2, dif_own)
+    dif_ch.set_hermitian(True)
+    dif_ch.set_reference(ref_child)
+    dif_ch.set_template_batch(0, bank_half)
+    assert dif_ch.nbytes < 0.25 * dif_own.nbytes
+    dif_ref = _core.HMF(n, nd, nt, [128, 256], 4, n // 2)
+    dif_ref.set_hermitian(True)
+    dif_ref.set_reference(ref_child)
+    dif_ref.set_template_batch(0, bank_half)
+    dif_ch.set_thresholds(thrs)
+    dif_ref.set_thresholds(thrs)
+    dif_ch.set_data_batch(0, data_b)
+    dif_ref.set_data_batch(0, data_b)
+    got_d = _run_hmf_slice(dif_ch, n, binsize, 4.0, nd=nd, nt=nt)
+    want_d = _run_hmf_slice(dif_ref, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_d[3] == want_d[3]
+    np.testing.assert_array_equal(got_d[0], want_d[0])
+    np.testing.assert_allclose(got_d[1], want_d[1], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("use_q15", [False, True])
+def test_sparse_only_pairbatch_tier1_accuracy_and_direct_refine(monkeypatch, use_q15):
+    """Sparse-only pair-batched tier 1 supports FP32/Q15 screening and multi-bin direct refine."""
+    monkeypatch.setenv("MF_GATE16", "0")
+    n, nt, nd, binsize = 2048, 64, 4, 128
+    rng = np.random.default_rng(731 + int(use_q15))
+    counts = np.full(nt, 96, dtype=np.int64)
+    taps = np.zeros((nt, 96), dtype=np.complex64)
+    for i in range(nt):
+        r = (rng.standard_normal(96) + 1j * rng.standard_normal(96)).astype(np.complex64)
+        taps[i] = r / np.linalg.norm(r)
+    specs = _spec_from_taps(taps, counts, n)
+
+    pl = _core.HMF(n, nd, nt, [128, 256], 4, n)
+    pl.set_reference(np.ones(n, dtype=np.float32))
+    pl.set_template_batch(0, specs)
+    if use_q15 and not pl.set_q15(True):
+        pytest.skip("no Q15 screen for this target")
+    pl.set_taps(taps, 96, counts, True)
+    pl.set_direct(True, 4)
+    pl.set_thresholds([1.0, 1.5])
+
+    flat = mf.MatchedFilter(n, ndata=nd, ntemplates=nt, valid=(256, n - 256), device="cpu")
+    flat.set_templates(specs)
+
+    x = (rng.standard_normal(n * 3) + 1j * rng.standard_normal(n * 3)).astype(np.complex64) * 0.03
+    x[n + 350:n + 350 + 96] += 15.0 * taps[17]
+    starts = np.array([0, n - 256, n], dtype=np.uintp)
+    ws = np.full(3, 256, dtype=np.uintp)
+    we = np.full(3, 768, dtype=np.uintp)
+    nb = pl.nbins(binsize, 256, 768)
+    idx = np.zeros(3 * nt * nb, dtype=np.int64)
+    val = np.zeros(3 * nt * nb, dtype=np.complex64)
+    mag = np.zeros(3 * nt * nb, dtype=np.float32)
+    cnt = np.zeros(3 * nt, dtype=np.int32)
+    pl.run_series(x, starts, ws, we, 0, nt, binsize, 5.0, idx, val, mag, cnt)
+
+    # Compare strongest injected window against flat engine across multi-bin direct refine.
+    flat_all = flat.run_series(x, binsize=binsize, threshold=5.0,
+                               starts=starts, win_start=ws, win_end=we)
+    got_mag = mag.reshape(3, nt, nb)[2, 17]
+    want_abs = np.abs(flat_all["value"][2, 17])
+    b_best = int(np.argmax(want_abs))
+    assert float(want_abs[b_best]) > 8.0
+    assert int(idx.reshape(3, nt, nb)[2, 17, b_best]) == int(flat_all["index"][2, 17, b_best])
+    np.testing.assert_allclose(float(got_mag[b_best]), float(want_abs[b_best]), rtol=2e-3, atol=2e-3)
+
+
+def test_tls_workspace_multithread_run_series(monkeypatch):
+    """Concurrent threads executing separate HierarchicalFilter plans isolate TLS workspaces."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    monkeypatch.setenv("MF_DIRECT_REFINE", "1")
+    n, nt, binsize = 2048, 32, 256
+    rng = np.random.default_rng(741)
+    counts = np.full(nt, 64, dtype=np.int64)
+    taps = np.zeros((nt, 64), dtype=np.complex64)
+    for i in range(nt):
+        r = (rng.standard_normal(64) + 1j * rng.standard_normal(64)).astype(np.complex64)
+        taps[i] = r / np.linalg.norm(r)
+    specs = _spec_from_taps(taps, counts, n)
+    power = np.ones(n, dtype=np.float32)
+
+    flat = mf.MatchedFilter(n, ndata=4, ntemplates=nt, valid=(256, n - 256), device="cpu")
+    flat.set_templates(specs)
+
+    series_list = []
+    targets = []
+    for wid in range(4):
+        wrng = np.random.default_rng(800 + wid)
+        x = (wrng.standard_normal(n * 3) + 1j * wrng.standard_normal(n * 3)).astype(np.complex64) * 0.04
+        t_idx = 3 + wid * 5
+        pos = n + 320 + wid * 111
+        x[pos:pos + 64] += 16.0 * taps[t_idx]
+        series_list.append((t_idx, x))
+        ref = flat.run_series(x, binsize=binsize, threshold=6.0)
+        ref_abs = np.abs(ref["value"][:, t_idx, :])
+        w_b, b_b = np.unravel_index(int(np.argmax(ref_abs)), ref_abs.shape)
+        targets.append((w_b, b_b, int(ref["index"][w_b, t_idx, b_b]), float(ref_abs[w_b, b_b])))
+
+    def _worker(wid):
+        hf = mf.HierarchicalFilter(n, ndata=4, ntemplates=nt, snr=6.0, fd=1e-2,
+                                   valid=(256, n - 256), device="cpu")
+        hf.set_reference(power)
+        hf.set_templates(specs)
+        hf.set_taps(taps, counts)
+        t_idx, x = series_list[wid]
+        res = hf.run_series(x, binsize=binsize, threshold=6.0)
+        w_b, b_b, _, _ = targets[wid]
+        return int(res["index"][w_b, t_idx, b_b]), abs(complex(res["value"][w_b, t_idx, b_b]))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_worker, range(4)))
+
+    for (got_idx, got_snr), (_, _, want_idx, want_snr) in zip(results, targets):
+        assert want_snr > 8.0
+        assert got_idx == want_idx
+        np.testing.assert_allclose(got_snr, want_snr, rtol=2e-3, atol=2e-3)
+
+
+def test_skip_tier0_on_set_template_batch_restores_cleanly():
+    """``set_template_batch(..., skip_tier0=True)`` skips initial Tier-0 load and restores on demand."""
+    n, nt, nd, binsize = 2048, 32, 2, 256
+    power, bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=751)
+    rng = np.random.default_rng(752)
+    data = (rng.standard_normal((nd, n)) + 1j * rng.standard_normal((nd, n))).astype(np.complex64) * 0.1
+    td = np.fft.ifft(bank[9]) * math.sqrt(n)
+    d_td = np.fft.ifft(data, axis=1)
+    d_td[1, 400:464] += 18.0 * td[:64]
+    data = np.ascontiguousarray(np.fft.fft(d_td, axis=1), dtype=np.complex64)
+
+    off0 = np.arange(0, nt + 1, 2, dtype=np.int32)
+    mem0 = np.arange(nt, dtype=np.int32)
+    s0 = np.ascontiguousarray(bank[::2, :128], dtype=np.complex64)
+
+    p_skip = _core.HMF(n, nd, nt, [128, 256], 2, n)
+    p_skip.set_reference(power)
+    p_skip.set_template_batch(0, bank, True)
+    assert "tier0" in p_skip.released()
+    p_skip.set_thresholds([2.0, 2.5])
+    assert p_skip.set_tier0_clusters(s0, off0, mem0, 0)
+    p_skip.set_data_batch(0, data)
+
+    p_full = _core.HMF(n, nd, nt, [128, 256], 2, n)
+    p_full.set_reference(power)
+    p_full.set_template_batch(0, bank, False)
+    p_full.set_thresholds([2.0, 2.5])
+    assert p_full.set_tier0_clusters(s0, off0, mem0, 0)
+    p_full.set_data_batch(0, data)
+
+    got_full = _run_hmf_slice(p_skip, n, binsize, 4.0, nd=nd, nt=nt)
+    want_full = _run_hmf_slice(p_full, n, binsize, 4.0, nd=nd, nt=nt)
+    assert got_full[3] == want_full[3] and got_full[3] > 0
+    np.testing.assert_array_equal(got_full[0], want_full[0])
+    np.testing.assert_allclose(got_full[1], want_full[1], rtol=1e-6, atol=1e-6)
+
+    # Partial template slice triggers lazy hmf_tier_restore(0) and matches unskipped run.
+    got_sub = _run_hmf_slice(p_skip, n, binsize, 4.0, nd=nd, t0=5, nt=9)
+    want_sub = _run_hmf_slice(p_full, n, binsize, 4.0, nd=nd, t0=5, nt=9)
+    assert got_sub[3] == want_sub[3]
+    np.testing.assert_array_equal(got_sub[0], want_sub[0])
+    np.testing.assert_allclose(got_sub[1], want_sub[1], rtol=1e-6, atol=1e-6)
+
+
+def test_hierarchical_filter_skip_tier0_and_search_cache_guard(monkeypatch):
+    """``HierarchicalFilter`` wires ``skip_tier0`` and ``HierarchicalSearch`` preserves root caches."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    monkeypatch.setenv("MF_DIRECT_REFINE", "0")
+    n, nt, binsize = 2048, 32, 256
+    power, bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=761)
+    rng = np.random.default_rng(762)
+    x = (rng.standard_normal(n * 2) + 1j * rng.standard_normal(n * 2)).astype(np.complex64) * 0.08
+    td = np.fft.ifft(bank[11]) * n
+    x[:n] += 18.0 * np.roll(td, 600)
+
+    hf = mf.HierarchicalFilter(
+        n, ndata=2, ntemplates=nt, snr=6.0, fd=1e-2,
+        chain=(128, 256), valid=(256, n - 256), device="cpu",
+    )
+    hf.set_reference(power)
+    hf.set_templates(bank)
+    released_at_sync = []
+    orig_sync = hf._sync_tier0_clusters
+
+    def _capture_sync(plan):
+        released_at_sync.append(plan.released())
+        return orig_sync(plan)
+
+    monkeypatch.setattr(hf, "_sync_tier0_clusters", _capture_sync)
+    hf._ensure()
+    if hf._tier0_clusters.get(128) is not None:
+        assert released_at_sync and "tier0" in released_at_sync[0]
+
+    flat = mf.MatchedFilter(n, ndata=2, ntemplates=nt, valid=(256, n - 256), device="cpu")
+    flat.set_templates(bank)
+    got = hf.run_series(x, binsize=binsize, threshold=6.0)
+    want = flat.run_series(x, binsize=binsize, threshold=6.0)
+    want_abs = np.abs(want["value"][:, 11, :])
+    w_b, b_b = np.unravel_index(int(np.argmax(want_abs)), want_abs.shape)
+    assert float(want_abs[w_b, b_b]) > 8.0
+    assert int(got["index"][w_b, 11, b_b]) == int(want["index"][w_b, 11, b_b])
+    np.testing.assert_allclose(abs(complex(got["value"][w_b, 11, b_b])),
+                               float(want_abs[w_b, b_b]), rtol=2e-3, atol=2e-3)
+
+    # Exercise HierarchicalSearch cache-thrash guard across non-final multi-unit blocks.
+    from test_memory_budget import _roomy_tree, _inputs, _search
+
+    root_rng = np.random.default_rng(17)
+    root = _roomy_tree(root_rng, ("A", "B"), three_levels=False)
+    inputs = _inputs(root_rng, ("A", "B"))
+    for bud_mb in (12, 13):
+        search = _search(root, bud_mb << 20)
+        kept = []
+        search.run(inputs, on_peaks=lambda ctx, s=search, r=root, k=kept: k.append(
+            (len(s._blocks[id(r)]), s._inner[id(r)].bank.kept_series_bytes)
+        ))
+        nblocks = len(search._blocks[id(root)])
+        assert nblocks > 1
+        start = min(i for i, b in kept if b > 0)
+        first = max(b for i, b in kept if i == start)
+        assert all(b == first for i, b in kept if start < i < nblocks)
+
 

@@ -209,11 +209,15 @@ static PyObject *bind_set(filter_view f,PyObject *args,int is_data){
   if(r<0) return PyErr_Format(PyExc_IndexError,"index %d out of range",i);
   Py_RETURN_NONE;
 }
-/* set_data_batch(i0, buffer) and set_template_batch(i0, buffer): rows i0, i0+1, ..., one per
-   whole spectrum the buffer holds. Returns None. */
+/* set_data_batch(i0, buffer) and set_template_batch(i0, buffer[, skip_tier0]): rows i0, i0+1, ...,
+   one per whole spectrum the buffer holds. Returns None. */
 static PyObject *bind_set_batch(filter_view f,PyObject *args,int is_data){
-  int i0; Py_buffer b;
-  if(!PyArg_ParseTuple(args,"iy*",&i0,&b)) return NULL;
+  int i0; Py_buffer b; int skip_tier0 = 0;
+  if(f.hier && !is_data){
+    if(!PyArg_ParseTuple(args,"iy*|p",&i0,&b,&skip_tier0)) return NULL;
+  } else {
+    if(!PyArg_ParseTuple(args,"iy*",&i0,&b)) return NULL;
+  }
   const Py_ssize_t len = is_data ? f.n : f.k;
   Py_ssize_t rowbytes = len*2*(Py_ssize_t)sizeof(float);
   if(rowbytes <= 0 || b.len < rowbytes || b.len % rowbytes != 0){
@@ -230,7 +234,9 @@ static PyObject *bind_set_batch(filter_view f,PyObject *args,int is_data){
   int r = 0;
   Py_BEGIN_ALLOW_THREADS
   for(int k=0;k<count;k++){
-    r = set_spectrum(&f,is_data,i0+k,ptr+(size_t)k*len*2);
+    r = (f.hier && !is_data && skip_tier0)
+        ? ap_hmf_set_template_opts(f.p,i0+k,ptr+(size_t)k*len*2,1)
+        : set_spectrum(&f,is_data,i0+k,ptr+(size_t)k*len*2);
     if(r < 0) break;
   }
   Py_END_ALLOW_THREADS
@@ -1274,7 +1280,7 @@ static PyMethodDef HMF_methods[]={
   {"set_data",(PyCFunction)HMF_set_data_g,METH_VARARGS,"set_data(i, buffer)"},
   {"set_template",(PyCFunction)HMF_set_template_g,METH_VARARGS,"set_template(i, buffer)"},
   {"set_data_batch",(PyCFunction)HMF_set_data_batch_g,METH_VARARGS,"set_data_batch(i0, buffer)"},
-  {"set_template_batch",(PyCFunction)HMF_set_template_batch_g,METH_VARARGS,"set_template_batch(i0, buffer)"},
+  {"set_template_batch",(PyCFunction)HMF_set_template_batch_g,METH_VARARGS,"set_template_batch(i0, buffer[, skip_tier0])"},
   {"set_reference",(PyCFunction)HMF_set_reference_g,METH_VARARGS,"set_reference(buffer|None)"},
   {"set_thresholds",(PyCFunction)HMF_set_thresholds_g,METH_VARARGS,"set_thresholds([t per tier]); negative = unconfigured"},
   {"set_hermitian",(PyCFunction)HMF_set_hermitian_g,METH_VARARGS,"set_hermitian(bool)"},

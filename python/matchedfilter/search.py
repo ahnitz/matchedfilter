@@ -1459,6 +1459,9 @@ class HierarchicalSearch:
                         est_need = grown + guess * g[kind] + fixed + rows
                         if est_need > self.memory_budget:
                             break
+                        root_mem = _root_mem()
+                        if root_mem <= self.memory_budget // 2 and est_need + root_mem > self.memory_budget:
+                            break
                         _evict_cached(self.memory_budget - est_need)
                         predicted = guess
                     elif kind in g and built_templates.get(kind, 0):
