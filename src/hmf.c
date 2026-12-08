@@ -111,7 +111,8 @@ struct ap_hmf_plan {
   /* Direct refine (ap_hmf_set_taps, ap_hmf_set_direct): a survivor is refined only at the
      lags around its last tier's firing coarse lags, by direct correlation with its real
      taps, where that is priced cheaper than the whole-block transform. */
-  float **taps;                   /* [nt] 64-byte aligned taps (split tr, ti if tap_cplx) */
+  float **taps;                   /* [nt] 64-byte aligned pointers into taps_slab (split tr, ti if tap_cplx) */
+  float *taps_slab;               /* contiguous mapped/aligned backing slab for all template taps */
   int *tap_len;                   /* [nt] */
   int tap_cplx;                   /* 1 = complex conjugated taps, 0 = real taps */
   int direct, dir_hw;             /* on; half-width of a window, in last-tier coarse samples */
@@ -383,8 +384,7 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(p->prod_scratch) ap_free(p->prod_scratch);
   if(p->dump) fclose(p->dump);
   ap_free(p->qpass); ap_free(p->qd); ap_free(p->qt); ap_free(p->qstat); ap_free(p->qidx);
-  if(p->taps && !p->taps_shared){ for(int t=0;t<p->nt;t++) ap_free(p->taps[t]); ap_free(p->taps); }
-  if(!p->taps_shared) ap_free(p->tap_len);
+  if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
   ap_free(p->dtime); ap_free(p->dhave);  ap_free(p->dx); ap_free(p->dout); ap_free(p->dfd); ap_free(p->dft);
   ap_free(p->dir_sub);
   ap_free(p);
@@ -403,11 +403,9 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
     p->tier1_qtm,p->tier1_qts,p->tier1_off,p->tier1_members,p->tier1_map,p->tier1_uncl_pend};
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
   if(!p->shared_from) total+=ap_block_bytes(p->tmpls_half)+ap_mf_nbytes(p->full);
-  if(p->taps && !p->taps_shared){
-    for(int t=0;t<p->nt;t++) total+=ap_block_bytes(p->taps[t]);
-    total+=ap_block_bytes(p->taps);
+  if(!p->taps_shared){
+    total+=ap_block_bytes(p->taps_slab)+ap_block_bytes(p->taps)+ap_block_bytes(p->tap_len);
   }
-  if(!p->taps_shared) total+=ap_block_bytes(p->tap_len);
   for(int i=0;i<p->ntiers;i++){
     const hmf_tier *tr=&p->tier[i];
     const void *tb[]={tr->scratch,tr->fpow,tr->cebuf,tr->pending,tr->fire_d,tr->fire_t,
@@ -426,6 +424,11 @@ static inline size_t tap_imag_offset(int L){
   return ((size_t)L + 15u) & ~(size_t)15u;
 }
 
+static inline size_t tap_slot_floats(int L,int cplx){
+  const size_t nfl=cplx ? tap_imag_offset(L)+(size_t)L : (size_t)L;
+  return (nfl + 15u) & ~(size_t)15u;
+}
+
 static int set_taps_impl(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts,
                          int cplx){
   if(!p||!taps||!counts) return -1;
@@ -441,44 +444,52 @@ static int set_taps_impl(ap_hmf_plan *p,const float *taps,size_t stride,const in
         p->dout=ap_alloc64(2*p->n*sizeof(float));
         if(!p->dx||!p->dout){ ap_free(p->dx); p->dx=NULL; ap_free(p->dout); p->dout=NULL; return -1; }
       }
-      p->taps=p->shared_from->taps; p->tap_len=p->shared_from->tap_len; p->taps_shared=1;
+      p->taps=p->shared_from->taps; p->taps_slab=p->shared_from->taps_slab;
+      p->tap_len=p->shared_from->tap_len; p->taps_shared=1;
       p->tap_cplx=cplx?1:0; p->dx_d=-1; p->dir_lagtap=0;
       return 0;
     }
   }
-  if(p->taps_shared){ p->taps=NULL; p->tap_len=NULL; p->taps_shared=0; }
+  if(p->taps_shared){ p->taps=NULL; p->taps_slab=NULL; p->tap_len=NULL; p->taps_shared=0; }
+  float *slab=NULL;
   if(!p->taps){
     p->taps=calloc((size_t)p->nt,sizeof(*p->taps));
     p->tap_len=calloc((size_t)p->nt,sizeof(int));
-    p->dx=ap_alloc64(2*p->n*sizeof(float));
-    p->dout=ap_alloc64(2*p->n*sizeof(float));
+    if(!p->dx) p->dx=ap_alloc64(2*p->n*sizeof(float));
+    if(!p->dout) p->dout=ap_alloc64(2*p->n*sizeof(float));
     if(!p->taps||!p->tap_len||!p->dx||!p->dout) goto fail;
   }
+  size_t total_floats=0;
+  for(int t=0;t<p->nt;t++) total_floats+=tap_slot_floats((int)counts[t],cplx);
+  slab=ap_zalloc64(total_floats*sizeof(float));
+  if(!slab) goto fail;
+  ap_free(p->taps_slab);
+  p->taps_slab=slab;
+  slab=NULL;
+  size_t pos=0;
   for(int t=0;t<p->nt;t++){
     const int L=(int)counts[t];
-    const size_t ioff=tap_imag_offset(L);
-    const size_t nfl=cplx ? ioff+(size_t)L : (size_t)L;
-    ap_free(p->taps[t]);
-    p->taps[t]=ap_alloc64(nfl*sizeof(float));
-    if(!p->taps[t]) goto fail;
+    float *slot=p->taps_slab+pos;
+    p->taps[t]=slot;
     if(cplx){
+      const size_t ioff=tap_imag_offset(L);
       const float *src=taps+2*(size_t)t*stride;
-      float *tr=p->taps[t], *ti=tr+ioff;
+      float *tr=slot, *ti=slot+ioff;
       for(int k=0;k<L;k++){ tr[k]=src[2*k]; ti[k]=-src[2*k+1]; }
     } else {
-      memcpy(p->taps[t],taps+(size_t)t*stride,(size_t)L*sizeof(float));
+      memcpy(slot,taps+(size_t)t*stride,(size_t)L*sizeof(float));
     }
     p->tap_len[t]=L;
+    pos+=tap_slot_floats(L,cplx);
   }
   p->tap_cplx=cplx?1:0;
   p->dx_d=-1;
   p->dir_lagtap=0;
   return 0;
 fail:
-  if(p->taps && !p->taps_shared){ for(int t=0;t<p->nt;t++) ap_free(p->taps[t]); ap_free(p->taps); }
-  p->taps=NULL;
-  if(!p->taps_shared) ap_free(p->tap_len);
-  p->tap_len=NULL; p->taps_shared=0;
+  ap_free(slab);
+  if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
+  p->taps_slab=NULL; p->taps=NULL; p->tap_len=NULL; p->taps_shared=0;
   ap_free(p->dx); p->dx=NULL;
   ap_free(p->dout); p->dout=NULL;
   ap_free(p->dfd); p->dfd=NULL;
@@ -1078,12 +1089,14 @@ int ap_hmf_set_template(ap_hmf_plan *p,int t,const float *spec){
   if(!p||t<0||t>=p->nt||!spec) return -1;
   if(p->tier0_clustered) ap_hmf_clear_tier0_clusters(p);
   if(p->tier1_clustered) ap_hmf_clear_tier1_clusters(p);
+  const int shared_loaded=p->shared_from && p->shared_from->tready[t]!=0
+                          && p->shared_from->hermitian==p->hermitian;
   if(p->is_dif){
-    if(p->tmpls_half && spec!=p->tmpls_half+(size_t)t*2*p->k)
+    if(!shared_loaded && p->tmpls_half && spec!=p->tmpls_half+(size_t)t*2*p->k)
       memcpy(p->tmpls_half+(size_t)t*2*p->k,spec,2*p->k*sizeof(float));
-    if(!p->hermitian && ap_mf_set_template(p->full,t,spec)) return -1;
+    if(!p->hermitian && !shared_loaded && ap_mf_set_template(p->full,t,spec)) return -1;
   } else {
-    if(ap_mf_set_template(p->full,t,spec)) return -1;
+    if(!shared_loaded && ap_mf_set_template(p->full,t,spec)) return -1;
   }
   double total=0,low[AP_HMF_MAX_TIERS]={0};
   if(p->is_dif && p->hermitian){

@@ -1,11 +1,12 @@
-"""Accuracy, retention parity, and cross-profile reuse tests for Tier-0 clustering setup."""
+"""Accuracy, retention parity, memory slab, and cross-profile reuse tests for Tier-0 setup."""
 import gc
 import math
+import weakref
 import numpy as np
 import pytest
 
 import matchedfilter as mf
-from matchedfilter import _core, _hierarchical, _screeners
+from matchedfilter import _core, _screeners
 from matchedfilter._gatedraws import _band_slice, _norm_profile
 from spectral_profiles import make_spectral_profile
 
@@ -190,7 +191,7 @@ def test_multiprofile_reuse_reprices_accurately_and_skips_reclustering(monkeypat
     hf.set_templates(bank)
     hf.set_data(data)
     hf.run(binsize=binsize, threshold=6.0)
-    # _release_unused cleared H1's _tier0_cand_cache, yet L1 still reuses via _TIER0_REUSE_CACHE.
+    # _release_unused cleared H1's _tier0_cand_cache, yet L1 still reuses via _tier0_donors.
     assert hf._tier0_cand_cache == {}
     cl_h1 = hf._active_tier0_cluster()
     assert cl_h1 is not None
@@ -262,20 +263,21 @@ def test_multiprofile_dissimilar_and_notched_profiles_fall_back(monkeypatch):
     assert cands[0] is not None
     tilted = power_h1.astype(np.float64)
     tilted[180:b0] *= 200.0
-    repriced_strict, complete_strict = _screeners.reprice_tier0_candidates(
-        drift_bank, tilted.astype(np.float32), n, b0, cands, max_alpha_drop=0.04,
+    assert cands[1] is not None
+    repriced_strict = _screeners.reprice_tier0_cluster(
+        cands[1], drift_bank, tilted.astype(np.float32), n, b0, max_alpha_drop=0.04,
     )
-    assert repriced_strict is None and not complete_strict
+    assert repriced_strict is None
 
     # Zeroing the spectral support inside the band also rejects repricing and falls back cleanly.
     zeroed = power_h1.copy()
     zeroed[:b0] = 0.0
-    repriced_zero, complete_zero = _screeners.reprice_tier0_candidates(drift_bank, zeroed, n, b0, cands)
-    assert repriced_zero is None and not complete_zero
+    repriced_zero = _screeners.reprice_tier0_cluster(cands[1], drift_bank, zeroed, n, b0)
+    assert repriced_zero is None
 
 
 def test_set_templates_invalidates_reuse_cache(monkeypatch):
-    """Updating templates clears cached donor clusters so a second profile never reuses stale screeners."""
+    """Updating templates clears donor clusters so a second profile never reuses stale screeners."""
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     n, nt = 2048, 32
     power_h1, bank_a = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=818)
@@ -285,9 +287,7 @@ def test_set_templates_invalidates_reuse_cache(monkeypatch):
     hf.set_reference(power_h1)
     hf.set_templates(bank_a)
     hf._execution_plan()
-    old_gen = hf._tmpl_gen
-    plan_id = id(hf)
-    assert any(k[0] == plan_id and k[1] == old_gen for k in _hierarchical._TIER0_REUSE_CACHE)
+    assert hf._tier0_donors
 
     # Spy before set_templates(bank_b) because updating templates eagerly replans the active profile.
     calls = []
@@ -298,9 +298,9 @@ def test_set_templates_invalidates_reuse_cache(monkeypatch):
         return orig_cluster(*args, **kwargs)
 
     monkeypatch.setattr(_screeners, "cluster_tier0_candidates", spy)
+    old_donor = dict(hf._tier0_donors)
     hf.set_templates(bank_b)
-    assert hf._tmpl_gen == old_gen + 1
-    assert not any(k[0] == plan_id and k[1] == old_gen for k in _hierarchical._TIER0_REUSE_CACHE)
+    assert all(k not in hf._tier0_donors or hf._tier0_donors[k][2] is not v[2] for k, v in old_donor.items())
 
     hf.use_profile("L1")
     hf.set_reference((power_h1 * 1.05).astype(np.float32))
@@ -319,7 +319,6 @@ def test_set_templates_invalidates_reuse_cache(monkeypatch):
 def test_pair_scores_permutation_nonmonotonic_and_odd_lengths(length):
     """PairScores energy-ordered permutation preserves exact scores on non-monotonic and odd-length bands."""
     mc, nsh = 14, 9
-    rng = np.random.default_rng(1200 + length)
     k = np.arange(length, dtype=np.float64)
     # Multi-peak high-frequency spectrum (descending energy perm != identity).
     profile = 0.05 + np.exp(-0.5 * ((k - 0.72 * length) / max(1.0, 0.08 * length)) ** 2)
@@ -449,7 +448,6 @@ def test_reprice_rejects_localized_single_cluster_collapse():
     """A single cluster collapsing below min_alpha fails reprice even if mean-0.5*std stays high."""
     n, nt, b0 = 2048, 64, 256
     power_h1, bank = _make_chirp_bank(n, nt, b0, "aligo_o4_inspiral", seed=707)
-    k = np.arange(n, dtype=np.float64)
     # Zero [200:b0] on template 0 only: negligible under power_h1, orthogonal to partner when [200:b0] is boosted.
     mod_bank = bank.copy()
     mod_bank[0, 200:b0] = 0.0
@@ -460,27 +458,22 @@ def test_reprice_rejects_localized_single_cluster_collapse():
     notched = power_h1.astype(np.float64)
     notched[200:b0] = notched.max()
     repriced_cl = _screeners.reprice_tier0_cluster(
-        cands[0],
-        *_unwrap_setup_args(mod_bank, notched.astype(np.float32), n, b0),
+        cands[0], mod_bank, notched.astype(np.float32), n, b0,
+        min_alpha=None, max_alpha_drop=None,
     )
     # Confirm mean - 0.5*std stays above min_alpha - max_alpha_drop while min(member_alphas) collapses.
     assert repriced_cl is not None
     assert float(np.min(repriced_cl.member_alphas)) < 0.85
     assert repriced_cl.alpha >= cands[0].alpha - 0.04
-    res, complete = _screeners.reprice_tier0_candidates(
-        mod_bank, notched.astype(np.float32), n, b0, cands, min_alpha=0.85, max_alpha_drop=0.04,
+    res = _screeners.reprice_tier0_cluster(
+        cands[0], mod_bank, notched.astype(np.float32), n, b0,
+        min_alpha=0.85, max_alpha_drop=0.04,
     )
-    assert res is None and not complete
-
-
-def _unwrap_setup_args(spectra, power, n, band, k0=0):
-    """Extract target arguments of reprice_tier0_cluster for direct unit verification."""
-    s = _screeners._band_setup(spectra, power, n, band, k0)
-    return (s.C, s.W, s.v, s.valid, s.WC64, s.W32, s.exp_all64, s.R, band, k0, s.k_lo, s.length)
+    assert res is None
 
 
 def test_multiprofile_reuse_k0_wrapped_and_invalidation_edge_cases(monkeypatch):
-    """Cross-profile reuse handles k0 > 0 wrapping, rejects k0 mismatch, and evicts on hermitian/index/GC."""
+    """Cross-profile reuse handles k0 > 0 wrapping, rejects k0 mismatch, and clears on hermitian/index/GC."""
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     n, nt, band = 2048, 32, 256
     power_h1, bank = _make_chirp_bank(n, nt, band, "aligo_o4_inspiral", seed=808)
@@ -531,27 +524,26 @@ def test_multiprofile_reuse_k0_wrapped_and_invalidation_edge_cases(monkeypatch):
     hf._execution_plan()
     assert len(calls) >= 1
 
-    # Invalidation via set_hermitian(True) and set_templates(single, index=0), plus weakref GC eviction.
-    plan_id = id(hf)
-    assert any(key[0] == plan_id for key in _hierarchical._TIER0_REUSE_CACHE)
+    # Invalidation via set_hermitian(True) and set_templates(single, index=0), plus GC cleanup.
+    assert hf._tier0_donors
     hf.set_hermitian(True)
-    assert not any(key[0] == plan_id for key in _hierarchical._TIER0_REUSE_CACHE)
+    assert not hf._tier0_donors
     hf.set_hermitian(False)
     hf.set_templates(dz_bank)
     hf._execution_plan()
-    assert any(key[0] == plan_id for key in _hierarchical._TIER0_REUSE_CACHE)
+    assert hf._tier0_donors
     hf.set_templates(dz_bank[0], index=0)
-    assert not any(key[0] == plan_id for key in _hierarchical._TIER0_REUSE_CACHE)
+    assert not hf._tier0_donors
 
     hf2 = mf.HierarchicalFilter(n, ndata=2, ntemplates=nt, snr=6.25, fd=1e-3, device="cpu")
     hf2.set_reference(power_h1)
     hf2.set_templates(bank)
     hf2._execution_plan()
-    pid2 = id(hf2)
-    assert any(key[0] == pid2 for key in _hierarchical._TIER0_REUSE_CACHE)
+    assert hf2._tier0_donors
+    wref = weakref.ref(hf2)
     del hf2
     gc.collect()
-    assert not any(key[0] == pid2 for key in _hierarchical._TIER0_REUSE_CACHE)
+    assert wref() is None
 
 
 @pytest.mark.parametrize("drift_scale", [0.02, 0.25, 2.0])
@@ -584,3 +576,398 @@ def test_next_can_win_bound_matches_unpruned_plan(monkeypatch, drift_scale):
         None if cl_full is None else int(cl_full.specs.shape[0])
     )
     np.testing.assert_allclose(r_pruned.thresholds, r_full.thresholds, rtol=1e-5)
+
+
+@pytest.mark.parametrize("cplx", [False, True])
+def test_taps_slab_direct_refine_and_sharing(monkeypatch, cplx):
+    """Contiguous C taps slab matches flat MatchedFilter on mixed-length real/complex taps,
+    re-setting taps, multi-profile sharing, and nbytes accounting."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    monkeypatch.setenv("MF_DIRECT_REFINE", "1")
+    n, nt, nd = 2048, 24, 4
+    rng = np.random.default_rng(1414 + int(cplx))
+    counts_a = np.array([17 + (i % 5) * 19 for i in range(nt)], dtype=np.int64)
+    stride_a = int(counts_a.max()) + 8
+    taps_a = np.zeros((nt, stride_a), dtype=np.complex64 if cplx else np.float32)
+    for i in range(nt):
+        L = int(counts_a[i])
+        row = rng.standard_normal(L) + (1j * rng.standard_normal(L) if cplx else 0.0)
+        row /= np.linalg.norm(row)
+        taps_a[i, :L] = row.astype(taps_a.dtype)
+
+    power = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float32)
+    spec_a = np.zeros((nt, n), dtype=np.complex64)
+    for i in range(nt):
+        cnt = int(counts_a[i])
+        buf = np.zeros(n, dtype=taps_a.dtype)
+        buf[:cnt] = taps_a[i, :cnt]
+        spec_a[i] = np.fft.fft(np.roll(buf, -(cnt // 2))).astype(np.complex64)
+
+    data = ((rng.standard_normal((nd, n)) + 1j * rng.standard_normal((nd, n))) / math.sqrt(2.0)).astype(np.complex64)
+    sig_td = np.fft.ifft(spec_a[5]).real if not cplx else np.fft.ifft(spec_a[5])
+    data[2] += np.fft.fft(np.roll(sig_td.astype(taps_a.dtype), 300)).astype(np.complex64) * 12.0
+
+    flat = mf.MatchedFilter(n, ndata=nd, ntemplates=nt, device="cpu")
+    flat.set_templates(spec_a)
+    flat.set_data(data)
+    ref_peaks = flat.run(binsize=256, threshold=7.0).copy()
+
+    hf = mf.HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=6.0, fd=1e-3, device="cpu")
+    hf.set_reference(power)
+    hf.set_templates(spec_a)
+    hf.set_taps(taps_a, counts_a)
+    hf.set_data(data)
+    got_peaks = hf.run(binsize=256, threshold=7.0)
+    assert got_peaks["index"][2, 5, 300 // 256] == ref_peaks["index"][2, 5, 300 // 256]
+    np.testing.assert_allclose(
+        abs(complex(got_peaks["value"][2, 5, 300 // 256])),
+        abs(complex(ref_peaks["value"][2, 5, 300 // 256])),
+        rtol=2e-3, atol=2e-3,
+    )
+
+    # Re-setting taps replaces the slab cleanly and keeps nbytes finite/positive.
+    counts_b = np.full(nt, 64, dtype=np.int64)
+    taps_b = rng.standard_normal((nt, 64)).astype(np.float32)
+    taps_b /= np.linalg.norm(taps_b, axis=1, keepdims=True)
+    spec_b = np.zeros((nt, n), dtype=np.complex64)
+    for i in range(nt):
+        buf = np.zeros(n, dtype=np.float32)
+        buf[:64] = taps_b[i]
+        spec_b[i] = np.fft.fft(np.roll(buf, -32)).astype(np.complex64)
+    hf.set_templates(spec_b)
+    hf.set_taps(taps_b, counts_b)
+    assert hf._ensure().nbytes > 0
+
+    # Secondary profile shares the taps slab and matches direct-refine results.
+    hf.use_profile("L1")
+    hf.set_reference((power * 1.05).astype(np.float32))
+    plan_l1 = hf._ensure()
+    assert plan_l1.nbytes > 0
+    got_l1 = hf.run(binsize=256, threshold=6.0)
+    assert got_l1["value"].shape == (nd, nt, n // 256)
+
+
+def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
+    """TimeDomainFilterBank backs large group_taps via _core.Block and releases unused tiers eagerly."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    n, nt, cnt = 2048, 200, 200  # 200 * 200 * 4 = 160 KB >= _MAP_MIN (128 KiB)
+    rng = np.random.default_rng(2026)
+    taps = rng.standard_normal((nt, cnt)).astype(np.float32)
+    taps /= np.linalg.norm(taps, axis=1, keepdims=True)
+    counts = np.full(nt, cnt, dtype=np.int64)
+    power = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float32)
+
+    bank = mf.TimeDomainFilterBank(
+        taps, counts, engine="hier", threshold=6.0, false_dismissal=1e-2,
+        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0,
+    )
+    bank.set_reference(power, delta_f=2048.0 / n)
+    grp = bank._groups[0]
+    base = grp._group_taps
+    while isinstance(base.base, np.ndarray):
+        base = base.base
+    assert isinstance(base.base, _core.Block)
+    if grp.plan._mf.tier0_cluster_count() > 0:
+        assert "tier0" in grp.plan._mf.released()
+
+
+def test_secondary_profile_materializes_template_source_once(monkeypatch):
+    """Building a secondary profile from a template source invokes _spectra_source once, not twice."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    n, nt, cnt = 2048, 48, 256
+    rng = np.random.default_rng(3031)
+    power_h1, chirp_bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=3031)
+    power_l1 = (power_h1 * 1.05).astype(np.float32)
+    taps = np.zeros((nt, cnt), dtype=np.float32)
+    for i in range(nt):
+        # Convert positive-frequency chirp spectrum to a real causal FIR tap row centered at cnt // 2.
+        h_sym = chirp_bank[i].copy()
+        h_sym[n // 2 + 1:] = np.conj(h_sym[n // 2 - 1:0:-1])
+        h_sym[0] = h_sym[0].real
+        h_sym[n // 2] = h_sym[n // 2].real
+        td = np.fft.ifft(h_sym).real
+        row = np.roll(td, cnt // 2)[:cnt].astype(np.float32)
+        taps[i] = row / np.linalg.norm(row)
+    counts = np.full(nt, cnt, dtype=np.int64)
+
+    bank = mf.TimeDomainFilterBank(
+        taps, counts, engine="hier", threshold=6.0, false_dismissal=1e-3,
+        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0, fft_lengths=(n,),
+    )
+    grp = bank._groups[0]
+    src_calls = [0]
+    orig_src = grp._spectra_source
+
+    def counting_src():
+        src_calls[0] += 1
+        return orig_src()
+
+    grp._spectra_source = counting_src
+    grp.plan.set_template_source(counting_src)
+
+    bank.set_reference(power_h1, profile="H1")
+    assert src_calls[0] >= 1
+
+    src_calls[0] = 0
+    bank.set_reference(power_l1, profile="L1")
+    assert src_calls[0] == 1
+
+    # Verify peaks match a standalone L1 bank.
+    x = rng.standard_normal(n * 4).astype(np.float32) * 0.05
+    x[n:n + cnt] += 12.0 * taps[7]
+    alone = mf.TimeDomainFilterBank(
+        taps, counts, engine="hier", threshold=6.0, false_dismissal=1e-3,
+        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0, fft_lengths=(n,),
+    )
+    alone.set_reference(power_l1)
+    got = bank.filter_series(x, binsize=256, threshold=6.0, profile="L1")
+    want = alone.filter_series(x, binsize=256, threshold=6.0)
+    assert got.snr.size > 0 and want.snr.size > 0
+    np.testing.assert_array_equal(got.sample_indices, want.sample_indices)
+    np.testing.assert_allclose(got.snr, want.snr, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("pinned", [None, (256, 1024)])
+@pytest.mark.parametrize("reload_on", ["owner", "secondary"])
+def test_multiprofile_template_reload_and_single_index_accuracy(monkeypatch, pinned, reload_on):
+    """Reloading all templates or one index across profiles updates owner/full plans without stale bank data."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    n, nt, nd, binsize = 2048, 16, 2, 256
+    power_a = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float32)
+    power_b = (power_a * 1.05).astype(np.float32)
+    _, bank_a = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=4101)
+    _, bank_b = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=4202)
+    # Use a distinct positive-frequency carrier for bank_b so peaks from bank_a vs bank_b cannot collide.
+    k = np.arange(n, dtype=np.float64)
+    bank_b = (np.abs(bank_b) * np.exp(1j * (0.37 * k))).astype(np.complex64)
+    bank_b /= np.linalg.norm(bank_b, axis=1, keepdims=True)
+
+    rng = np.random.default_rng(4303)
+    data = ((rng.standard_normal((nd, n)) + 1j * rng.standard_normal((nd, n))) / math.sqrt(2.0)).astype(np.complex64) * 0.05
+    data[1] += bank_b[3] * 14.0 * np.exp((-2j * math.pi * 512 / n) * k).astype(np.complex64)
+
+    hf = mf.HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=6.25, fd=1e-3, chain=pinned, device="cpu")
+    hf.set_reference(power_a)
+    hf.set_templates(bank_a)
+    hf.set_data(data)
+    hf.run(binsize=binsize, threshold=6.0)
+    hf.use_profile("L1")
+    hf.set_reference(power_b)
+    hf.run(binsize=binsize, threshold=6.0)
+
+    if reload_on == "owner":
+        hf.use_profile(None)
+    hf.set_templates(bank_b)
+
+    flat = mf.MatchedFilter(n, ndata=nd, ntemplates=nt, device="cpu")
+    flat.set_templates(bank_b)
+    flat.set_data(data)
+    ref = flat.run(binsize=binsize, threshold=6.0)
+
+    for prof in ("L1", None):
+        hf.use_profile(prof)
+        got = hf.run(binsize=binsize, threshold=6.0)
+        b_idx = 512 // binsize
+        assert got["index"][1, 3, b_idx] == ref["index"][1, 3, b_idx]
+        np.testing.assert_allclose(
+            abs(complex(got["value"][1, 3, b_idx])),
+            abs(complex(ref["value"][1, 3, b_idx])),
+            rtol=2e-3, atol=2e-3,
+        )
+
+    # Single-template update (index != None) while secondary profile is active must also propagate to both.
+    alt_spec = (np.abs(bank_b[0]) * np.exp(-1j * 0.21 * k)).astype(np.complex64)
+    alt_spec /= np.linalg.norm(alt_spec)
+    data_idx = data.copy()
+    data_idx[0] += alt_spec * 14.0 * np.exp((-2j * math.pi * 768 / n) * k).astype(np.complex64)
+    hf.use_profile("L1")
+    hf.set_templates(alt_spec, index=4)
+    hf.set_data(data_idx)
+    flat.set_templates(alt_spec, index=4)
+    flat.set_data(data_idx)
+    ref_idx = flat.run(binsize=binsize, threshold=6.0)
+    for prof in ("L1", None):
+        hf.use_profile(prof)
+        got_idx = hf.run(binsize=binsize, threshold=6.0)
+        b_idx = 768 // binsize
+        assert got_idx["index"][0, 4, b_idx] == ref_idx["index"][0, 4, b_idx]
+        np.testing.assert_allclose(
+            abs(complex(got_idx["value"][0, 4, b_idx])),
+            abs(complex(ref_idx["value"][0, 4, b_idx])),
+            rtol=2e-3, atol=2e-3,
+        )
+
+
+def test_multiprofile_hermitian_toggle_accuracy(monkeypatch):
+    """Toggling set_hermitian(True -> False) across profiles updates shared plans and full spectra."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    n, nt, nd, binsize = 2048, 16, 2, 256
+    rng = np.random.default_rng(4404)
+    power = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float32)
+    amp = np.sqrt(power[:n // 2].astype(np.float64))
+    half_bank = (amp[None, :] * (rng.standard_normal((nt, n // 2)) + 1j * rng.standard_normal((nt, n // 2)))).astype(np.complex64)
+    half_bank[:, 0] = half_bank[:, 0].real.astype(np.float32) + 1j * (amp[0] * rng.standard_normal(nt)).astype(np.float32)
+    half_bank /= np.linalg.norm(half_bank, axis=1, keepdims=True)
+
+    full_bl = np.zeros((nt, n), dtype=np.complex64)
+    full_bl[:, :n // 2] = half_bank
+    k = np.arange(n, dtype=np.float64)
+    data = ((rng.standard_normal((nd, n)) + 1j * rng.standard_normal((nd, n))) / math.sqrt(2.0)).astype(np.complex64) * 0.05
+    data[1] += full_bl[6] * 14.0 * np.exp((-2j * math.pi * 640 / n) * k).astype(np.complex64)
+
+    hf = mf.HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=6.25, fd=1e-3, device="cpu")
+    hf.set_hermitian(True)
+    hf.set_reference(power)
+    hf.set_templates(half_bank)
+    hf.set_data(data)
+    hf.run(binsize=binsize, threshold=6.0)
+    hf.use_profile("L1")
+    hf.set_reference((power * 1.05).astype(np.float32))
+    hf.run(binsize=binsize, threshold=6.0)
+
+    # Toggle hermitian=False on the secondary profile: both profiles must run as bandlimited full_bl.
+    hf.set_hermitian(False)
+
+    flat = mf.MatchedFilter(n, ndata=nd, ntemplates=nt, device="cpu")
+    flat.set_templates(full_bl)
+    flat.set_data(data)
+    ref = flat.run(binsize=binsize, threshold=6.0)
+
+    for prof in ("L1", None):
+        hf.use_profile(prof)
+        got = hf.run(binsize=binsize, threshold=6.0)
+        b_idx = 640 // binsize
+        assert got["index"][1, 6, b_idx] == ref["index"][1, 6, b_idx]
+        np.testing.assert_allclose(
+            abs(complex(got["value"][1, 6, b_idx])),
+            abs(complex(ref["value"][1, 6, b_idx])),
+            rtol=2e-3, atol=2e-3,
+        )
+
+
+@pytest.mark.parametrize("pinned", [None, (256, 1024)])
+def test_set_taps_grow_complex_and_non_owner_accuracy(monkeypatch, pinned):
+    """Replacing real short taps with longer complex taps updates non-owner and pinned plans accurately."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    monkeypatch.setenv("MF_DIRECT_REFINE", "1")
+    n, nt, binsize = 2048, 16, 256
+    rng = np.random.default_rng(4505)
+    power = np.ones(n, dtype=np.float32)
+
+    def _spec_from_taps(taps_arr, counts_arr):
+        out = np.zeros((nt, n), dtype=np.complex64)
+        for i in range(nt):
+            c = int(counts_arr[i])
+            buf = np.zeros(n, dtype=taps_arr.dtype)
+            buf[:c] = taps_arr[i, :c]
+            out[i] = np.fft.fft(np.roll(buf, -(c // 2))).astype(np.complex64)
+        return out
+
+    counts_r = np.full(nt, 64, dtype=np.int64)
+    taps_r = rng.standard_normal((nt, 64)).astype(np.float32)
+    taps_r /= np.linalg.norm(taps_r, axis=1, keepdims=True)
+    spec_r = _spec_from_taps(taps_r, counts_r)
+
+    counts_c = np.full(nt, 128, dtype=np.int64)
+    taps_c = (rng.standard_normal((nt, 128)) + 1j * rng.standard_normal((nt, 128))).astype(np.complex64)
+    taps_c /= np.linalg.norm(taps_c, axis=1, keepdims=True)
+    spec_c = _spec_from_taps(taps_c, counts_c)
+
+    hf = mf.HierarchicalFilter(n, ndata=4, ntemplates=nt, snr=6.0, fd=1e-3,
+                               valid=(256, n - 256), chain=pinned, device="cpu")
+    hf.set_reference(power)
+    hf.set_templates(spec_r)
+    hf.set_taps(taps_r, counts_r)
+    hf.use_profile("L1")
+    hf.set_reference((power * 1.05).astype(np.float32))
+    hf._execution_plan()
+
+    # Replace with longer complex taps while secondary profile L1 is active.
+    hf.set_templates(spec_c)
+    hf.set_taps(taps_c, counts_c)
+    # Test same-counts replacement on non-owner as well.
+    taps_c2 = (rng.standard_normal((nt, 128)) + 1j * rng.standard_normal((nt, 128))).astype(np.complex64)
+    taps_c2 /= np.linalg.norm(taps_c2, axis=1, keepdims=True)
+    spec_c2 = _spec_from_taps(taps_c2, counts_c)
+    hf.set_templates(spec_c2)
+    hf.set_taps(taps_c2, counts_c)
+
+    x = (rng.standard_normal(n * 4) + 1j * rng.standard_normal(n * 4)).astype(np.complex64) * 0.05
+    x[n:n + 128] += 14.0 * taps_c2[9]
+    flat = mf.MatchedFilter(n, ndata=4, ntemplates=nt, valid=(256, n - 256), device="cpu")
+    flat.set_templates(spec_c2)
+
+    for prof in ("L1", None):
+        hf.use_profile(prof)
+        got = hf.run_series(x, binsize=binsize, threshold=6.0)
+        ref = flat.run_series(x, binsize=binsize, threshold=6.0)
+        ref_abs = np.abs(ref["value"][:, 9, :])
+        w_idx, b_idx = np.unravel_index(int(np.argmax(ref_abs)), ref_abs.shape)
+        assert float(ref_abs[w_idx, b_idx]) > 8.0
+        assert int(got["index"][w_idx, 9, b_idx]) == int(ref["index"][w_idx, 9, b_idx])
+        np.testing.assert_allclose(
+            abs(complex(got["value"][w_idx, 9, b_idx])),
+            float(ref_abs[w_idx, b_idx]),
+            rtol=2e-3, atol=2e-3,
+        )
+
+
+@pytest.mark.parametrize("cplx", [False, True])
+def test_time_domain_set_reference_uses_cached_direct_pair_prices(monkeypatch, cplx):
+    """TimeDomainFilterBank._load_templates caches direct pair prices and handles complex64 series on cplx taps."""
+    from matchedfilter import _prices
+
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    monkeypatch.setenv("MF_DIRECT_REFINE", "1")
+    n, nt = 2048, 32
+    rng = np.random.default_rng(4606 + int(cplx))
+    counts = np.array([64] * 16 + [192] * 16, dtype=np.int64)
+    dtype = np.complex64 if cplx else np.float32
+    taps = np.zeros((nt, 192), dtype=dtype)
+    for i in range(nt):
+        c = int(counts[i])
+        row = (rng.standard_normal(c) + (1j * rng.standard_normal(c) if cplx else 0.0)).astype(dtype)
+        taps[i, :c] = row / np.linalg.norm(row)
+    power = np.ones(n, dtype=np.float32)
+
+    seen_calls = []
+    orig_dp = _prices._direct_pair_prices
+
+    def spy_dp(n_arg, plan_arg, real_series=False, complex_taps=False):
+        seen_calls.append((int(n_arg), bool(real_series), bool(complex_taps)))
+        return orig_dp(n_arg, plan_arg, real_series=real_series, complex_taps=complex_taps)
+
+    monkeypatch.setattr(_prices, "_direct_pair_prices", spy_dp)
+    bank = mf.TimeDomainFilterBank(
+        taps, counts, engine="hier", threshold=6.0, false_dismissal=1e-2,
+        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0,
+    )
+    bank.set_reference(power, delta_f=2048.0 / n)
+
+    hier_groups = [g for g in bank._groups if g.is_hier and g.plan.device.kind == "cpu"]
+    direct_groups = [g for g in hier_groups if g.plan._resolve().direct_hw is not None]
+    if direct_groups:
+        assert len(seen_calls) >= len(direct_groups)
+        expected = _prices._direct_pair_prices(
+            direct_groups[0].plan.n, direct_groups[0].plan._mf,
+            real_series=cplx, complex_taps=cplx,
+        )
+        for g in direct_groups:
+            assert g.plan.direct_stats()["lagtap"] == pytest.approx(expected[0], rel=1e-6)
+
+    if cplx:
+        # Subsequent complex64 series must reset _ep_real/real_series cleanly and match flat engine.
+        x = (rng.standard_normal(n * 4) + 1j * rng.standard_normal(n * 4)).astype(np.complex64) * 0.05
+        c5 = int(counts[5])
+        x[n:n + c5] += 14.0 * taps[5, :c5]
+        flat_bank = mf.TimeDomainFilterBank(
+            taps, counts, engine="flat", threshold=6.0,
+            binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0,
+        )
+        flat_bank.set_reference(power, delta_f=2048.0 / n)
+        got = bank.filter_series(x, binsize=256, threshold=6.0)
+        want = flat_bank.filter_series(x, binsize=256, threshold=6.0)
+        assert got.snr.size > 0 and want.snr.size > 0
+        np.testing.assert_array_equal(got.sample_indices, want.sample_indices)
+        np.testing.assert_allclose(got.snr, want.snr, rtol=2e-3, atol=2e-3)
+

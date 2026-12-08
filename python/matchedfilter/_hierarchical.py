@@ -1,10 +1,8 @@
 """The hierarchical filter (HierarchicalFilter): a gate chain of cheap coarse correlations
 that refines on demand, and its resolved plan. Re-exported by the package."""
-from collections import OrderedDict
 import math
 import time
 from typing import NamedTuple, Optional
-import weakref
 
 import numpy as np
 
@@ -96,19 +94,8 @@ _TIER0_MAX_ARITY = 16
 #: whose lower bound can win, as a check on the rule.
 _TIER0_PRUNE_WIDER = True
 
-#: Bounded LRU holding recently built Tier-0 candidate clusters across profiles of the same
-#: filter so multi-detector profiles reuse compatible screeners after _release_unused clears
-#: _tier0_cand_cache on earlier profiles.
-_TIER0_REUSE_CACHE = OrderedDict()
-_TIER0_REUSE_MAX = 8
+#: Minimum in-band cosine similarity between profiles to attempt cross-profile Tier-0 reuse.
 _TIER0_REUSE_COS_MIN = 0.90
-
-
-def _evict_tier0_reuse(plan_id):
-    """Remove all cached Tier-0 donor candidate entries belonging to ``plan_id``."""
-    with _AUTOTUNE_LOCK:
-        for key in [k for k in _TIER0_REUSE_CACHE if k[0] == plan_id]:
-            _TIER0_REUSE_CACHE.pop(key, None)
 
 
 def _band_profile_cosine(ref_a, ref_b, n, band, k0):
@@ -294,9 +281,8 @@ class HierarchicalFilter(MatchedFilter):
         self._q15 = False
         self._tier0_clusters = {}
         self._tier0_cand_cache = {}
+        self._tier0_donors = {}
         self._tier1_clusters = {}
-        self._tmpl_gen = 0
-        self._reuse_finalizer = None
         self._clusters_allowed = False
         self._live_templates = None
         self._chosen_csig = ()
@@ -399,6 +385,7 @@ class HierarchicalFilter(MatchedFilter):
         super()._count_held(tally)
         d = self.__dict__
         tally.arrays(d.get("_taps"))
+        tally.arrays([v[2] for v in d.get("_tier0_donors", {}).values()])
         tally.compiled(d.get("_template_owner"))
         states = [d] + list(d.get("_profiles", {}).values())
         for state in states:
@@ -651,69 +638,45 @@ class HierarchicalFilter(MatchedFilter):
                     skipped[0] = True
                 return ok
 
-        # Reuse compatible donor candidates from another profile on the same templates/band/k0.
-        donor = None
-        cur_profile = self.__dict__.get("_profile")
-        tmpl_gen = int(getattr(self, "_tmpl_gen", 0))
-        reuse_key = (id(self), tmpl_gen, b, int(k0))
-        with _AUTOTUNE_LOCK:
-            hit = _TIER0_REUSE_CACHE.get(reuse_key)
-            if hit is not None:
-                _TIER0_REUSE_CACHE.move_to_end(reuse_key)
-        if hit is not None:
-            wref, donor_profile, donor_ref, donor_cands, donor_complete = hit
-            if (wref() is self and donor_profile != cur_profile
-                    and (donor_complete or pass2 is not None)
-                    and len(donor_cands) == len(empty)
-                    and any(c is not None for c in donor_cands)
-                    and _band_profile_cosine(donor_ref, self._pending_ref, self.n, b, k0) >= _TIER0_REUSE_COS_MIN):
-                donor = (donor_cands, donor_complete)
-        if donor is None:
-            for other_profile, state in self.__dict__.get("_profiles", {}).items():
-                if other_profile == cur_profile:
-                    continue
-                other_pc = state.get("_profile_class")
-                other_got = state.get("_tier0_cand_cache", {}).get(b)
-                if other_pc is None or other_got is None:
-                    continue
-                if int(other_pc.reference_offset(b)) != int(k0):
-                    continue
-                other_cands, other_complete = other_got
-                if ((other_complete or pass2 is not None)
-                        and len(other_cands) == len(empty)
-                        and any(c is not None for c in other_cands)
-                        and _band_profile_cosine(other_pc.reference, self._pending_ref, self.n, b, k0) >= _TIER0_REUSE_COS_MIN):
-                    donor = (other_cands, other_complete)
-                    break
-
-        if donor is not None:
-            donor_cands, donor_complete = donor
-            repriced_cands, repriced_complete = _screeners.reprice_tier0_candidates(
-                tmpl, self._pending_ref, self.n, b, donor_cands, k0=k0,
-                pass2=(call_pass2 if pass2 is not None else None),
-            )
-            if repriced_cands is not None:
-                self._tier0_cand_cache[b] = (repriced_cands, bool(donor_complete and repriced_complete))
-                return repriced_cands
-            step_ref[0] = 0
-            skipped[0] = False
-
+        # Build fresh Tier-0 candidates for this profile.
         cands = _screeners.cluster_tier0_candidates(
             tmpl, self._pending_ref, self.n, b, k0=k0, max_arity=max_k, pass2=call_pass2
         )
-        complete = not skipped[0]
-        self._tier0_cand_cache[b] = (cands, complete)
-        if any(c is not None for c in cands):
-            if getattr(self, "_reuse_finalizer", None) is None:
-                self._reuse_finalizer = weakref.finalize(self, _evict_tier0_reuse, id(self))
-            with _AUTOTUNE_LOCK:
-                _TIER0_REUSE_CACHE[reuse_key] = (
-                    weakref.ref(self), cur_profile, self._pending_ref, cands, complete
-                )
-                _TIER0_REUSE_CACHE.move_to_end(reuse_key)
-                while len(_TIER0_REUSE_CACHE) > _TIER0_REUSE_MAX:
-                    _TIER0_REUSE_CACHE.popitem(last=False)
+        self._tier0_cand_cache[b] = (cands, not skipped[0])
         return cands
+
+    def _reuse_tier0_donor(self, band, k0, templates):
+        """Reprice a compatible donor cluster from another profile of this filter, if present.
+
+        Parameters
+        ----------
+        band : int
+            Tier-0 coarse FFT band length.
+        k0 : int
+            Starting fine bin offset of Tier 0.
+        templates : ndarray
+            Complex template spectra ``(ntemplates, k_bins)``.
+
+        Returns
+        -------
+        tuple of (Tier0Cluster or None, bool)
+            ``(repriced_cluster, donor_whole)``, or ``(None, False)`` when no compatible donor
+            exists or repricing is rejected.
+        """
+        donor = self.__dict__.get("_tier0_donors", {}).get((int(band), int(k0)))
+        if donor is None:
+            return None, False
+        donor_profile, donor_ref, donor_cl, donor_whole = donor
+        if donor_profile == self.__dict__.get("_profile"):
+            return None, False
+        if _band_profile_cosine(donor_ref, self._pending_ref, self.n, band, k0) < _TIER0_REUSE_COS_MIN:
+            return None, False
+        repriced = _screeners.reprice_tier0_cluster(
+            donor_cl, templates, self._pending_ref, self.n, band, k0=k0,
+        )
+        if repriced is None:
+            return None, False
+        return repriced, bool(donor_whole)
 
     def _tier0_cluster_for_band(self, band, templates=None, forced_chain=None):
         """Lazily compute and memoize `Tier0Cluster` (or `None`) for `band` under `_pending_ref`."""
@@ -722,8 +685,17 @@ class HierarchicalFilter(MatchedFilter):
         b = int(band)
         if b in self._tier0_clusters:
             return self._tier0_clusters[b]
-        raw_cands = self._tier0_candidates_for_band(b, templates=templates)
-        cands = _pareto_tier0_candidates(raw_cands)
+        tmpl = self._templates_for_clustering() if templates is None else templates
+        if tmpl is None:
+            self._tier0_clusters[b] = None
+            return None
+        k0 = int(self._profile_class.reference_offset(b))
+        repriced, _ = self._reuse_tier0_donor(b, k0, tmpl)
+        if repriced is not None:
+            cands = [repriced]
+        else:
+            raw_cands = self._tier0_candidates_for_band(b, templates=tmpl)
+            cands = _pareto_tier0_candidates(raw_cands)
         if not cands:
             self._tier0_clusters[b] = None
             return None
@@ -794,6 +766,10 @@ class HierarchicalFilter(MatchedFilter):
             if c_val < best_cost:
                 best_cost = c_val
                 best_cl = cand
+        if best_cl is not None and repriced is None:
+            self._tier0_donors[(b, k0)] = (
+                self.__dict__.get("_profile"), self._pending_ref, best_cl, False
+            )
         self._tier0_clusters[b] = best_cl
         return best_cl
 
@@ -966,13 +942,24 @@ class HierarchicalFilter(MatchedFilter):
         """The live plan, built on first use once the chain is known."""
         if self._mf is not None:
             return self._mf
-        if self._chain is None:
-            if self._pending_ref is None:
-                raise ValueError("set a reference first (set_reference), or pin a chain")
-            self._chain = self._choose_chain(); self._q15 = self._arm_q15(self._chain)
-        self._mf = self._new_cpu_plan(self._chain)
-        self._resolved = None
-        self._restore_into(self._mf, templates)
+        if (templates is None and self._chain is None and self._held_templates is None
+                and getattr(self, "_template_source", None) is not None
+                and (self._template_ready is None or self._template_ready)):
+            templates = np.ascontiguousarray(self._template_source(), dtype=np.complex64)
+        prev_live = self._live_templates
+        if templates is not None:
+            self._live_templates = templates
+        try:
+            if self._chain is None:
+                if self._pending_ref is None:
+                    raise ValueError("set a reference first (set_reference), or pin a chain")
+                self._chain = self._choose_chain()
+                self._q15 = self._arm_q15(self._chain)
+            self._mf = self._new_cpu_plan(self._chain)
+            self._resolved = None
+            self._restore_into(self._mf, templates)
+        finally:
+            self._live_templates = prev_live
         return self._mf
 
     def _sync_direct_prices(self, plan, real_series):
@@ -1004,8 +991,13 @@ class HierarchicalFilter(MatchedFilter):
             taps = getattr(self, "_taps", None)
             if taps is not None:
                 if r.direct_hw is not None:
-                    if want_real:
-                        plan.set_real_series(True)
+                    if want_real and plan.set_real_series(True):
+                        d["_ep_real"] = (plan, True)
+                    else:
+                        if d.get("_ep_real") == (plan, True):
+                            plan.set_real_series(False)
+                            d["_ep_real"] = (plan, False)
+                        want_real = False
                     prices = _prices._direct_pair_prices(self.n, plan, real_series=want_real,
                                                          complex_taps=bool(taps[2]))
                     if prices is not None:
@@ -1377,21 +1369,20 @@ class HierarchicalFilter(MatchedFilter):
         tie_slack = 1.0 + _choice.TIE
         shared = {}        # band -> the smallest screener-to-template ratio found
         whole = set()      # clustered bands whose ratio is what they can share
+        cur_profile = self.__dict__.get("_profile")
         for b0 in ordered_b0:
             limit = best_upper * (tie_slack if b0 < best_b0 else 1.0)
             if lb_by_b0[b0] >= limit or not math.isfinite(lb_by_b0[b0]):
                 continue
-            def bound(ratio, alpha=None, b0=b0):
+            def bound(ratio, b0=b0):
                 # the cheapest chain from b0 with tier 0 at this screener ratio
-                # and no loss of signal (alpha 1, no lag padding) unless an upper
-                # alpha bound is given: a lower bound
-                kw = {} if alpha is None else dict(tier0_clusters={b0: (alpha, 0)})
+                # and no loss of signal (alpha 1, no lag padding): a lower bound
                 _, plans_r = _gatechain.choose_chain(
                     self._profile_class, self.n, snr, self.fd,
                     ntemplates=self.ntemplates,
                     cost=base_cm.with_tier0_cluster({b0: ratio}, single_tier=is_cpu),
                     max_tiers=tiers,
-                    window=self.search_window, first=b0, **kw)
+                    window=self.search_window, first=b0)
                 return min((q["cost"] for q in plans_r), default=float("inf"))
 
             def next_can_win(prev_cl, cur_cap=2, limit=limit, bound=bound, opt_b=opt_map[b0]):
@@ -1399,8 +1390,7 @@ class HierarchicalFilter(MatchedFilter):
                 nc_prev = int(prev_cl.offsets.size) - 1
                 rem_div = max(2, max_k // max(int(cur_cap), 2))
                 r_best = max(opt_b, round(math.ceil(nc_prev / rem_div) / nt * 20.0) / 20.0)
-                a_ub = min(1.0, math.ceil((prev_cl.alpha + 0.01) * 200.0 - 1e-9) / 200.0)
-                return bound(r_best, alpha=(a_ub if a_ub < 1.0 else None)) < limit
+                return bound(r_best) < limit
 
             # A wider band shares no better than a narrower one: templates that
             # agree over more of the spectrum agree over less of it too (the rule
@@ -1414,17 +1404,25 @@ class HierarchicalFilter(MatchedFilter):
                     and bound(max(opt_map[b0], floor)) >= limit):
                 self._tier0_clusters[b0] = None
                 continue
-            raw_cands = self._tier0_candidates_for_band(b0, templates=templates,
-                                                        pass2=next_can_win)
-            found = [float(c.ratio) for c in raw_cands if c is not None]
-            if found:
-                shared[b0] = min(found)
-                if _shares_freely(raw_cands, self._tier0_cand_cache[b0][1],
-                                  _tier0_min_clusters(b0, is_cpu)):
-                    whole.add(b0)
-            cands = _pareto_tier0_candidates(raw_cands)
+            k0 = int(self._profile_class.reference_offset(b0))
             best_cand = None
             best_cand_b0_cost = uncl_by_b0[b0]
+            repriced, donor_whole = self._reuse_tier0_donor(b0, k0, templates)
+            if repriced is not None:
+                shared[b0] = float(repriced.ratio)
+                if donor_whole:
+                    whole.add(b0)
+                cands = [repriced]
+            else:
+                raw_cands = self._tier0_candidates_for_band(b0, templates=templates,
+                                                            pass2=next_can_win)
+                found = [float(c.ratio) for c in raw_cands if c is not None]
+                if found:
+                    shared[b0] = min(found)
+                    if _shares_freely(raw_cands, self._tier0_cand_cache[b0][1],
+                                      _tier0_min_clusters(b0, is_cpu)):
+                        whole.add(b0)
+                cands = _pareto_tier0_candidates(raw_cands)
             for cand in reversed(cands):
                 if bound(cand.ratio) >= min(limit, best_cand_b0_cost):
                     continue
@@ -1439,6 +1437,10 @@ class HierarchicalFilter(MatchedFilter):
                 if cand_b0_cost < best_cand_b0_cost:
                     best_cand_b0_cost = cand_b0_cost
                     best_cand = cand
+            if best_cand is not None and repriced is None:
+                self._tier0_donors[(b0, k0)] = (
+                    cur_profile, self._pending_ref, best_cand, b0 in whole
+                )
             self._tier0_clusters[b0] = best_cand
             if best_cand is not None and best_cand_b0_cost < best_upper:
                 best_upper = best_cand_b0_cost
@@ -1581,10 +1583,13 @@ class HierarchicalFilter(MatchedFilter):
                          _synced_t0=None, _synced_t1=None, _chain=self._pinned)
             for a in ("_applied_plan", "_applied_res", "_applied_real"):
                 state.pop(a, None)
+        owner = self.__dict__.get("_template_owner")
+        if owner is not None and self._mf is not owner:
+            self._mf = None
+            self.__dict__.pop("_template_owner", None)
 
     def set_templates(self, spectra, index=None):
-        self._tmpl_gen = int(getattr(self, "_tmpl_gen", 0)) + 1
-        _evict_tier0_reuse(id(self))
+        self._tier0_donors = {}
         self._recalibrate_other_profiles()
         if index is not None:
             self._clusters_allowed = False
@@ -1601,6 +1606,7 @@ class HierarchicalFilter(MatchedFilter):
                     self._mf.clear_tier0_clusters()   # drops the nested Tier-1 clusters too
             if self._pinned is None and self._chain is not None and self._chosen_csig:
                 self._chain, self._mf, self._resolved = None, None, None
+                self.__dict__.pop("_template_owner", None)
                 self._ckey = None
                 self.__dict__.pop("_call_plans", None)
             return super().set_templates(spectra, index=index)
@@ -1649,6 +1655,7 @@ class HierarchicalFilter(MatchedFilter):
         rebuild = self._mf is None or getattr(self._mf, 'k', self.n) != k
         if rebuild:
             self._mf = None
+            self.__dict__.pop("_template_owner", None)
         # A new plan consumes this batch while restoring its state; regenerating it
         # from the template source here would duplicate both generation and ingestion.
         prev_live = self._live_templates
@@ -1695,6 +1702,7 @@ class HierarchicalFilter(MatchedFilter):
             # The model priced the chain without the direct refine: choose again (the plan is
             # rebuilt on next use and replays reference, templates and data).
             self._chain, self._mf, self._resolved = None, None, None
+            self.__dict__.pop("_template_owner", None)
         elif self._mf is not None:
             self._mf.set_taps(taps, taps.shape[1], counts, cplx)
             self._resolved = None               # the direct window is part of the resolved plan
@@ -1725,8 +1733,8 @@ class HierarchicalFilter(MatchedFilter):
         if h != self._hermitian:
             self._hermitian = h
             self._resolved = None
-            self._tmpl_gen = int(getattr(self, "_tmpl_gen", 0)) + 1
-            _evict_tier0_reuse(id(self))
+            self._tier0_donors = {}
+            self._recalibrate_other_profiles()
             if h and (self._tier0_clusters or self._tier0_cand_cache or self._tier1_clusters):
                 self._tier0_clusters = {}
                 self._tier0_cand_cache = {}
@@ -1737,6 +1745,7 @@ class HierarchicalFilter(MatchedFilter):
                 self.__dict__.pop("_call_plans", None)
                 if self._pinned is None and self._chain is not None and self._chosen_csig:
                     self._chain, self._mf = None, None
+                    self.__dict__.pop("_template_owner", None)
         if self._mf is not None:
             self._mf.set_hermitian(self._hermitian)
         # The GPU kernels take full spectra: half-length templates were unpacked when

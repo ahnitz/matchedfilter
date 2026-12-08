@@ -926,7 +926,7 @@ def _flop_cost(chain, reach, n):
 
 
 _CHOICE_CACHE = OrderedDict()
-_PLAN_CACHE_MAX = 64
+_PLAN_CACHE_MAX = 512
 
 
 def _plan_cache_put(cache, key, value):

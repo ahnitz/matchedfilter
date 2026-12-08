@@ -431,73 +431,103 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     if multi.size == 0:
         return out
     t_m = members[multi]
-    B64 = bvecs[cid[multi]]
-    v_c = np.sum((B64.real * B64.real + B64.imag * B64.imag) * W32[None, :], axis=1, dtype=np.float64)
+    cid_m = cid[multi]
+    v_c_all = np.sum(
+        (bvecs.real * bvecs.real + bvecs.imag * bvecs.imag) * W32[None, :],
+        axis=1,
+        dtype=np.float64,
+    )
+    v_c = v_c_all[cid_m]
     reach = min(R, int(lag_pad) * R)
     taus64 = exp_all64[R - reach:R + reach + 1]
-    prod64 = B64.conj() * WC64[t_m]
-    ov = np.max(np.abs(prod64 @ taus64.T), axis=1).astype(np.float64) / np.sqrt(np.maximum(v_c, 1e-300))
+    z = (bvecs[cid_m].conj() * WC64[t_m]) @ taus64.T
+    max_mag2 = np.max(z.real * z.real + z.imag * z.imag, axis=1).astype(np.float64)
+    ov = np.sqrt(max_mag2) / np.sqrt(np.maximum(v_c, 1e-300))
     out[t_m] = np.minimum(1.0, np.sqrt(v_c / v[t_m]) * ov)
     return out
 
 
-def reprice_tier0_cluster(donor, C, W, v, valid, WC64, W32, exp_all64, R, band, k0, k_lo, length):
+def reprice_tier0_cluster(donor, spectra, power, n, band, k0=0, min_alpha=0.85,
+                          max_alpha_drop=0.04):
     """Re-normalize a donor ``Tier0Cluster`` and measure its retentions under a target profile.
 
-    Reuses the donor partition and multi-member screener shapes while rescaling each
-    multi-member screener so its variance under the target profile weights matches its
-    members' mean variance, replacing singleton screeners with the target profile's exact
-    scaled templates, and recomputing exact member retentions via :func:`_screener_retention`.
+    Performs lightweight band setup (skipping unit-vector sorting), rescales each multi-member
+    screener so its variance under the target profile weights matches its members' mean
+    variance, replaces singleton screeners with the target profile's exact scaled templates,
+    recomputes exact member retentions via :func:`_screener_retention`, and rejects poor matches.
 
     Parameters
     ----------
     donor : Tier0Cluster
         Screener cluster built under a reference profile with matching ``band`` and ``k0``.
-    C : numpy.ndarray
-        ``(nt, length)`` complex128 target-profile scaled band templates.
-    W : numpy.ndarray
-        ``(length,)`` float64 target-profile inverse-PSD weights.
-    v : numpy.ndarray
-        ``(nt,)`` float64 target-profile member variances.
-    valid : numpy.ndarray
-        ``(nt,)`` bool mask indicating templates with positive target-profile variance.
-    WC64 : numpy.ndarray
-        ``(nt, length)`` complex64 ``W * C / sqrt(v)`` for the target profile.
-    W32 : numpy.ndarray
-        ``(length,)`` float32 target-profile inverse-PSD weights.
-    exp_all64 : numpy.ndarray
-        ``(2R + 1, length)`` complex64 fine-lag phase ramps.
-    R : int
-        Fine samples per coarse sample.
+    spectra : array_like
+        Complex frequency-domain template bank of shape ``(nt, k_bins)``.
+    power : array_like
+        Expected nonnegative filter-output power profile of length ``n``.
+    n : int
+        Full fine FFT block length.
     band : int
         Tier-0 coarse FFT band length.
-    k0 : int
-        Starting fine bin offset of the band.
-    k_lo : int
-        Resolved first fine bin index of the band.
-    length : int
-        Number of active fine bins in the band.
+    k0 : int, optional
+        Starting fine bin offset of Tier 0 (default ``0``).
+    min_alpha : float or None, optional
+        Minimum allowed effective and worst-member retention (default ``0.85``; ``None``
+        disables this check).
+    max_alpha_drop : float or None, optional
+        Maximum allowed retention drop relative to ``donor.alpha`` (default ``0.04``; ``None``
+        disables this check).
 
     Returns
     -------
     Tier0Cluster or None
-        Repriced screener cluster under the target profile, or ``None`` if the partition is
-        incompatible or produces invalid/non-finite variances or retentions.
+        Repriced screener cluster under the target profile, or ``None`` if incompatible or
+        rejected by retention guards.
     """
     if donor is None:
         return None
-    nt = int(C.shape[0])
+    n, b0, k0 = int(n), int(band), int(k0)
+    H = np.asarray(spectra)
+    if H.ndim != 2 or H.shape[0] < 2 or b0 < 1 or b0 >= n // 2 or n % b0 != 0:
+        return None
+    nt = int(H.shape[0])
     offsets = np.asarray(donor.offsets, dtype=np.int32)
     members = np.asarray(donor.members, dtype=np.int32)
     nc = int(offsets.size) - 1
     if (offsets.ndim != 1 or nc < 1 or int(offsets[0]) != 0 or int(offsets[-1]) != nt
-            or members.shape != (nt,) or np.asarray(donor.specs).shape != (nc, band)):
+            or members.shape != (nt,) or np.asarray(donor.specs).shape != (nc, b0)):
         return None
     sizes = offsets[1:] - offsets[:-1]
     if np.any(sizes < 1):
         return None
 
-    bvecs = _unwrap_band_slots(donor.specs, band, k0, k_lo, length)
+    # Lightweight target-profile band setup (no U64 unit vectors or frequency sort).
+    p = _norm_profile(np.asarray(power, dtype=np.float32), n)
+    k_lo, k_hi = _band_slice(n, b0, k0)
+    length = k_hi - k_lo
+    if length <= 0 or k_hi > H.shape[1]:
+        return None
+    p_band = p[k_lo:k_hi]
+    total = float(p_band.sum())
+    if total <= 0.0:
+        return None
+    H_band = np.ascontiguousarray(H[:, k_lo:k_hi], dtype=np.complex128)
+    C = np.empty((nt, length), dtype=np.complex128)
+    W = np.empty(length, dtype=np.float64)
+    v = np.empty(nt, dtype=np.float64)
+    valid = np.empty(nt, dtype=np.bool_)
+    inv_sqrt_v = np.empty(nt, dtype=np.float64)
+    sqrt_W = np.empty(length, dtype=np.float64)
+    WC64 = np.empty((nt, length), dtype=np.complex64)
+    if _core.tier0_band(H_band, np.ascontiguousarray(p_band, dtype=np.float64),
+                        1.0 / math.sqrt(total), C, W, v, valid.view(np.uint8), inv_sqrt_v,
+                        sqrt_W, WC64) != 0:
+        return None
+    if int(np.count_nonzero(valid)) < 2:
+        return None
+    W32 = W.astype(np.float32)
+    R, _, _, exp_all64, _, _, _, _, _ = _lag_tables(n, k_lo, k_hi, b0)
+
+    bvecs = _unwrap_band_slots(donor.specs, b0, k0, k_lo, length)
     new_bvecs = np.empty_like(bvecs)
 
     # Singletons take the target profile's exact scaled template directly.
@@ -526,7 +556,7 @@ def reprice_tier0_cluster(donor, C, W, v, valid, WC64, W32, exp_all64, R, band, 
             return None
         new_bvecs[multi_idx] = (bvecs_m * np.sqrt(target_v / v_c)[:, None]).astype(np.complex64)
 
-    specs_out = _band_slots(new_bvecs, band, k0, k_lo)
+    specs_out = _band_slots(new_bvecs, b0, k0, k_lo)
     alphas = _screener_retention(
         new_bvecs, offsets, members, np.ones(nt, dtype=np.float64), int(donor.lag_pad),
         W32, WC64, exp_all64, int(R), v,
@@ -535,6 +565,10 @@ def reprice_tier0_cluster(donor, C, W, v, valid, WC64, W32, exp_all64, R, band, 
         return None
     raw_a = float(np.mean(alphas) - 0.5 * np.std(alphas))
     eff_a = max(0.5, min(1.0, math.floor(raw_a * 200.0 + 1e-9) / 200.0))
+    if min_alpha is not None and (eff_a < float(min_alpha) or float(np.min(alphas)) < float(min_alpha)):
+        return None
+    if max_alpha_drop is not None and eff_a < float(donor.alpha) - float(max_alpha_drop):
+        return None
     return Tier0Cluster(
         specs=specs_out,
         offsets=offsets,
@@ -544,73 +578,6 @@ def reprice_tier0_cluster(donor, C, W, v, valid, WC64, W32, exp_all64, R, band, 
         alpha=eff_a,
         member_alphas=np.asarray(alphas, dtype=np.float32),
     )
-
-
-def reprice_tier0_candidates(spectra, power, n, band, donor_cands, k0=0, pass2=None,
-                             min_alpha=0.85, max_alpha_drop=0.04):
-    """Reprice a tuple of donor ``Tier0Cluster`` candidates under a target noise profile.
-
-    Stops early according to ``pass2`` just like :func:`cluster_tier0_candidates`, and falls
-    back (returns ``(None, False)``) whenever any repriced level fails validation or drops
-    retention past ``min_alpha`` / ``max_alpha_drop``.
-
-    Parameters
-    ----------
-    spectra : array_like
-        Complex frequency-domain template bank of shape ``(nt, k_bins)``.
-    power : array_like
-        Expected nonnegative filter-output power profile of length ``n``.
-    n : int
-        Full fine FFT block length.
-    band : int
-        Tier-0 coarse FFT band length.
-    donor_cands : sequence of (Tier0Cluster or None)
-        Donor candidate hierarchy ordered by pass.
-    k0 : int, optional
-        Starting fine bin offset of Tier 0 (default ``0``).
-    pass2 : callable, optional
-        Pass-continuation predicate called with the preceding repriced cluster (default ``None``).
-    min_alpha : float, optional
-        Minimum repriced effective retention allowed without falling back (default ``0.85``).
-    max_alpha_drop : float, optional
-        Maximum allowed retention drop relative to the donor cluster (default ``0.04``).
-
-    Returns
-    -------
-    tuple of ((tuple or None), bool)
-        ``(repriced_cands, complete)`` matching the arity-slot tuple length of
-        ``donor_cands``, or ``(None, False)`` if fresh clustering is required.
-    """
-    setup = _band_setup(spectra, power, int(n), int(band), int(k0))
-    if setup is None or np.count_nonzero(setup.valid) < 2:
-        return None, False
-    out = []
-    skipped = False
-    prev_cl = None
-    for idx, donor in enumerate(donor_cands):
-        if donor is None:
-            break
-        if idx > 0:
-            if int(prev_cl.offsets.size) - 1 < 2:
-                break
-            if pass2 is not None and not pass2(prev_cl):
-                skipped = True
-                break
-        cl = reprice_tier0_cluster(
-            donor, setup.C, setup.W, setup.v, setup.valid, setup.WC64, setup.W32,
-            setup.exp_all64, setup.R, int(band), int(k0), setup.k_lo, setup.length,
-        )
-        if (cl is None or cl.alpha < float(min_alpha)
-                or float(np.min(cl.member_alphas)) < float(min_alpha)
-                or cl.alpha < float(donor.alpha) - float(max_alpha_drop)):
-            return None, False
-        out.append(cl)
-        prev_cl = cl
-    if not out:
-        return None, False
-    while len(out) < len(donor_cands):
-        out.append(None)
-    return tuple(out), not skipped
 
 
 #: Smallest member retention a Tier-1 sub-screener may have (cluster_tier1_from_tier0).
