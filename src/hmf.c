@@ -39,7 +39,12 @@ int ap_gate16_run_pairs_lag(void *g,int d0,int t0,const int *dsel,const int *tse
 #define HMF_PEND_Q15 4u
 
 /* One coarse tier of the gate chain. Tier i runs on the survivors of tier i-1
-   (tier 0 on every pair); the survivors of the last tier get the full refine. */
+   (tier 0 on every pair); the survivors of the last tier get the full refine.
+   Invariant: when shared_tier != NULL (on a child plan with shared_from != NULL),
+   this tier has no own mf/qtm/qts and borrows owner's tier via hmf_resolve_tier_exec;
+   t_exec->tier_user records which plan owns t_exec's currently ingested data rows;
+   dropped == 1 means own template copies were released and will be restored from
+   full-resolution templates on demand. */
 typedef struct hmf_tier_s {
   size_t m,k0;                    /* band: coarse transform length and starting fine bin */
   ap_mf_plan *mf;
@@ -100,9 +105,10 @@ struct ap_hmf_plan {
   float *twiddles,*tw_scratch;
   float *tmpls_half,*prod_scratch;
   /* Template storage shared with another plan of the same templates (ap_hmf_create_chain_shared):
-     the plan it is shared from, whose full plan, half-spectrum templates and taps this one
-     reads and does not free. full_user, on the plan that owns them, is the plan whose data
-     rows the full plan holds: another plan's are not this one's (hmf_claim_full). */
+     shared_from is the owner plan (nchildren tracks active children so owner only drops
+     when unshared); full_user tracks which plan's data rows owner->full holds (hmf_claim_full);
+     taps_shared == 1 means taps/taps_slab/tap_len alias owner; DIF plans allocate tmpls_half
+     lazily on set_hermitian(1). Owner must outlive shared children, and calls run sequentially. */
   struct ap_hmf_plan *shared_from;
   int nchildren;
   const struct ap_hmf_plan *full_user;
@@ -199,7 +205,11 @@ int ap_hmf_effective_group(size_t n,int requested){
 
 /* Thread-local execution workspace: per-call transient buffers (spec staging, coarse peak
    output cebuf, Q15 survivor lists) shared across every plan executed on one thread rather
-   than permanently allocated per plan. */
+   than permanently allocated per plan.
+   Invariants: p->spec, tier->cebuf, and p->qpass/qd/qt/qidx/qstat bind from hmf_ws on entry
+   and are reset to NULL before exit; tiers execute sequentially so cebuf is reused across
+   tiers with only the firing entries of the final tier read by hmf_refine; in_use counts
+   active call depth so ap_hmf_trim_caches() only frees idle buffers. */
 typedef struct {
   float *spec[2];
   size_t spec_cap[2];
@@ -211,6 +221,7 @@ typedef struct {
   size_t q_cap;
   float *qstat;
   size_t qstat_cap;
+  int in_use;
 } hmf_ws;
 
 static void hmf_ws_destroy(void *v){
@@ -227,9 +238,12 @@ static void hmf_ws_destroy(void *v){
 static pthread_once_t hmf_ws_once=PTHREAD_ONCE_INIT;
 static pthread_key_t hmf_ws_key;
 static void hmf_ws_init(void){ pthread_key_create(&hmf_ws_key,hmf_ws_destroy); }
-static hmf_ws *hmf_ws_get(void){
+static hmf_ws *hmf_ws_peek(void){
   pthread_once(&hmf_ws_once,hmf_ws_init);
-  hmf_ws *ws=(hmf_ws *)pthread_getspecific(hmf_ws_key);
+  return (hmf_ws *)pthread_getspecific(hmf_ws_key);
+}
+static hmf_ws *hmf_ws_get(void){
+  hmf_ws *ws=hmf_ws_peek();
   if(!ws){
     ws=(hmf_ws *)calloc(1,sizeof(*ws));
     if(ws && pthread_setspecific(hmf_ws_key,ws)!=0){ free(ws); return NULL; }
@@ -242,8 +256,19 @@ __declspec(thread) static hmf_ws hmf_ws_static;
 #else
 _Thread_local static hmf_ws hmf_ws_static;
 #endif
+static hmf_ws *hmf_ws_peek(void){ return &hmf_ws_static; }
 static hmf_ws *hmf_ws_get(void){ return &hmf_ws_static; }
 #endif
+
+void ap_hmf_trim_caches(void){
+  hmf_ws *ws=hmf_ws_peek();
+  if(!ws || ws->in_use>0) return;
+  ap_free(ws->spec[0]); ap_free(ws->spec[1]);
+  ap_free(ws->cebuf);
+  ap_free(ws->qpass); ap_free(ws->qd); ap_free(ws->qt);
+  ap_free(ws->qidx); ap_free(ws->qstat);
+  memset(ws,0,sizeof(*ws));
+}
 
 static float *hmf_ws_spec(hmf_ws *ws,int slot,size_t nfloats){
   if(!ws) return NULL;
@@ -1855,8 +1880,10 @@ int ap_hmf_run_series(ap_hmf_plan *p,
   const size_t nb0=hmf_nbins_phased(p,binsize,win_start[0],win_end[0],
                                     bin_phase?bin_phase[0]:0u);
   int total=0;
-  p->spec=hmf_ws_spec(hmf_ws_get(),0,(size_t)p->dgroup*(2*p->n+16));
+  hmf_ws *ws=hmf_ws_get();
+  p->spec=hmf_ws_spec(ws,0,(size_t)p->dgroup*(2*p->n+16));
   if(!p->spec) return -1;
+  ws->in_use++;
   /* Filter several blocks together where they share a window.  Blocks differ
      only at a segment's edges, so runs of equal windows are long. */
   for(int b0=0;b0<nblocks;){
@@ -1888,11 +1915,13 @@ int ap_hmf_run_series(ap_hmf_plan *p,
     b0+=g;
   }
   p->spec=NULL;
+  ws->in_use--;
   p->c_series += ap_ticks()-call0;
   return total;
 fail:
   hmf_series_done(p,p->dgroup);
   p->spec=NULL;
+  ws->in_use--;
   return -1;
 }
 
@@ -2097,6 +2126,8 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
   int *b0=calloc((size_t)njobs,sizeof(int));
   ap_peak *slab_pk=NULL;
   int *slab_cnt=NULL;
+  hmf_ws *ws=NULL;
+  int ws_held=0;
   if(!nb0||!caps||!b0) goto fail;
 
   size_t max_pk=1, max_cnt=1;
@@ -2116,8 +2147,10 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
   slab_cnt=malloc(max_cnt*sizeof(int));
   if(!slab_pk||!slab_cnt) goto fail;
 
-  hmf_ws *ws=hmf_ws_get();
+  ws=hmf_ws_get();
   if(!ws) goto fail;
+  ws->in_use++;
+  ws_held=1;
 
   for(int c0=0;c0<njobs;){
     int c1=c0+1;
@@ -2266,6 +2299,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
     c0=c1;
   }
   for(int i=0;i<njobs;i++) if(jobs[i].p) hmf_series_done(jobs[i].p,jobs[i].p->dgroup);
+  if(ws_held){ ws->in_use--; ws_held=0; }
   ap_free(slab_pk); ap_free(slab_cnt); ap_free(nb0); ap_free(caps); ap_free(b0);
   return 0;
 
@@ -2279,6 +2313,7 @@ fail:
     jobs[i].out_flat=NULL; jobs[i].out_idx=NULL; jobs[i].out_val=NULL;
     jobs[i].out_count=0; jobs[i].total=0;
   }
+  if(ws_held){ ws->in_use--; ws_held=0; }
   ap_free(slab_pk); ap_free(slab_cnt); ap_free(nb0); ap_free(caps); ap_free(b0);
   return -1;
 }
@@ -3074,11 +3109,16 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
   if(start>=end) return 0;
   for(int i=0;i<p->ntiers;i++)
     if(!isfinite(p->tier[i].thr) || p->tier[i].thr < 0) return -1;
-  if((p->q15 || p->tier1_clustered) && hmf_ws_bind_q(hmf_ws_get(),p,(p->dump||p->trace)))
+  hmf_ws *ws=hmf_ws_get();
+  if(ws) ws->in_use++;
+  if((p->q15 || p->tier1_clustered) && hmf_ws_bind_q(ws,p,(p->dump||p->trace))){
+    if(ws) ws->in_use--;
     return -1;
+  }
   int rc=hmf_run_body(p,d0,nd,t0,nt,binsize,threshold,peaks,counts,start,end);
   p->qpass=NULL; p->qd=NULL; p->qt=NULL; p->qidx=NULL; p->qstat=NULL;
   for(int i=0;i<p->ntiers;i++) p->tier[i].cebuf=NULL;
+  if(ws) ws->in_use--;
   return rc;
 }
 

@@ -98,6 +98,30 @@ _TIER0_PRUNE_WIDER = True
 _TIER0_REUSE_COS_MIN = 0.90
 
 
+class _Tier0Donor(NamedTuple):
+    """Reusable Tier-0 candidate cluster and selection floor from a donor profile.
+
+    Attributes
+    ----------
+    profile : hashable or None
+        Donor profile name from which the cluster was built.
+    reference : ndarray
+        Reference power profile active when the donor was built.
+    cluster : Tier0Cluster
+        Selected Tier-0 shared-screener cluster for the donor profile.
+    whole : bool
+        True when all Pareto passes were evaluated and the donor won without pruning.
+    min_ratio : float
+        Smallest screener ratio seen in this band, used as a pruning floor.
+    """
+
+    profile: object
+    reference: np.ndarray
+    cluster: object
+    whole: bool
+    min_ratio: float
+
+
 def _band_profile_cosine(ref_a, ref_b, n, band, k0):
     """Cosine similarity of two power profiles over active band bins ``[k_lo, k_hi)``."""
     k_lo, k_hi = _gatedraws._band_slice(int(n), int(band), int(k0))
@@ -385,7 +409,7 @@ class HierarchicalFilter(MatchedFilter):
         super()._count_held(tally)
         d = self.__dict__
         tally.arrays(d.get("_taps"))
-        tally.arrays([v[2] for v in d.get("_tier0_donors", {}).values()])
+        tally.arrays([v.cluster for v in d.get("_tier0_donors", {}).values()])
         tally.compiled(d.get("_template_owner"))
         states = [d] + list(d.get("_profiles", {}).values())
         for state in states:
@@ -666,17 +690,16 @@ class HierarchicalFilter(MatchedFilter):
         donor = self.__dict__.get("_tier0_donors", {}).get((int(band), int(k0)))
         if donor is None:
             return None, False, None
-        donor_profile, donor_ref, donor_cl, donor_whole, donor_min_ratio = donor
-        if donor_profile == self.__dict__.get("_profile"):
+        if donor.profile == self.__dict__.get("_profile"):
             return None, False, None
-        if _band_profile_cosine(donor_ref, self._pending_ref, self.n, band, k0) < _TIER0_REUSE_COS_MIN:
+        if _band_profile_cosine(donor.reference, self._pending_ref, self.n, band, k0) < _TIER0_REUSE_COS_MIN:
             return None, False, None
         repriced = _screeners.reprice_tier0_cluster(
-            donor_cl, templates, self._pending_ref, self.n, band, k0=k0,
+            donor.cluster, templates, self._pending_ref, self.n, band, k0=k0,
         )
         if repriced is None:
             return None, False, None
-        return repriced, bool(donor_whole), float(donor_min_ratio)
+        return repriced, bool(donor.whole), float(donor.min_ratio)
 
     def _tier0_cluster_for_band(self, band, templates=None, forced_chain=None):
         """Lazily compute and memoize `Tier0Cluster` (or `None`) for `band` under `_pending_ref`."""
@@ -770,8 +793,12 @@ class HierarchicalFilter(MatchedFilter):
         if best_cl is not None and repriced is None:
             min_r = min((float(c.ratio) for c in raw_cands if c is not None),
                         default=float(best_cl.ratio))
-            self._tier0_donors[(b, k0)] = (
-                self.__dict__.get("_profile"), self._pending_ref, best_cl, False, min_r
+            self._tier0_donors[(b, k0)] = _Tier0Donor(
+                profile=self.__dict__.get("_profile"),
+                reference=self._pending_ref,
+                cluster=best_cl,
+                whole=False,
+                min_ratio=min_r,
             )
         self._tier0_clusters[b] = best_cl
         return best_cl
@@ -1464,8 +1491,12 @@ class HierarchicalFilter(MatchedFilter):
                 donor_whole = (b0 in whole) and (
                     float(donor_cl.ratio) <= donor_min_ratio + 1e-12
                 )
-                self._tier0_donors[(b0, k0)] = (
-                    cur_profile, self._pending_ref, donor_cl, donor_whole, donor_min_ratio
+                self._tier0_donors[(b0, k0)] = _Tier0Donor(
+                    profile=cur_profile,
+                    reference=self._pending_ref,
+                    cluster=donor_cl,
+                    whole=donor_whole,
+                    min_ratio=donor_min_ratio,
                 )
             self._tier0_clusters[b0] = best_cand
             if best_cand is not None and best_cand_b0_cost < best_upper:

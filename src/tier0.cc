@@ -401,112 +401,110 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   float *tb = tl_pair_scratch.tb, *eb = tb + Q * mcp;
   double *col_e = tl_pair_scratch.col_e;
   int32_t *perm = tl_pair_scratch.perm;
-  if (true) {
-    // Order frequency bins by descending chunk energy and trim exact-zero trailing bins.
-    memset(col_e, 0, (size_t)len * sizeof(double));
-    for (long long b = 0; b < mc; b++) {
-      const float *rb = ur + b * len, *ib = ui + b * len;
-      for (long long k = 0; k < len; k++)
-        col_e[k] += (double)rb[k] * (double)rb[k] + (double)ib[k] * (double)ib[k];
+  // Order frequency bins by descending chunk energy and trim exact-zero trailing bins.
+  memset(col_e, 0, (size_t)len * sizeof(double));
+  for (long long b = 0; b < mc; b++) {
+    const float *rb = ur + b * len, *ib = ui + b * len;
+    for (long long k = 0; k < len; k++)
+      col_e[k] += (double)rb[k] * (double)rb[k] + (double)ib[k] * (double)ib[k];
+  }
+  for (long long k = 0; k < len; k++) perm[k] = (int32_t)k;
+  std::stable_sort(perm, perm + len, [col_e](int32_t a, int32_t b) {
+    const double ea_ = col_e[a], eb_ = col_e[b];
+    const bool na = !(ea_ == ea_), nb = !(eb_ == eb_);
+    if (na != nb) return !na;
+    return ea_ > eb_;
+  });
+  long long eff_len = len;
+  while (eff_len > 0 && col_e[perm[eff_len - 1]] == 0.0) eff_len--;
+  if (eff_len == 0) return 0;
+  double total_e = 0.0;
+  for (long long k = 0; k < eff_len; k++) total_e += col_e[perm[k]];
+  long long send[kStretches];
+  if (total_e > 0.0) {
+    static constexpr double kCumFracs[Q] = {0.50, 0.75, 0.90, 0.98};
+    double cum = 0.0;
+    int q = 0;
+    for (long long k = 0; k < eff_len && q < Q; k++) {
+      cum += col_e[perm[k]];
+      while (q < Q && cum >= kCumFracs[q] * total_e) send[q++] = k + 1;
     }
-    for (long long k = 0; k < len; k++) perm[k] = (int32_t)k;
-    std::stable_sort(perm, perm + len, [col_e](int32_t a, int32_t b) {
-      const double ea_ = col_e[a], eb_ = col_e[b];
-      const bool na = !(ea_ == ea_), nb = !(eb_ == eb_);
-      if (na != nb) return !na;
-      return ea_ > eb_;
-    });
-    long long eff_len = len;
-    while (eff_len > 0 && col_e[perm[eff_len - 1]] == 0.0) eff_len--;
-    if (eff_len == 0) return 0;
-    double total_e = 0.0;
-    for (long long k = 0; k < eff_len; k++) total_e += col_e[perm[k]];
-    long long send[kStretches];
-    if (total_e > 0.0) {
-      static constexpr double kCumFracs[Q] = {0.50, 0.75, 0.90, 0.98};
-      double cum = 0.0;
-      int q = 0;
-      for (long long k = 0; k < eff_len && q < Q; k++) {
-        cum += col_e[perm[k]];
-        while (q < Q && cum >= kCumFracs[q] * total_e) send[q++] = k + 1;
-      }
-      while (q < Q) send[q++] = eff_len;
-      send[kStretches - 1] = eff_len;
-    } else {
-      for (int q = 0; q < kStretches; q++) send[q] = ((q + 1) * eff_len) / kStretches;
-      send[kStretches - 1] = eff_len;
+    while (q < Q) send[q++] = eff_len;
+    send[kStretches - 1] = eff_len;
+  } else {
+    for (int q = 0; q < kStretches; q++) send[q] = ((q + 1) * eff_len) / kStretches;
+    send[kStretches - 1] = eff_len;
+  }
+  memset(utr, 0, (size_t)(eff_len * mcp) * sizeof(float));
+  memset(uti, 0, (size_t)(eff_len * mcp) * sizeof(float));
+  memset(ar, 0, (size_t)(mca * eff_len) * sizeof(float));
+  memset(ai, 0, (size_t)(mca * eff_len) * sizeof(float));
+  for (long long b = 0; b < mc; b++) {
+    const float *rb = ur + b * len, *ib = ui + b * len;
+    float *arb = ar + b * eff_len, *aib = ai + b * eff_len;
+    for (long long k = 0; k < eff_len; k++) {
+      const int32_t pk = perm[k];
+      const float rval = rb[pk], ival = ib[pk];
+      utr[k * mcp + b] = arb[k] = rval;
+      uti[k * mcp + b] = aib[k] = ival;
     }
-    memset(utr, 0, (size_t)(eff_len * mcp) * sizeof(float));
-    memset(uti, 0, (size_t)(eff_len * mcp) * sizeof(float));
-    memset(ar, 0, (size_t)(mca * eff_len) * sizeof(float));
-    memset(ai, 0, (size_t)(mca * eff_len) * sizeof(float));
-    for (long long b = 0; b < mc; b++) {
-      const float *rb = ur + b * len, *ib = ui + b * len;
-      float *arb = ar + b * eff_len, *aib = ai + b * eff_len;
-      for (long long k = 0; k < eff_len; k++) {
-        const int32_t pk = perm[k];
-        const float rval = rb[pk], ival = ib[pk];
-        utr[k * mcp + b] = arb[k] = rval;
-        uti[k * mcp + b] = aib[k] = ival;
+  }
+  // the tails and error terms over the permuted bin order; padding is zero
+  memset(ta, 0, (size_t)(Q * mca + mca) * sizeof(float));
+  memset(tb, 0, (size_t)(Q * mcp + mcp) * sizeof(float));
+  const double eps = (8.0 * (double)eff_len + 64.0) / 16777216.0;
+  for (long long b = 0; b < mc; b++) {
+    double tail = 0.0;
+    for (long long q = kStretches - 1, k = eff_len - 1; q >= 0; q--) {
+      const long long k_start = (q == 0) ? 0 : send[q - 1];
+      for (; k >= k_start; k--) {
+        const double xr = ar[b * eff_len + k], xi = ai[b * eff_len + k];
+        tail += xr * xr + xi * xi;
       }
+      if (q > 0) ta[(q - 1) * mca + b] = tb[(q - 1) * mcp + b] = (float)sqrt(tail);
     }
-    // the tails and error terms over the permuted bin order; padding is zero
-    memset(ta, 0, (size_t)(Q * mca + mca) * sizeof(float));
-    memset(tb, 0, (size_t)(Q * mcp + mcp) * sizeof(float));
-    const double eps = (8.0 * (double)eff_len + 64.0) / 16777216.0;
-    for (long long b = 0; b < mc; b++) {
-      double tail = 0.0;
-      for (long long q = kStretches - 1, k = eff_len - 1; q >= 0; q--) {
-        const long long k_start = (q == 0) ? 0 : send[q - 1];
-        for (; k >= k_start; k--) {
-          const double xr = ar[b * eff_len + k], xi = ai[b * eff_len + k];
-          tail += xr * xr + xi * xi;
-        }
-        if (q > 0) ta[(q - 1) * mca + b] = tb[(q - 1) * mcp + b] = (float)sqrt(tail);
+    ea[b] = eb[b] = (float)sqrt(eps * tail);
+  }
+  // a pair not scored (b <= a, padding, disallowed size sum, variances >15% apart) never holds a block back
+  for (long long a = 0; a < mca; a++)
+    for (long long b = 0; b < mcp; b++) {
+      bool scored = a < b && b < mc;
+      if (scored && sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap)
+        scored = false;
+      if (scored) {
+        const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
+        scored = !(vmin < 0.85 * vmax);
       }
-      ea[b] = eb[b] = (float)sqrt(eps * tail);
+      best[a * mcp + b] = scored ? -1.f : HUGE_VALF;
+      bidx[a * mcp + b] = 0;
     }
-    // a pair not scored (b <= a, padding, disallowed size sum, variances >15% apart) never holds a block back
-    for (long long a = 0; a < mca; a++)
-      for (long long b = 0; b < mcp; b++) {
-        bool scored = a < b && b < mc;
-        if (scored && sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap)
-          scored = false;
-        if (scored) {
-          const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
-          scored = !(vmin < 0.85 * vmax);
-        }
-        best[a * mcp + b] = scored ? -1.f : HUGE_VALF;
-        bidx[a * mcp + b] = 0;
-      }
-    for (long long s = 0; s < nsh; s++) {
-      // B_s[k][b] = U_b[perm[k]] S_s[perm[k]]
-      for (long long k = 0; k < eff_len; k++) {
-        const int32_t pk = perm[k];
-        const V c = hn::Set(df, sr[s * len + pk]), d = hn::Set(df, si[s * len + pk]);
-        for (long long b0 = 0; b0 < mcp; b0 += N) {
-          const V xr = hn::Load(df, utr + k * mcp + b0), xi = hn::Load(df, uti + k * mcp + b0);
-          hn::Store(hn::NegMulAdd(d, xi, hn::Mul(c, xr)), df, tr + k * mcp + b0);
-          hn::Store(hn::MulAdd(d, xr, hn::Mul(c, xi)), df, ti + k * mcp + b0);
-        }
-      }
-      for (long long a0 = 0; a0 + 1 < mc; a0 += A) {
-        const float *u0 = ar + a0 * eff_len, *w0 = ai + a0 * eff_len;
-        long long b0 = (a0 + 1) / N * N;
-        for (; b0 + kBlocks * N <= mcp; b0 += kBlocks * N)
-          ScoreBlocks<kBlocks>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
-                               ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
-        for (; b0 < mcp; b0 += N)
-          ScoreBlocks<1>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
-                         ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
+  for (long long s = 0; s < nsh; s++) {
+    // B_s[k][b] = U_b[perm[k]] S_s[perm[k]]
+    for (long long k = 0; k < eff_len; k++) {
+      const int32_t pk = perm[k];
+      const V c = hn::Set(df, sr[s * len + pk]), d = hn::Set(df, si[s * len + pk]);
+      for (long long b0 = 0; b0 < mcp; b0 += N) {
+        const V xr = hn::Load(df, utr + k * mcp + b0), xi = hn::Load(df, uti + k * mcp + b0);
+        hn::Store(hn::NegMulAdd(d, xi, hn::Mul(c, xr)), df, tr + k * mcp + b0);
+        hn::Store(hn::MulAdd(d, xr, hn::Mul(c, xi)), df, ti + k * mcp + b0);
       }
     }
-    for (long long a = 0; a < mc; a++) {
-      for (long long b = a + 1; b < mc; b++) {
-        if (best[a * mcp + b] == HUGE_VALF) continue;
-        r2[a * mc + b] = best[a * mcp + b];
-        bs[a * mc + b] = bidx[a * mcp + b];
-      }
+    for (long long a0 = 0; a0 + 1 < mc; a0 += A) {
+      const float *u0 = ar + a0 * eff_len, *w0 = ai + a0 * eff_len;
+      long long b0 = (a0 + 1) / N * N;
+      for (; b0 + kBlocks * N <= mcp; b0 += kBlocks * N)
+        ScoreBlocks<kBlocks>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
+                             ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
+      for (; b0 < mcp; b0 += N)
+        ScoreBlocks<1>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
+                       ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
+    }
+  }
+  for (long long a = 0; a < mc; a++) {
+    for (long long b = a + 1; b < mc; b++) {
+      if (best[a * mcp + b] == HUGE_VALF) continue;
+      r2[a * mc + b] = best[a * mcp + b];
+      bs[a * mc + b] = bidx[a * mcp + b];
     }
   }
   return 0;
@@ -774,77 +772,75 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
   float *ar = tl_pair_scratch.ar, *ai = tl_pair_scratch.ai;
   float *best = tl_pair_scratch.best;
   int32_t *bidx = tl_pair_scratch.bidx;
-  if (true) {
-    memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
-    memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
-    for (long long b = 0; b < mc; b++)
-      for (long long k = 0; k < len; k++) {
-        utr[k * mcp + b] = ur[b * len + k];
-        uti[k * mcp + b] = ui[b * len + k];
+  memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
+  memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
+  for (long long b = 0; b < mc; b++)
+    for (long long k = 0; k < len; k++) {
+      utr[k * mcp + b] = ur[b * len + k];
+      uti[k * mcp + b] = ui[b * len + k];
+    }
+  memset(ar, 0, (size_t)(mca * len) * sizeof(float));
+  memset(ai, 0, (size_t)(mca * len) * sizeof(float));
+  memcpy(ar, ur, (size_t)(mc * len) * sizeof(float));
+  memcpy(ai, ui, (size_t)(mc * len) * sizeof(float));
+  for (long long i = 0; i < mca * mcp; i++) { best[i] = -1.f; bidx[i] = 0; }
+  for (long long s = 0; s < nsh; s++) {
+    for (long long k = 0; k < len; k++) {
+      const __m256 c = _mm256_broadcast_ss(sr + s * len + k);
+      const __m256 d = _mm256_broadcast_ss(si + s * len + k);
+      for (long long b0 = 0; b0 < mcp; b0 += N) {
+        const __m256 xr = _mm256_load_ps(utr + k * mcp + b0);
+        const __m256 xi = _mm256_load_ps(uti + k * mcp + b0);
+        _mm256_store_ps(tr + k * mcp + b0, _mm256_sub_ps(_mm256_mul_ps(c, xr), _mm256_mul_ps(d, xi)));
+        _mm256_store_ps(ti + k * mcp + b0, _mm256_add_ps(_mm256_mul_ps(d, xr), _mm256_mul_ps(c, xi)));
       }
-    memset(ar, 0, (size_t)(mca * len) * sizeof(float));
-    memset(ai, 0, (size_t)(mca * len) * sizeof(float));
-    memcpy(ar, ur, (size_t)(mc * len) * sizeof(float));
-    memcpy(ai, ui, (size_t)(mc * len) * sizeof(float));
-    for (long long i = 0; i < mca * mcp; i++) { best[i] = -1.f; bidx[i] = 0; }
-    for (long long s = 0; s < nsh; s++) {
-      for (long long k = 0; k < len; k++) {
-        const __m256 c = _mm256_broadcast_ss(sr + s * len + k);
-        const __m256 d = _mm256_broadcast_ss(si + s * len + k);
-        for (long long b0 = 0; b0 < mcp; b0 += N) {
-          const __m256 xr = _mm256_load_ps(utr + k * mcp + b0);
-          const __m256 xi = _mm256_load_ps(uti + k * mcp + b0);
-          _mm256_store_ps(tr + k * mcp + b0, _mm256_sub_ps(_mm256_mul_ps(c, xr), _mm256_mul_ps(d, xi)));
-          _mm256_store_ps(ti + k * mcp + b0, _mm256_add_ps(_mm256_mul_ps(d, xr), _mm256_mul_ps(c, xi)));
+    }
+    const __m256 vs_ps = _mm256_castsi256_ps(_mm256_set1_epi32((int)s));
+    for (long long a0 = 0; a0 + 1 < mc; a0 += A) {
+      const float *u0 = ar + a0 * len, *w0 = ai + a0 * len;
+      for (long long b0 = (a0 + 1) / N * N; b0 < mcp; b0 += N) {
+        __m256 re0 = _mm256_setzero_ps(), re1 = re0, re2 = re0, re3 = re0;
+        __m256 im0 = re0, im1 = re0, im2 = re0, im3 = re0;
+        for (long long k = 0; k < len; k++) {
+          const __m256 br = _mm256_load_ps(tr + k * mcp + b0);
+          const __m256 bi = _mm256_load_ps(ti + k * mcp + b0);
+          __m256 x = _mm256_broadcast_ss(u0 + k), y = _mm256_broadcast_ss(w0 + k);
+          re0 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re0));
+          im0 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im0, _mm256_mul_ps(x, bi)));
+          x = _mm256_broadcast_ss(u0 + len + k); y = _mm256_broadcast_ss(w0 + len + k);
+          re1 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re1));
+          im1 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im1, _mm256_mul_ps(x, bi)));
+          x = _mm256_broadcast_ss(u0 + 2 * len + k); y = _mm256_broadcast_ss(w0 + 2 * len + k);
+          re2 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re2));
+          im2 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im2, _mm256_mul_ps(x, bi)));
+          x = _mm256_broadcast_ss(u0 + 3 * len + k); y = _mm256_broadcast_ss(w0 + 3 * len + k);
+          re3 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re3));
+          im3 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im3, _mm256_mul_ps(x, bi)));
         }
-      }
-      const __m256 vs_ps = _mm256_castsi256_ps(_mm256_set1_epi32((int)s));
-      for (long long a0 = 0; a0 + 1 < mc; a0 += A) {
-        const float *u0 = ar + a0 * len, *w0 = ai + a0 * len;
-        for (long long b0 = (a0 + 1) / N * N; b0 < mcp; b0 += N) {
-          __m256 re0 = _mm256_setzero_ps(), re1 = re0, re2 = re0, re3 = re0;
-          __m256 im0 = re0, im1 = re0, im2 = re0, im3 = re0;
-          for (long long k = 0; k < len; k++) {
-            const __m256 br = _mm256_load_ps(tr + k * mcp + b0);
-            const __m256 bi = _mm256_load_ps(ti + k * mcp + b0);
-            __m256 x = _mm256_broadcast_ss(u0 + k), y = _mm256_broadcast_ss(w0 + k);
-            re0 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re0));
-            im0 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im0, _mm256_mul_ps(x, bi)));
-            x = _mm256_broadcast_ss(u0 + len + k); y = _mm256_broadcast_ss(w0 + len + k);
-            re1 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re1));
-            im1 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im1, _mm256_mul_ps(x, bi)));
-            x = _mm256_broadcast_ss(u0 + 2 * len + k); y = _mm256_broadcast_ss(w0 + 2 * len + k);
-            re2 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re2));
-            im2 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im2, _mm256_mul_ps(x, bi)));
-            x = _mm256_broadcast_ss(u0 + 3 * len + k); y = _mm256_broadcast_ss(w0 + 3 * len + k);
-            re3 = _mm256_add_ps(_mm256_mul_ps(x, br), _mm256_add_ps(_mm256_mul_ps(y, bi), re3));
-            im3 = _mm256_add_ps(_mm256_mul_ps(y, br), _mm256_sub_ps(im3, _mm256_mul_ps(x, bi)));
-          }
-          const __m256 vals[A] = {
-            _mm256_add_ps(_mm256_mul_ps(re0, re0), _mm256_mul_ps(im0, im0)),
-            _mm256_add_ps(_mm256_mul_ps(re1, re1), _mm256_mul_ps(im1, im1)),
-            _mm256_add_ps(_mm256_mul_ps(re2, re2), _mm256_mul_ps(im2, im2)),
-            _mm256_add_ps(_mm256_mul_ps(re3, re3), _mm256_mul_ps(im3, im3))
-          };
-          for (long long j = 0; j < A; j++) {
-            float *bp = best + (a0 + j) * mcp + b0;
-            float *ip = (float *)(bidx + (a0 + j) * mcp + b0);
-            const __m256 old = _mm256_load_ps(bp);
-            const __m256 gt = _mm256_cmp_ps(vals[j], old, _CMP_GT_OQ);
-            _mm256_store_ps(bp, _mm256_blendv_ps(old, vals[j], gt));
-            _mm256_store_ps(ip, _mm256_blendv_ps(_mm256_load_ps(ip), vs_ps, gt));
-          }
+        const __m256 vals[A] = {
+          _mm256_add_ps(_mm256_mul_ps(re0, re0), _mm256_mul_ps(im0, im0)),
+          _mm256_add_ps(_mm256_mul_ps(re1, re1), _mm256_mul_ps(im1, im1)),
+          _mm256_add_ps(_mm256_mul_ps(re2, re2), _mm256_mul_ps(im2, im2)),
+          _mm256_add_ps(_mm256_mul_ps(re3, re3), _mm256_mul_ps(im3, im3))
+        };
+        for (long long j = 0; j < A; j++) {
+          float *bp = best + (a0 + j) * mcp + b0;
+          float *ip = (float *)(bidx + (a0 + j) * mcp + b0);
+          const __m256 old = _mm256_load_ps(bp);
+          const __m256 gt = _mm256_cmp_ps(vals[j], old, _CMP_GT_OQ);
+          _mm256_store_ps(bp, _mm256_blendv_ps(old, vals[j], gt));
+          _mm256_store_ps(ip, _mm256_blendv_ps(_mm256_load_ps(ip), vs_ps, gt));
         }
       }
     }
-    for (long long a = 0; a < mc; a++) {
-      for (long long b = a + 1; b < mc; b++) {
-        if (sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap) continue;
-        const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
-        if (vmin < 0.85 * vmax) continue;
-        r2[a * mc + b] = best[a * mcp + b];
-        bs[a * mc + b] = bidx[a * mcp + b];
-      }
+  }
+  for (long long a = 0; a < mc; a++) {
+    for (long long b = a + 1; b < mc; b++) {
+      if (sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap) continue;
+      const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
+      if (vmin < 0.85 * vmax) continue;
+      r2[a * mc + b] = best[a * mcp + b];
+      bs[a * mc + b] = bidx[a * mcp + b];
     }
   }
   return 0;

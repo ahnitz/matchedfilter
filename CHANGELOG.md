@@ -41,11 +41,12 @@ Alpha releases may change the API. Pin a version for reproducible work.
 - Reduced steady-state memory and allocator fragmentation: cross-profile shared coarse tier
   stores and shared Q15 tiers, `ap_scratch64`-pooled HMF thread workspaces, slimmed sparse
   pairbatch plans, contiguous C taps slab, eager tier release, mapped `group_taps`, DIF
-  plans sharing `tmpls_half` without allocating `p->full`, `_LazyPlan` unpinning of noise
-  draws after materialization, `corr_fwd_tab` invalidation in `ap_mf_destroy`, and
-  `_core.trim_caches()` / `_core.trim_heap()` releasing idle C forward, follow-up,
-  `t2s_tab`, and Tier-0 scratch caches plus glibc arenas after budgeted blocks/runs
-  (keeping `ap_map_keep(0)` strictly mapping-only).
+  plans deferring `tmpls_half` allocation until `set_hermitian(1)` is enabled, `_LazyPlan`
+  unpinning of noise draws after materialization, `corr_fwd_tab` invalidation in
+  `ap_mf_destroy`, and `_core.trim_caches()` / `_core.trim_heap()` releasing idle C
+  forward, follow-up, `t2s_tab`, HMF thread workspace, and Tier-0 scratch caches plus
+  glibc arenas after budgeted blocks/runs (keeping `ap_map_keep(0)` strictly
+  mapping-only).
 - Hardened Tier-1 Q15 pending bits and sharing guards, sparse continuous correlation
   guards when `tre`/`tmre` are absent, `_ep_real` cleanup on profile recalibration,
   NaN-safe `PairScores`/`RetentionF32` lag reductions, and exception-safe

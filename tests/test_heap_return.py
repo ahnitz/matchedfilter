@@ -363,3 +363,98 @@ def test_release_series_can_drop_single_kept_series():
     assert bank.kept_series_bytes == half
     bank.release_series()
     assert bank.kept_series_bytes == 0
+
+
+def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
+    """Destroying MF and calling trim_caches() release cached C/HMF/scratch buffers cleanly."""
+    import matchedfilter as mf
+
+    has_maps = sys.platform != "win32"
+    prev_keep = _core.map_keep(0)
+    try:
+        base_cnt, base_bytes = _core.map_stats()[:2]
+        n, nt, nblocks = 1024, 4, 64  # 64 * 1024 * 4 = 256 KiB -> mapped corr_fwd_tab buffers on every ISA
+        rng = np.random.default_rng(4201)
+        plan = _core.MF(n, 1, nt)
+        tmpl = (rng.standard_normal((nt, n)) + 1j * rng.standard_normal((nt, n))).astype(np.complex64)
+        for i in range(nt):
+            plan.set_template(i, tmpl[i])
+        series = (rng.standard_normal(nblocks * n + n) + 1j * rng.standard_normal(nblocks * n + n)).astype(np.complex64)
+        starts = np.arange(0, nblocks * n, n, dtype=np.uint64)
+        out = np.zeros((2, series.size), dtype=np.complex64)
+        # Subset nt_call=2 < nt=4 triggers corr_fwd_tab population across all ISAs.
+        plan.correlate_series_continuous(series, starts, 0, n, 0, 2, out)
+        if has_maps:
+            assert _core.map_stats()[1] >= base_bytes + 512 * 1024
+
+        # Trimming while plan is still live must free idle corr_fwd_tab buffers safely.
+        _core.trim_caches()
+        if has_maps:
+            assert _core.map_stats()[1] < base_bytes + 512 * 1024
+
+        # Re-running correlation on the live plan after trim_caches produces identical output.
+        out_re = np.zeros_like(out)
+        plan.correlate_series_continuous(series, starts, 0, n, 0, 2, out_re)
+        np.testing.assert_array_equal(out, out_re)
+        if has_maps:
+            assert _core.map_stats()[1] >= base_bytes + 512 * 1024
+
+        del plan
+        gc.collect()
+        # ap_mf_destroy invalidates and frees corr_fwd_tab entries immediately.
+        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
+
+        # Exercise taps_to_spectra + HMF (including thread workspace trim/re-run) + TimeDomainFilterBank followup.
+        taps = rng.standard_normal((3, 64)).astype(np.float32)
+        cnts = np.full(3, 64, dtype=np.int64)
+        spec_out = np.empty((3, 256), dtype=np.complex64)
+        _core.taps_to_spectra(taps, cnts, 256, 64, spec_out)
+
+        hmf_plan = _core.HMF(1024, 8, 4, [128], 1, 1024)
+        hmf_tmpl = (rng.standard_normal((4, 1024)) + 1j * rng.standard_normal((4, 1024))).astype(np.complex64)
+        hmf_plan.set_template_batch(0, hmf_tmpl, False)
+        hmf_plan.set_q15(True)
+        hmf_plan.set_thresholds([0.5])
+        hmf_ser = (rng.standard_normal(1024 * 16) + 1j * rng.standard_normal(1024 * 16)).astype(np.complex64) * 0.05
+        hmf_starts = np.arange(0, 1024 * 8, 512, dtype=np.uintp)[:8]
+        hmf_w0 = np.full(8, 256, dtype=np.uintp)
+        hmf_w1 = np.full(8, 768, dtype=np.uintp)
+        hmf_nb = hmf_plan.nbins(128, 256, 768)
+        idx1 = np.zeros(8 * 4 * hmf_nb, dtype=np.int64)
+        val1 = np.zeros(8 * 4 * hmf_nb, dtype=np.complex64)
+        mag1 = np.zeros(8 * 4 * hmf_nb, dtype=np.float32)
+        cnt1 = np.zeros(8 * 4, dtype=np.int32)
+        idx2 = np.zeros_like(idx1)
+        val2 = np.zeros_like(val1)
+        mag2 = np.zeros_like(mag1)
+        cnt2 = np.zeros_like(cnt1)
+        hmf_plan.run_series(hmf_ser, hmf_starts, hmf_w0, hmf_w1, 0, 4, 128, 1.0, idx1, val1, mag1, cnt1)
+        _core.trim_caches()
+        hmf_plan.run_series(hmf_ser, hmf_starts, hmf_w0, hmf_w1, 0, 4, 128, 1.0, idx2, val2, mag2, cnt2)
+        np.testing.assert_array_equal(idx1, idx2)
+        np.testing.assert_array_equal(val1, val2)
+        np.testing.assert_array_equal(mag1, mag2)
+        np.testing.assert_array_equal(cnt1, cnt2)
+        del hmf_plan
+
+        bank = mf.TimeDomainFilterBank(
+            taps, cnts, engine="hier", threshold=100.0, binsize=64,
+            data_sample_rate=256.0, tap_sample_rate=256.0, fft_lengths=(256,),
+        )
+        td_ser = rng.standard_normal(4096).astype(np.float32)
+        res1 = bank.filter_series(td_ser, windows=[(256, 3072)], binsize=64, threshold=100.0, template_index=0)
+        gc.collect()
+        _core.trim_heap()
+        _core.trim_caches()
+        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
+
+        # Subsequent calls after trimming caches must work identically.
+        spec_out2 = np.empty((3, 256), dtype=np.complex64)
+        _core.taps_to_spectra(taps, cnts, 256, 64, spec_out2)
+        np.testing.assert_array_equal(spec_out, spec_out2)
+        res2 = bank.filter_series(td_ser, windows=[(256, 3072)], binsize=64, threshold=100.0, template_index=0)
+        assert len(res1) == len(res2)
+        for arr1, arr2 in zip(res1, res2):
+            np.testing.assert_array_equal(arr1, arr2)
+    finally:
+        _core.map_keep(prev_keep)

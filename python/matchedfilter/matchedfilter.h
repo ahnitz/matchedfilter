@@ -262,6 +262,8 @@ int ap_hmf_get_q15(const ap_hmf_plan *p);
 int ap_hmf_q15_stats(const ap_hmf_plan *p, long *passed, unsigned long long *ticks);
 int ap_hmf_set_hermitian(ap_hmf_plan *p, int hermitian);
 void         ap_hmf_destroy(ap_hmf_plan *p);
+/* Release transient thread-local execution buffers held for idle threads. */
+void         ap_hmf_trim_caches(void);
 /* The heap bytes the plan holds now, as ap_mf_nbytes counts them: its own blocks, its tiers',
    screeners' and refine's plans, and its transform plans. What it reads from the plan it
    shares templates with (ap_hmf_create_chain_shared) is that plan's, not counted here. */
