@@ -691,6 +691,7 @@ def test_taps_slab_direct_refine_and_sharing(monkeypatch, cplx):
 
 def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
     """TimeDomainFilterBank backs large group_taps via _core.Block and releases unused tiers eagerly."""
+    monkeypatch.setenv("MF_GATE16", "0")
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     n, nt, cnt = 2048, 200, 200  # 200 * 200 * 4 = 160 KB >= _MAP_MIN (128 KiB)
     power_raw, chirp_bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=2026)
