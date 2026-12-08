@@ -298,6 +298,32 @@ void td_bscr_release(TdBatchScratch *ws){
   pthread_mutex_unlock(&td_fp_lock);
 }
 
+void td_followup_trim_caches(void){
+  TdFollowupPlan detached[TD_FP_SLOTS];
+  int ndetached = 0;
+  TdBatchScratch bscr_copy;
+  int have_bscr = 0;
+  pthread_mutex_lock(&td_fp_lock);
+  for(int i = 0; i < TD_FP_SLOTS; i++){
+    if(td_fp_tab[i].fft && !td_fp_tab[i].busy){
+      detached[ndetached++] = td_fp_tab[i];
+      memset(&td_fp_tab[i], 0, sizeof(td_fp_tab[i]));
+    }
+  }
+  if(!td_bscr.busy){
+    bscr_copy = td_bscr;
+    memset(&td_bscr, 0, sizeof(td_bscr));
+    have_bscr = 1;
+  }
+  pthread_mutex_unlock(&td_fp_lock);
+  for(int i = 0; i < ndetached; i++){
+    td_fp_free_contents(&detached[i]);
+  }
+  if(have_bscr){
+    td_bscr_free(&bscr_copy);
+  }
+}
+
 int td_grow_raw(void **ptr, size_t *cap, size_t want, size_t elem_sz){
   if(*cap >= want && *ptr) return 0;
   size_t nc = *cap ? *cap : 64u;

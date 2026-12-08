@@ -42,11 +42,17 @@ struct PairScratch {
   double *col_e = nullptr;
   long long cap_u = 0, cap_a = 0, cap_b = 0, cap_ta = 0, cap_tb = 0, cap_len = 0;
 
-  ~PairScratch() {
+  void reset() {
     ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti);
     ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
     ap_free(ta); ap_free(tb); ap_free(col_e); ap_free(perm);
+    utr = uti = tr = ti = ar = ai = best = ta = tb = nullptr;
+    bidx = perm = nullptr;
+    col_e = nullptr;
+    cap_u = cap_a = cap_b = cap_ta = cap_tb = cap_len = 0;
   }
+
+  ~PairScratch() { reset(); }
 
   template <typename T>
   static bool ensure_one(T **ptr, long long *cap, long long need) {
@@ -109,6 +115,42 @@ struct PairScratch {
 };
 
 static thread_local PairScratch tl_pair_scratch;
+
+struct RetentionScratch {
+  float *er = nullptr, *ei = nullptr, *pr = nullptr, *pi = nullptr;
+  long long cap_e = 0, cap_p = 0;
+
+  void reset() {
+    ap_free(er); ap_free(ei); ap_free(pr); ap_free(pi);
+    er = ei = pr = pi = nullptr;
+    cap_e = cap_p = 0;
+  }
+
+  ~RetentionScratch() { reset(); }
+
+  bool ensure(long long n_lags, long long len_p) {
+    const long long ne = n_lags * len_p;
+    if (ne > cap_e || !er || !ei) {
+      float *e1 = (float *)ap_scratch64((size_t)ne * sizeof(float));
+      float *e2 = (float *)ap_scratch64((size_t)ne * sizeof(float));
+      if (!e1 || !e2) { ap_free(e1); ap_free(e2); return false; }
+      ap_free(er); ap_free(ei);
+      er = e1; ei = e2;
+      cap_e = ne;
+    }
+    if (len_p > cap_p || !pr || !pi) {
+      float *p1 = (float *)ap_scratch64((size_t)len_p * sizeof(float));
+      float *p2 = (float *)ap_scratch64((size_t)len_p * sizeof(float));
+      if (!p1 || !p2) { ap_free(p1); ap_free(p2); return false; }
+      ap_free(pr); ap_free(pi);
+      pr = p1; pi = p2;
+      cap_p = len_p;
+    }
+    return true;
+  }
+};
+
+static thread_local RetentionScratch tl_ret_scratch;
 }  // namespace ap_tier0
 #endif
 
@@ -132,18 +174,9 @@ constexpr int kBlocks = 1;
 constexpr int kBlocks = 2;
 #endif
 
-/* The band is summed in four energy-skewed stretches (1/8, 1/8, 1/4, 1/2); after each
-   of the first three, dead (block, row) accumulators stop independently (ScoreBlocks). */
-constexpr int kStretches = 4;
-
-static inline long long StretchEnd(long long len, int q) {
-  switch (q) {
-    case 0: return len / 8;
-    case 1: return len / 4;
-    case 2: return len / 2;
-    default: return len;
-  }
-}
+/* The band is summed in five energy-adaptive stretches (cumulative energy milestones
+   50%, 75%, 90%, 98%, 100%); dead (block, row) accumulators stop independently after each. */
+constexpr int kStretches = 5;
 
 /* Shift s's scores of rows a0 .. a0 + 3 (u0, w0: their real and imaginary parts, len apart)
    against the NB column blocks of B (tr, ti; len x mcp) from b0, folded into best and bidx
@@ -158,29 +191,38 @@ static inline long long StretchEnd(long long len, int q) {
    bound's arithmetic, each at most 2^-24 relative. So a pair whose
    (|p| + sqrt(T_a T_b) + eps sqrt(N_a N_b))^2 is below max(floor, best) cannot be the
    largest of its shifts, nor reach floor. ta, tb (kStretches - 1 rows of mca and of mcp)
-   hold sqrt(T) at the three stops, ea, eb sqrt(eps N); a pair not to be scored has
+   hold sqrt(T) at the stops, ea, eb sqrt(eps N); a pair not to be scored has
    best = +inf and so never holds a block back. */
 template <int NB>
 void ScoreBlocks(const float *u0, const float *w0, const float *tr, const float *ti,
                  long long len, long long mca, long long mcp, long long b0, int32_t s,
-                 float floor, const float *ta, const float *ea, const float *tb,
-                 const float *eb, float *best, int32_t *bidx) {
+                 float floor, const long long *send, const float *ta, const float *ea,
+                 const float *tb, const float *eb, float *best, int32_t *bidx) {
   const hn::ScalableTag<float> df;
   const hn::RebindToSigned<decltype(df)> di;
   using V = hn::Vec<decltype(df)>;
   const long long N = (long long)hn::Lanes(df);
   constexpr long long A = 4;
-  // re_j += ur_j br + ui_j bi, im_j += ui_j br - ur_j bi for rows a0 .. a0 + 3, per block
+  // Pre-prune dead (block, row) accumulators whose entire vector of best entries is +inf.
   V re[NB][A], im[NB][A];
   uint8_t row_mask[NB];
+  uint8_t init_live = 0;
+  const V inf_v = hn::Set(df, HUGE_VALF);
   for (int c = 0; c < NB; c++) {
-    row_mask[c] = (uint8_t)((1u << A) - 1u);
-    for (long long j = 0; j < A; j++) re[c][j] = im[c][j] = hn::Zero(df);
+    uint8_t mask = 0;
+    for (long long j = 0; j < A; j++) {
+      re[c][j] = im[c][j] = hn::Zero(df);
+      if (!hn::AllTrue(df, hn::Eq(hn::Load(df, best + j * mcp + b0 + c * N), inf_v)))
+        mask |= (uint8_t)(1u << j);
+    }
+    row_mask[c] = mask;
+    init_live |= mask;
   }
+  if (!init_live) return;
   const V lowest = hn::Set(df, floor);
   for (int q = 0; q < kStretches; q++) {
-    const long long k_lo = (q == 0) ? 0 : StretchEnd(len, q - 1);
-    const long long k_hi = StretchEnd(len, q);
+    const long long k_lo = (q == 0) ? 0 : send[q - 1];
+    const long long k_hi = send[q];
     bool all_full = true;
     for (int c = 0; c < NB; c++) all_full = all_full && (row_mask[c] == (uint8_t)((1u << A) - 1u));
     if (all_full) {
@@ -336,7 +378,7 @@ void ScoreBlocks(const float *u0, const float *w0, const float *tr, const float 
    were bound by their latency). */
 int PairScores(const float *ur, const float *ui, const float *sr, const float *si,
                const double *v, long long mc, long long len, long long nsh, float floor,
-               float *r2, int32_t *bs) {
+               const int32_t *sizes, long long size_cap, float *r2, int32_t *bs) {
   const hn::ScalableTag<float> df;
   using V = hn::Vec<decltype(df)>;
   const long long N = (long long)hn::Lanes(df);
@@ -347,7 +389,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   if (mc < 2) return 0;
   const long long mcp = (mc + N - 1) / N * N;
   const long long mca = (mc + A - 1) / A * A;
-  // U transposed (len x mcp), one shift's B = U S_s transposed, and per pair the best score
+  // U transposed (eff_len x mcp), one shift's B = U S_s transposed, and per pair the best score
   // and shift; 64-byte aligned via thread-local PairScratch to avoid per-chunk alloc/free.
   if (!tl_pair_scratch.ensure(len, mcp, mca, Q)) return -1;
   float *utr = tl_pair_scratch.utr, *uti = tl_pair_scratch.uti;
@@ -360,7 +402,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   double *col_e = tl_pair_scratch.col_e;
   int32_t *perm = tl_pair_scratch.perm;
   if (true) {
-    // Order frequency bins by descending chunk energy so Cauchy-Schwarz stops early in Stretch 0.
+    // Order frequency bins by descending chunk energy and trim exact-zero trailing bins.
     memset(col_e, 0, (size_t)len * sizeof(double));
     for (long long b = 0; b < mc; b++) {
       const float *rb = ur + b * len, *ib = ui + b * len;
@@ -369,19 +411,39 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
     }
     for (long long k = 0; k < len; k++) perm[k] = (int32_t)k;
     std::stable_sort(perm, perm + len, [col_e](int32_t a, int32_t b) {
-      const double ea = col_e[a], eb = col_e[b];
-      const bool na = !(ea == ea), nb = !(eb == eb);
+      const double ea_ = col_e[a], eb_ = col_e[b];
+      const bool na = !(ea_ == ea_), nb = !(eb_ == eb_);
       if (na != nb) return !na;
-      return ea > eb;
+      return ea_ > eb_;
     });
-    memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
-    memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
-    memset(ar, 0, (size_t)(mca * len) * sizeof(float));
-    memset(ai, 0, (size_t)(mca * len) * sizeof(float));
+    long long eff_len = len;
+    while (eff_len > 0 && col_e[perm[eff_len - 1]] == 0.0) eff_len--;
+    if (eff_len == 0) return 0;
+    double total_e = 0.0;
+    for (long long k = 0; k < eff_len; k++) total_e += col_e[perm[k]];
+    long long send[kStretches];
+    if (total_e > 0.0) {
+      static constexpr double kCumFracs[Q] = {0.50, 0.75, 0.90, 0.98};
+      double cum = 0.0;
+      int q = 0;
+      for (long long k = 0; k < eff_len && q < Q; k++) {
+        cum += col_e[perm[k]];
+        while (q < Q && cum >= kCumFracs[q] * total_e) send[q++] = k + 1;
+      }
+      while (q < Q) send[q++] = eff_len;
+      send[kStretches - 1] = eff_len;
+    } else {
+      for (int q = 0; q < kStretches; q++) send[q] = ((q + 1) * eff_len) / kStretches;
+      send[kStretches - 1] = eff_len;
+    }
+    memset(utr, 0, (size_t)(eff_len * mcp) * sizeof(float));
+    memset(uti, 0, (size_t)(eff_len * mcp) * sizeof(float));
+    memset(ar, 0, (size_t)(mca * eff_len) * sizeof(float));
+    memset(ai, 0, (size_t)(mca * eff_len) * sizeof(float));
     for (long long b = 0; b < mc; b++) {
       const float *rb = ur + b * len, *ib = ui + b * len;
-      float *arb = ar + b * len, *aib = ai + b * len;
-      for (long long k = 0; k < len; k++) {
+      float *arb = ar + b * eff_len, *aib = ai + b * eff_len;
+      for (long long k = 0; k < eff_len; k++) {
         const int32_t pk = perm[k];
         const float rval = rb[pk], ival = ib[pk];
         utr[k * mcp + b] = arb[k] = rval;
@@ -391,24 +453,25 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
     // the tails and error terms over the permuted bin order; padding is zero
     memset(ta, 0, (size_t)(Q * mca + mca) * sizeof(float));
     memset(tb, 0, (size_t)(Q * mcp + mcp) * sizeof(float));
-    const double eps = (8.0 * (double)len + 64.0) / 16777216.0;
+    const double eps = (8.0 * (double)eff_len + 64.0) / 16777216.0;
     for (long long b = 0; b < mc; b++) {
       double tail = 0.0;
-      for (long long q = kStretches - 1, k = len - 1; q >= 0; q--) {
-        const long long k_start = (q == 0) ? 0 : StretchEnd(len, q - 1);
+      for (long long q = kStretches - 1, k = eff_len - 1; q >= 0; q--) {
+        const long long k_start = (q == 0) ? 0 : send[q - 1];
         for (; k >= k_start; k--) {
-          const double xr = ar[b * len + k], xi = ai[b * len + k];
+          const double xr = ar[b * eff_len + k], xi = ai[b * eff_len + k];
           tail += xr * xr + xi * xi;
         }
         if (q > 0) ta[(q - 1) * mca + b] = tb[(q - 1) * mcp + b] = (float)sqrt(tail);
       }
       ea[b] = eb[b] = (float)sqrt(eps * tail);
     }
-    // a pair not scored (b <= a, padding, variances more than 15% apart) never holds a
-    // block back
+    // a pair not scored (b <= a, padding, disallowed size sum, variances >15% apart) never holds a block back
     for (long long a = 0; a < mca; a++)
       for (long long b = 0; b < mcp; b++) {
         bool scored = a < b && b < mc;
+        if (scored && sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap)
+          scored = false;
         if (scored) {
           const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
           scored = !(vmin < 0.85 * vmax);
@@ -418,7 +481,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
       }
     for (long long s = 0; s < nsh; s++) {
       // B_s[k][b] = U_b[perm[k]] S_s[perm[k]]
-      for (long long k = 0; k < len; k++) {
+      for (long long k = 0; k < eff_len; k++) {
         const int32_t pk = perm[k];
         const V c = hn::Set(df, sr[s * len + pk]), d = hn::Set(df, si[s * len + pk]);
         for (long long b0 = 0; b0 < mcp; b0 += N) {
@@ -428,14 +491,14 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
         }
       }
       for (long long a0 = 0; a0 + 1 < mc; a0 += A) {
-        const float *u0 = ar + a0 * len, *w0 = ai + a0 * len;
+        const float *u0 = ar + a0 * eff_len, *w0 = ai + a0 * eff_len;
         long long b0 = (a0 + 1) / N * N;
         for (; b0 + kBlocks * N <= mcp; b0 += kBlocks * N)
-          ScoreBlocks<kBlocks>(u0, w0, tr, ti, len, mca, mcp, b0, (int32_t)s, floor, ta + a0,
-                               ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
+          ScoreBlocks<kBlocks>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
+                               ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
         for (; b0 < mcp; b0 += N)
-          ScoreBlocks<1>(u0, w0, tr, ti, len, mca, mcp, b0, (int32_t)s, floor, ta + a0,
-                         ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
+          ScoreBlocks<1>(u0, w0, tr, ti, eff_len, mca, mcp, b0, (int32_t)s, floor, send,
+                         ta + a0, ea + a0, tb, eb, best + a0 * mcp, bidx + a0 * mcp);
       }
     }
     for (long long a = 0; a < mc; a++) {
@@ -558,18 +621,19 @@ void RefineLagsF32(const float *prod_ab, const float *exp_all, const int64_t *pd
    across lags [R - reach, R + reach], keeping only (len) product scratch in L1/registers. */
 int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
                  const int32_t *offsets, const int32_t *members, long long nc,
-                 long long len, long long R, long long reach, double *out_max2) try {
+                 long long len, long long R, long long reach, double *out_max2) {
   const hn::ScalableTag<float> df;
   using VF = hn::Vec<decltype(df)>;
   const long long W = (long long)hn::Lanes(df);
   const long long len_p = ((len + W - 1) / W) * W;
   const long long n_lags = 2 * reach + 1;
-  std::vector<float> er((size_t)(n_lags * len_p), 0.0f);
-  std::vector<float> ei((size_t)(n_lags * len_p), 0.0f);
+  if (!tl_ret_scratch.ensure(n_lags, len_p)) return -1;
+  float *er = tl_ret_scratch.er, *ei = tl_ret_scratch.ei;
+  float *pr = tl_ret_scratch.pr, *pi = tl_ret_scratch.pi;
   for (long long l = 0; l < n_lags; l++) {
     const float *ex = exp_all + (R - reach + l) * 2 * len;
-    float *erl = er.data() + l * len_p;
-    float *eil = ei.data() + l * len_p;
+    float *erl = er + l * len_p;
+    float *eil = ei + l * len_p;
     long long k = 0;
     for (; k + W <= len; k += W) {
       VF xr, xi;
@@ -581,9 +645,9 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
       erl[k] = ex[2 * k];
       eil[k] = ex[2 * k + 1];
     }
+    for (; k < len_p; k++) erl[k] = eil[k] = 0.0f;
   }
-  std::vector<float> pr((size_t)len_p, 0.0f);
-  std::vector<float> pi((size_t)len_p, 0.0f);
+  for (long long k = len; k < len_p; k++) pr[k] = pi[k] = 0.0f;
   for (long long c = 0; c < nc; c++) {
     const int32_t p0 = offsets[c], p1 = offsets[c + 1];
     if (p1 - p0 <= 1) {
@@ -599,24 +663,59 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         VF br, bi, wr, wi;
         hn::LoadInterleaved2(df, bc + 2 * k, br, bi);
         hn::LoadInterleaved2(df, wt + 2 * k, wr, wi);
-        hn::StoreU(hn::MulAdd(br, wr, hn::Mul(bi, wi)), df, pr.data() + k);
-        hn::StoreU(hn::NegMulAdd(bi, wr, hn::Mul(br, wi)), df, pi.data() + k);
+        hn::StoreU(hn::MulAdd(br, wr, hn::Mul(bi, wi)), df, pr + k);
+        hn::StoreU(hn::NegMulAdd(bi, wr, hn::Mul(br, wi)), df, pi + k);
       }
       for (; k < len; k++) {
         const float br = bc[2 * k], bi = bc[2 * k + 1];
         const float wr = wt[2 * k], wi = wt[2 * k + 1];
-        pr[(size_t)k] = br * wr + bi * wi;
-        pi[(size_t)k] = br * wi - bi * wr;
+        pr[k] = br * wr + bi * wi;
+        pi[k] = br * wi - bi * wr;
       }
       float max2 = 0.0f;
       long long l = 0;
+      for (; l + 3 < n_lags; l += 4) {
+        const float *er0 = er + l * len_p, *ei0 = ei + l * len_p;
+        const float *er1 = er0 + len_p, *ei1 = ei0 + len_p;
+        const float *er2 = er1 + len_p, *ei2 = ei1 + len_p;
+        const float *er3 = er2 + len_p, *ei3 = ei2 + len_p;
+        VF vr0 = hn::Zero(df), vi0 = hn::Zero(df);
+        VF vr1 = hn::Zero(df), vi1 = hn::Zero(df);
+        VF vr2 = hn::Zero(df), vi2 = hn::Zero(df);
+        VF vr3 = hn::Zero(df), vi3 = hn::Zero(df);
+        for (long long k2 = 0; k2 < len_p; k2 += W) {
+          const VF xr = hn::LoadU(df, pr + k2), xi = hn::LoadU(df, pi + k2);
+          const VF b0r = hn::LoadU(df, er0 + k2), b0i = hn::LoadU(df, ei0 + k2);
+          vr0 = hn::NegMulAdd(xi, b0i, hn::MulAdd(xr, b0r, vr0));
+          vi0 = hn::MulAdd(xi, b0r, hn::MulAdd(xr, b0i, vi0));
+          const VF b1r = hn::LoadU(df, er1 + k2), b1i = hn::LoadU(df, ei1 + k2);
+          vr1 = hn::NegMulAdd(xi, b1i, hn::MulAdd(xr, b1r, vr1));
+          vi1 = hn::MulAdd(xi, b1r, hn::MulAdd(xr, b1i, vi1));
+          const VF b2r = hn::LoadU(df, er2 + k2), b2i = hn::LoadU(df, ei2 + k2);
+          vr2 = hn::NegMulAdd(xi, b2i, hn::MulAdd(xr, b2r, vr2));
+          vi2 = hn::MulAdd(xi, b2r, hn::MulAdd(xr, b2i, vi2));
+          const VF b3r = hn::LoadU(df, er3 + k2), b3i = hn::LoadU(df, ei3 + k2);
+          vr3 = hn::NegMulAdd(xi, b3i, hn::MulAdd(xr, b3r, vr3));
+          vi3 = hn::MulAdd(xi, b3r, hn::MulAdd(xr, b3i, vi3));
+        }
+        const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
+        const float r1 = hn::ReduceSum(df, vr1), i1 = hn::ReduceSum(df, vi1);
+        const float r2 = hn::ReduceSum(df, vr2), i2 = hn::ReduceSum(df, vi2);
+        const float r3 = hn::ReduceSum(df, vr3), i3 = hn::ReduceSum(df, vi3);
+        const float ms[4] = {
+          r0 * r0 + i0 * i0, r1 * r1 + i1 * i1, r2 * r2 + i2 * i2, r3 * r3 + i3 * i3
+        };
+        for (int q = 0; q < 4; q++) {
+          if (ms[q] > max2 || std::isnan(ms[q])) max2 = ms[q];
+        }
+      }
       for (; l + 1 < n_lags; l += 2) {
-        const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
+        const float *er0 = er + l * len_p, *ei0 = ei + l * len_p;
         const float *er1 = er0 + len_p, *ei1 = ei0 + len_p;
         VF vr0 = hn::Zero(df), vi0 = hn::Zero(df);
         VF vr1 = hn::Zero(df), vi1 = hn::Zero(df);
         for (long long k2 = 0; k2 < len_p; k2 += W) {
-          const VF xr = hn::LoadU(df, pr.data() + k2), xi = hn::LoadU(df, pi.data() + k2);
+          const VF xr = hn::LoadU(df, pr + k2), xi = hn::LoadU(df, pi + k2);
           const VF b0r = hn::LoadU(df, er0 + k2), b0i = hn::LoadU(df, ei0 + k2);
           const VF b1r = hn::LoadU(df, er1 + k2), b1i = hn::LoadU(df, ei1 + k2);
           vr0 = hn::NegMulAdd(xi, b0i, hn::MulAdd(xr, b0r, vr0));
@@ -631,10 +730,10 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         if (m1 > max2 || std::isnan(m1)) max2 = m1;
       }
       if (l < n_lags) {
-        const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
+        const float *er0 = er + l * len_p, *ei0 = ei + l * len_p;
         VF vr0 = hn::Zero(df), vi0 = hn::Zero(df);
         for (long long k2 = 0; k2 < len_p; k2 += W) {
-          const VF xr = hn::LoadU(df, pr.data() + k2), xi = hn::LoadU(df, pi.data() + k2);
+          const VF xr = hn::LoadU(df, pr + k2), xi = hn::LoadU(df, pi + k2);
           const VF b0r = hn::LoadU(df, er0 + k2), b0i = hn::LoadU(df, ei0 + k2);
           vr0 = hn::NegMulAdd(xi, b0i, hn::MulAdd(xr, b0r, vr0));
           vi0 = hn::MulAdd(xi, b0r, hn::MulAdd(xr, b0i, vi0));
@@ -647,8 +746,6 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
     }
   }
   return 0;
-} catch (const std::bad_alloc &) {
-  return -1;
 }
 
 }  // namespace HWY_NAMESPACE
@@ -662,8 +759,8 @@ namespace ap_tier0 {
 namespace avx1 {
 
 static int PairScores(const float *ur, const float *ui, const float *sr, const float *si,
-                      const double *v, long long mc, long long len, long long nsh, float *r2,
-                      int32_t *bs) {
+                      const double *v, long long mc, long long len, long long nsh,
+                      const int32_t *sizes, long long size_cap, float *r2, int32_t *bs) {
   constexpr long long N = 8;
   constexpr long long A = 4;
   memset(r2, 0, (size_t)(mc * mc) * sizeof(float));
@@ -742,6 +839,7 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
     }
     for (long long a = 0; a < mc; a++) {
       for (long long b = a + 1; b < mc; b++) {
+        if (sizes && (long long)sizes[a] + (long long)sizes[b] > size_cap) continue;
         const double vmin = v[a] < v[b] ? v[a] : v[b], vmax = v[a] > v[b] ? v[a] : v[b];
         if (vmin < 0.85 * vmax) continue;
         r2[a * mc + b] = best[a * mcp + b];
@@ -863,21 +961,23 @@ static void RefineLagsF32(const float *prod_ab, const float *exp_all, const int6
 
 static int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
                         const int32_t *offsets, const int32_t *members, long long nc,
-                        long long len, long long R, long long reach, double *out_max2) try {
+                        long long len, long long R, long long reach, double *out_max2) {
   const long long n_lags = 2 * reach + 1;
   const long long len_p = ((len + 7) / 8) * 8;
-  std::vector<float> er((size_t)(n_lags * len_p), 0.0f);
-  std::vector<float> ei((size_t)(n_lags * len_p), 0.0f);
+  if (!tl_ret_scratch.ensure(n_lags, len_p)) return -1;
+  float *er = tl_ret_scratch.er, *ei = tl_ret_scratch.ei;
+  float *pr = tl_ret_scratch.pr, *pi = tl_ret_scratch.pi;
   for (long long l = 0; l < n_lags; l++) {
     const float *ex = exp_all + (R - reach + l) * 2 * len;
-    float *erl = er.data() + l * len_p;
-    float *eil = ei.data() + l * len_p;
+    float *erl = er + l * len_p;
+    float *eil = ei + l * len_p;
     for (long long k = 0; k < len; k++) {
       erl[k] = ex[2 * k];
       eil[k] = ex[2 * k + 1];
     }
+    for (long long k = len; k < len_p; k++) erl[k] = eil[k] = 0.0f;
   }
-  std::vector<float> pr((size_t)len_p, 0.0f), pi((size_t)len_p, 0.0f);
+  for (long long k = len; k < len_p; k++) pr[k] = pi[k] = 0.0f;
   for (long long c = 0; c < nc; c++) {
     const int32_t p0 = offsets[c], p1 = offsets[c + 1];
     if (p1 - p0 <= 1) {
@@ -891,15 +991,15 @@ static int RetentionF32(const float *bvecs, const float *wc, const float *exp_al
       for (long long k = 0; k < len; k++) {
         const float br = bc[2 * k], bi = bc[2 * k + 1];
         const float wr = wt[2 * k], wi = wt[2 * k + 1];
-        pr[(size_t)k] = br * wr + bi * wi;
-        pi[(size_t)k] = br * wi - bi * wr;
+        pr[k] = br * wr + bi * wi;
+        pi[k] = br * wi - bi * wr;
       }
       float max2 = 0.0f;
       for (long long l = 0; l < n_lags; l++) {
-        const float *erl = er.data() + l * len_p, *eil = ei.data() + l * len_p;
+        const float *erl = er + l * len_p, *eil = ei + l * len_p;
         __m256 vre = _mm256_setzero_ps(), vim = _mm256_setzero_ps();
         for (long long k = 0; k < len_p; k += 8) {
-          const __m256 ar = _mm256_loadu_ps(pr.data() + k), ai = _mm256_loadu_ps(pi.data() + k);
+          const __m256 ar = _mm256_loadu_ps(pr + k), ai = _mm256_loadu_ps(pi + k);
           const __m256 br = _mm256_loadu_ps(erl + k), bi = _mm256_loadu_ps(eil + k);
           vre = _mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(ar, br), vre), _mm256_mul_ps(ai, bi));
           vim = _mm256_add_ps(_mm256_mul_ps(ai, br), _mm256_add_ps(_mm256_mul_ps(ar, bi), vim));
@@ -916,8 +1016,6 @@ static int RetentionF32(const float *bvecs, const float *wc, const float *exp_al
     }
   }
   return 0;
-} catch (const std::bad_alloc &) {
-  return -1;
 }
 
 }  // namespace avx1
@@ -939,12 +1037,12 @@ static inline bool use_avx1() {
 /* Dispatched unqualified from inside the namespace (see gauss.cc). */
 static int Dispatch(const float *ur, const float *ui, const float *sr, const float *si,
                     const double *v, long long mc, long long len, long long nsh, float floor,
-                    float *r2, int32_t *bs) {
+                    const int32_t *sizes, long long size_cap, float *r2, int32_t *bs) {
 #if AP_HAVE_AVX1
   // every score exact: floor only allows less
-  if (use_avx1()) return avx1::PairScores(ur, ui, sr, si, v, mc, len, nsh, r2, bs);
+  if (use_avx1()) return avx1::PairScores(ur, ui, sr, si, v, mc, len, nsh, sizes, size_cap, r2, bs);
 #endif
-  return HWY_DYNAMIC_DISPATCH(PairScores)(ur, ui, sr, si, v, mc, len, nsh, floor, r2, bs);
+  return HWY_DYNAMIC_DISPATCH(PairScores)(ur, ui, sr, si, v, mc, len, nsh, floor, sizes, size_cap, r2, bs);
 }
 static void DispatchRefine(const double *prod_ab, const double *exp_all, const int64_t *pdl,
                            long long npairs, long long len, long long R, long long half_span,
@@ -983,11 +1081,22 @@ static int DispatchRetentionF32(const float *bvecs, const float *wc, const float
 /* The tier-0 pair scores of an mc-template chunk (see the top of this file), for the best
    target this CPU runs: exact where they reach floor, below floor where they do not.
    Returns 0, or -1 when out of memory. */
+extern "C" int ap_tier0_pair_scores_sized(const float *ur, const float *ui, const float *sr,
+                                          const float *si, const double *v, long long mc,
+                                          long long len, long long nsh, float floor,
+                                          const int32_t *sizes, long long size_cap,
+                                          float *r2, int32_t *bs) {
+  return ap_tier0::Dispatch(ur, ui, sr, si, v, mc, len, nsh, floor, sizes, size_cap, r2, bs);
+}
 extern "C" int ap_tier0_pair_scores(const float *ur, const float *ui, const float *sr,
                                     const float *si, const double *v, long long mc,
                                     long long len, long long nsh, float floor, float *r2,
                                     int32_t *bs) {
-  return ap_tier0::Dispatch(ur, ui, sr, si, v, mc, len, nsh, floor, r2, bs);
+  return ap_tier0::Dispatch(ur, ui, sr, si, v, mc, len, nsh, floor, nullptr, 0, r2, bs);
+}
+extern "C" void ap_tier0_trim_scratch(void) {
+  ap_tier0::tl_pair_scratch.reset();
+  ap_tier0::tl_ret_scratch.reset();
 }
 extern "C" void ap_tier0_refine_lags(const double *prod_ab, const double *exp_all,
                                      const int64_t *pdl, long long npairs, long long len,

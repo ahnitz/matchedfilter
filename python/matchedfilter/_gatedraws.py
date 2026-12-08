@@ -47,7 +47,7 @@ def model_draws(fd):
     return _gm._nsamp_for(fd), _NOISE_BLOCKS
 
 _NOISE_CACHE = OrderedDict()
-_CACHE_MAX = 12
+_CACHE_MAX = 48
 _RELEASE_HOOKS = []
 
 
@@ -62,6 +62,7 @@ def release_draws():
         _NOISE_CACHE.clear()
         _SIGNAL_RECORDS.clear()
         _NOISE_RECORDS.clear()
+        _SINGLE_NOISE_RECORDS.clear()
         for key in [k for k in _SIMILAR if k[0] in ("noise", "signal-records")]:
             del _SIMILAR[key]
         _SIMILAR_COUNT.pop("noise", None)
@@ -180,9 +181,10 @@ def _key(p, n, bands, *rest):
     return (_gm._profile_sig(p), n, tuple(bands)) + tuple(rest)
 
 
-def _cache_put(cache, key, value):
+def _cache_put(cache, key, value, limit=None):
+    lim = _CACHE_MAX if limit is None else limit
     cache[key] = value
-    while len(cache) > _CACHE_MAX:
+    while len(cache) > lim:
         cache.popitem(last=False)
 
 
@@ -447,7 +449,7 @@ def _similar_get(kind, profile, params):
 #: the keys were not: a worker of the 171,828-template search added about 290 choices and
 #: plans a top template. A simulation is 10-30 MB and is held for the plain profile only (a
 #: retention's is released once its draws are read, signal_draws); the others are a few kB.
-_SIMILAR_MAX = {"signal-records": 8, "noise": 24, "plan": 4096, "choice": 8192}
+_SIMILAR_MAX = {"signal-records": 8, "noise": 128, "plan": 4096, "choice": 8192}
 _SIMILAR_COUNT = {}     # kind -> entries put since the kind was last counted (an upper bound)
 _SIMILAR_SEQ = [0]
 
@@ -958,10 +960,13 @@ def _extend_signal(sim, n, bands, snr, kept, seed, k0s=None, alphas=None):
             t_all = np.zeros(target_rows, np.int64)
             t_all[km_all.astype(bool)] = base["t"][:n_kept_all]
             sub_nkey = _key(p, n, sub_bands, seed, sub_k0s, sub_al)
+            sub_single = len(sub_bands) == 1
+            sub_store = _SINGLE_NOISE_RECORDS if sub_single else _NOISE_RECORDS
+            sub_limit = _SINGLE_RECORDS_MAX if sub_single else _RECORDS_MAX
             sub_parts = [] if sim.get("sub_recs") is None else [sim["sub_recs"]]
             cur = have_rows
             while cur < target_rows:
-                held = _NOISE_RECORDS.get(sub_nkey)
+                held = sub_store.get(sub_nkey)
                 noise_flag = (held[0] if held is not None else 0) == cur < _NOISE_BLOCKS
                 end_r = min(target_rows, _NOISE_BLOCKS) if noise_flag else target_rows
                 step = end_r - cur
@@ -973,7 +978,7 @@ def _extend_signal(sim, n, bands, snr, kept, seed, k0s=None, alphas=None):
                                         keep_at=snr, k0s=sub_k0s, alphas=sub_al,
                                         kept_mask=km_step)
                 if nrec is not None:
-                    _add_noise_records(sub_nkey, cur, step, nrec)
+                    _add_noise_records(sub_nkey, cur, step, nrec, store=sub_store, limit=sub_limit)
                 keep_b = km_step.astype(bool)
                 sub_parts.append(tuple(_rows(r, keep_b) for r in srecs[2:]))
                 cur = end_r
@@ -1028,6 +1033,9 @@ def _extend_signal(sim, n, bands, snr, kept, seed, k0s=None, alphas=None):
     # are left to noise_block_maxima, which simulates them should a request read that far.
     extra = (k0s, alphas) if alphas is not None else ((k0s,) if any(k0s) else ())
     nkey = _key(p, n, bands, seed, *extra)
+    single_alpha = len(bands) == 1 and alphas is not None
+    nstore = _SINGLE_NOISE_RECORDS if single_alpha else _NOISE_RECORDS
+    nlimit = _SINGLE_RECORDS_MAX if single_alpha else _RECORDS_MAX
     km_cur = sim.get("keep_mask")
     kms = [np.empty(0, np.uint8) if km_cur is None else km_cur]
     ts, us, parts = [sim["t"]], [sim["u"]], [] if sim["recs"] is None else [sim["recs"]]
@@ -1035,7 +1043,7 @@ def _extend_signal(sim, n, bands, snr, kept, seed, k0s=None, alphas=None):
     while have < kept:
         need = kept - have
         step = need if not rows else int(math.ceil((need + 3 * math.sqrt(need)) * rows / max(have, 1)))
-        held = _NOISE_RECORDS.get(nkey)
+        held = nstore.get(nkey)
         noise = (held[0] if held is not None else 0) == rows < _NOISE_BLOCKS
         if noise:
             step = min(step, _NOISE_BLOCKS - rows)
@@ -1044,7 +1052,7 @@ def _extend_signal(sim, n, bands, snr, kept, seed, k0s=None, alphas=None):
         recs, nrec = _simulate(p, n, bands, step, rows, seed, (sim["tab"], t, fi), noise,
                                keep_at=snr, k0s=k0s, alphas=alphas)
         if nrec is not None:
-            _add_noise_records(nkey, rows, step, nrec)
+            _add_noise_records(nkey, rows, step, nrec, store=nstore, limit=nlimit)
         keep = np.diff(recs[0][2]) > 0          # a kept draw's fine maximum has a record
         kms.append(keep.astype(np.uint8))
         ts.append(t[keep]); us.append(u[keep])
@@ -1138,6 +1146,9 @@ def _rows(rec, keep):
 #: template groups share one simulation. ~6 MB each at n = 4096.
 _NOISE_RECORDS = OrderedDict()
 _RECORDS_MAX = 8
+#: Single-band retention noise records held separately so probing many alphas does not evict full-band records.
+_SINGLE_NOISE_RECORDS = OrderedDict()
+_SINGLE_RECORDS_MAX = 48
 #: Records a row the simulation's first call has room for, in units of ln L + 3 for a running
 #: maximum over L lags (_simulate); every later call's room is measured.
 _ROOM = 2.0
@@ -1256,19 +1267,20 @@ def _join_records(parts):
     return pos, val, np.concatenate(offs)
 
 
-def _add_noise_records(key, row0, rows, recs):
+def _add_noise_records(key, row0, rows, recs, store=None, limit=_RECORDS_MAX):
     """Hold the noise records `recs` of rows row0 .. row0 + rows after those held for rows
     0 .. row0 (a simulation's blocks in order; anything else is left as held)."""
-    held = _NOISE_RECORDS.get(key)
+    target = _NOISE_RECORDS if store is None else store
+    held = target.get(key)
     have = 0 if held is None else held[0]
     if have != row0:
         return
     if held is not None:
         recs = tuple(_join_records([h, r]) for h, r in zip(held[1], recs))
-    _NOISE_RECORDS[key] = (row0 + rows, recs)
-    _NOISE_RECORDS.move_to_end(key)
-    while len(_NOISE_RECORDS) > _RECORDS_MAX:
-        _NOISE_RECORDS.popitem(last=False)
+    target[key] = (row0 + rows, recs)
+    target.move_to_end(key)
+    while len(target) > limit:
+        target.popitem(last=False)
 
 
 def _noise_records(p, n, bands, nsim, seed, k0s=None, alphas=None):
@@ -1287,9 +1299,12 @@ def _noise_records(p, n, bands, nsim, seed, k0s=None, alphas=None):
     sub_idx = [i for i, a in enumerate(al) if a < 1.0] if al is not None else []
     extra = (k0s, al) if al is not None else ((k0s,) if any(k0s) else ())
     key = _key(p, n, bands, seed, *extra)
-    hit = _NOISE_RECORDS.get(key)
+    single_alpha = len(bands) == 1 and al is not None
+    store = _SINGLE_NOISE_RECORDS if single_alpha else _NOISE_RECORDS
+    limit = _SINGLE_RECORDS_MAX if single_alpha else _RECORDS_MAX
+    hit = store.get(key)
     if hit is not None:
-        _NOISE_RECORDS.move_to_end(key)
+        store.move_to_end(key)
         have, recs = hit
         if nsim <= have:
             return tuple((pos[:off[nsim]], val[:off[nsim]], off[:nsim + 1]) for pos, val, off in recs)
@@ -1303,15 +1318,10 @@ def _noise_records(p, n, bands, nsim, seed, k0s=None, alphas=None):
             # retentions, and a band's is held once whichever retentions it is asked with
             own = _noise_records(p, n, [bands[i]], nsim, seed, k0s=(k0s[i],), alphas=(al[i],))
             merged[i] = _prefix_record(own[0], nsim)
-        merged_t = tuple(merged)
-        _NOISE_RECORDS[key] = (nsim, merged_t)
-        _NOISE_RECORDS.move_to_end(key)
-        while len(_NOISE_RECORDS) > _RECORDS_MAX:
-            _NOISE_RECORDS.popitem(last=False)
-        return merged_t
+        return tuple(merged)
     _, new = _simulate(p, n, bands, nsim - have, have, seed, k0s=k0s, alphas=al)
-    _add_noise_records(key, have, nsim - have, new)
-    return _NOISE_RECORDS[key][1]
+    _add_noise_records(key, have, nsim - have, new, store=store, limit=limit)
+    return store[key][1]
 
 
 def noise_block_maxima(power, n, bands, nsim=_NOISE_BLOCKS, seed=_SEED, window=None,

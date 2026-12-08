@@ -78,6 +78,32 @@ struct PassScratch {
   std::vector<int64_t> lag, fine, sizes;
   std::vector<float> w_f, sr, si, xr, xi, re, im, overlap;
   std::vector<Cx32> ex_f, frame, unit, prod, ua, ub, turned, refs, made;
+
+  void reset() {
+    std::vector<long long>().swap(kept);
+    std::vector<long long>().swap(first);
+    std::vector<long long>().swap(order);
+    std::vector<int64_t>().swap(lag);
+    std::vector<int64_t>().swap(fine);
+    std::vector<int64_t>().swap(sizes);
+    std::vector<float>().swap(w_f);
+    std::vector<float>().swap(sr);
+    std::vector<float>().swap(si);
+    std::vector<float>().swap(xr);
+    std::vector<float>().swap(xi);
+    std::vector<float>().swap(re);
+    std::vector<float>().swap(im);
+    std::vector<float>().swap(overlap);
+    std::vector<Cx32>().swap(ex_f);
+    std::vector<Cx32>().swap(frame);
+    std::vector<Cx32>().swap(unit);
+    std::vector<Cx32>().swap(prod);
+    std::vector<Cx32>().swap(ua);
+    std::vector<Cx32>().swap(ub);
+    std::vector<Cx32>().swap(turned);
+    std::vector<Cx32>().swap(refs);
+    std::vector<Cx32>().swap(made);
+  }
 };
 static thread_local PassScratch tl_pass_scratch;
 
@@ -484,4 +510,8 @@ extern "C" long long ap_tier0_pair_level(
   return at;
 } catch (const std::bad_alloc &) {
   return -1;
+}
+
+extern "C" void ap_tier0_pass_trim_scratch(void) {
+  tl_pass_scratch.reset();
 }

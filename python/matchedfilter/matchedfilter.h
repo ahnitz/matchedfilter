@@ -56,6 +56,7 @@ ap_mf_plan *ap_mf_create(size_t n, int ndata, int ntmpl);
 ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl);
 ap_mf_plan *ap_mf_create_pairbatch_sparse(size_t n, int ndata, int ntmpl);
 void        ap_mf_destroy(ap_mf_plan *p);
+void        ap_mf_trim_caches(void);
 size_t      ap_mf_nbins(const ap_mf_plan *p, size_t binsize, size_t start, size_t end);
 /* The heap bytes the plan holds now: the allocator's size of every block it owns, buffers
    made on first use included once they exist, and its transform plans'. */

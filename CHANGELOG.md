@@ -30,16 +30,22 @@ Alpha releases may change the API. Pin a version for reproducible work.
   scratch stays on the heap (`ap_scratch64`). A plan's `nbytes` counts its mappings at their
   mapped size; `_core.map_stats()` gives the mappings live and kept, and their bytes.
 - Tier-0 setup time cut across leaf banks and multi-detector profiles: float32 SIMD kernels
-  for MWU and lag refinement (`RefineLagsF32` / `RetentionF32` with explicit `AVX1`
-  paths), energy-sorted and energy-skewed (`len/8, len/4, len/2, len`) early-pruning
-  `PairScores`, reusable thread-local `Groups()` scratch (`PassScratch`), and
-  cross-profile donor cluster reuse preserving `donor_min_ratio` and losing-band donors
-  without rebuilding pairs.
+  for MWU and lag refinement (`RefineLagsF32` / 4-lag-unrolled `RetentionF32` with
+  thread-local scratch and explicit `AVX1` paths), zero-energy-trimmed and
+  cumulative-energy-adaptive (`50%, 75%, 90%, 98%, 100%`) early-pruning `PairScores` with
+  pre-Stretch-0 dead-row elimination and `size_cap` filtering, reusable thread-local
+  `Groups()` scratch (`PassScratch`), separated single-band retention noise records
+  (`_SINGLE_NOISE_RECORDS`) and larger draw caches avoiding `gatechain._choose_chain`
+  re-simulation thrashing, and cross-profile donor cluster reuse preserving
+  `donor_min_ratio` and losing-band donors without rebuilding pairs.
 - Reduced steady-state memory and allocator fragmentation: cross-profile shared coarse tier
   stores and shared Q15 tiers, `ap_scratch64`-pooled HMF thread workspaces, slimmed sparse
   pairbatch plans, contiguous C taps slab, eager tier release, mapped `group_taps`, DIF
   plans sharing `tmpls_half` without allocating `p->full`, `_LazyPlan` unpinning of noise
-  draws after materialization, and `malloc_trim(0)` (glibc) on `ap_map_keep(0)`.
+  draws after materialization, `corr_fwd_tab` invalidation in `ap_mf_destroy`, and
+  `_core.trim_caches()` / `_core.trim_heap()` releasing idle C forward, follow-up,
+  `t2s_tab`, and Tier-0 scratch caches plus glibc arenas after budgeted blocks/runs
+  (keeping `ap_map_keep(0)` strictly mapping-only).
 - Hardened Tier-1 Q15 pending bits and sharing guards, sparse continuous correlation
   guards when `tre`/`tmre` are absent, `_ep_real` cleanup on profile recalibration,
   NaN-safe `PairScores`/`RetentionF32` lag reductions, and exception-safe

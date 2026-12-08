@@ -694,6 +694,8 @@ def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
     monkeypatch.setenv("MF_GATE16", "0")
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     n, nt, cnt = 2048, 200, 200  # 200 * 200 * 4 = 160 KB >= _MAP_MIN (128 KiB)
+    # Pin FFT length and a 2-tier clusterable chain so all ISAs (including ARM64 NEON) exercise Tier-0 release.
+    monkeypatch.setenv("MF_CHAIN_FORCE", f"{n}:128,512")
     power_raw, chirp_bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=2026)
     taps = np.zeros((nt, cnt), dtype=np.float32)
     for i in range(nt):
@@ -709,7 +711,7 @@ def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
 
     bank = mf.TimeDomainFilterBank(
         taps, counts, engine="hier", threshold=6.0, false_dismissal=1e-2,
-        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0,
+        binsize=256, data_sample_rate=2048.0, tap_sample_rate=2048.0, fft_lengths=(n,),
     )
     bank.set_reference(power, delta_f=2048.0 / n)
     grp = bank._groups[0]
@@ -1962,6 +1964,239 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
     bs_nan = np.empty((4, 4), dtype=np.int32)
     _core.tier0_pair_scores(ur_nan, ui_nan, sr_nan, si_nan, np.ones(4), 0.5, r2_nan, bs_nan)
     assert np.isfinite(r2_nan[1, 2])
+
+
+def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
+    """Destroying MF and calling trim_caches() both free corr_fwd_tab mappings cleanly."""
+    import gc
+    import sys
+    from matchedfilter import _core
+
+    has_maps = sys.platform != "win32"
+    prev_keep = _core.map_keep(0)
+    try:
+        base_cnt, base_bytes = _core.map_stats()[:2]
+        n, nt, nblocks = 1024, 4, 64  # 64 * 1024 * 4 = 256 KiB -> mapped corr_fwd_tab buffers on every ISA
+        rng = np.random.default_rng(4201)
+        plan = _core.MF(n, 1, nt)
+        tmpl = (rng.standard_normal((nt, n)) + 1j * rng.standard_normal((nt, n))).astype(np.complex64)
+        for i in range(nt):
+            plan.set_template(i, tmpl[i])
+        series = (rng.standard_normal(nblocks * n + n) + 1j * rng.standard_normal(nblocks * n + n)).astype(np.complex64)
+        starts = np.arange(0, nblocks * n, n, dtype=np.uint64)
+        out = np.zeros((2, series.size), dtype=np.complex64)
+        # Subset nt_call=2 < nt=4 triggers corr_fwd_tab population across all ISAs.
+        plan.correlate_series_continuous(series, starts, 0, n, 0, 2, out)
+        if has_maps:
+            assert _core.map_stats()[1] >= base_bytes + 512 * 1024
+
+        # Trimming while plan is still live must free idle corr_fwd_tab buffers safely.
+        _core.trim_caches()
+        if has_maps:
+            assert _core.map_stats()[1] < base_bytes + 512 * 1024
+
+        # Re-running correlation on the live plan after trim_caches produces identical output.
+        out_re = np.zeros_like(out)
+        plan.correlate_series_continuous(series, starts, 0, n, 0, 2, out_re)
+        np.testing.assert_array_equal(out, out_re)
+        if has_maps:
+            assert _core.map_stats()[1] >= base_bytes + 512 * 1024
+
+        del plan
+        gc.collect()
+        # ap_mf_destroy invalidates and frees corr_fwd_tab entries immediately.
+        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
+
+        # Exercise taps_to_spectra + HMF + TimeDomainFilterBank followup (td_fp_tab/td_bscr), then trim_caches.
+        taps = rng.standard_normal((3, 64)).astype(np.float32)
+        cnts = np.full(3, 64, dtype=np.int64)
+        spec_out = np.empty((3, 256), dtype=np.complex64)
+        _core.taps_to_spectra(taps, cnts, 256, 64, spec_out)
+        hmf_plan = _core.HMF(256, 1, 2, [128], 1, 256)
+        hmf_plan.set_template_batch(0, spec_out[:2], False)
+        bank = mf.TimeDomainFilterBank(
+            taps, cnts, engine="hier", threshold=100.0, binsize=64,
+            data_sample_rate=256.0, tap_sample_rate=256.0, fft_lengths=(256,),
+        )
+        td_ser = rng.standard_normal(4096).astype(np.float32)
+        res1 = bank.filter_series(td_ser, windows=[(256, 3072)], binsize=64, threshold=100.0, template_index=0)
+        del hmf_plan
+        gc.collect()
+        _core.trim_heap()
+        _core.trim_caches()
+        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
+
+        # Subsequent calls after trimming caches must work identically.
+        spec_out2 = np.empty((3, 256), dtype=np.complex64)
+        _core.taps_to_spectra(taps, cnts, 256, 64, spec_out2)
+        np.testing.assert_array_equal(spec_out, spec_out2)
+        res2 = bank.filter_series(td_ser, windows=[(256, 3072)], binsize=64, threshold=100.0, template_index=0)
+        assert len(res1) == len(res2)
+        for arr1, arr2 in zip(res1, res2):
+            np.testing.assert_array_equal(arr1, arr2)
+    finally:
+        _core.map_keep(prev_keep)
+
+
+@pytest.mark.parametrize("target", mf.targets())
+@pytest.mark.parametrize("length", [1, 3, 5, 7, 13, 64])
+def test_tier0_pair_scores_edge_and_size_cap(target, length):
+    """PairScores handles zero/trailing-zero bins and small lengths; tier0_match honors size_cap."""
+    from matchedfilter import _core
+
+    mf.set_target(target)
+    try:
+        mc, nsh = 10, 5
+        rng = np.random.default_rng(5100 + length)
+        ur = np.zeros((mc, length), dtype=np.float32)
+        ui = np.zeros((mc, length), dtype=np.float32)
+        sr = np.ones((nsh, length), dtype=np.float32)
+        si = np.zeros((nsh, length), dtype=np.float32)
+        v = np.ones(mc, dtype=np.float64)
+        r2 = np.empty((mc, mc), dtype=np.float32)
+        bs = np.empty((mc, mc), dtype=np.int32)
+
+        # All-zero bins (eff_len == 0) must return zeros cleanly.
+        _core.tier0_pair_scores(ur, ui, sr, si, v, 0.5, r2, bs)
+        assert not np.any(r2)
+        assert not np.any(bs)
+
+        # Populate only the first half of bins (leaving trailing zero-energy bins) with normalized pairs.
+        active = max(1, length // 2 + (length == 1))
+        angles = np.linspace(0.0, 2.0 * np.pi, length, endpoint=False)
+        for s in range(nsh):
+            ph = np.exp(-1j * (s - 2) * angles)
+            sr[s] = ph.real.astype(np.float32)
+            si[s] = ph.imag.astype(np.float32)
+        for b in range(mc):
+            vec = np.zeros(length, dtype=np.complex64)
+            raw = rng.standard_normal(active) + 1j * rng.standard_normal(active)
+            raw /= np.linalg.norm(raw)
+            vec[:active] = raw.astype(np.complex64)
+            ur[b] = vec.real
+            ui[b] = vec.imag
+        floor = 0.25
+        _core.tier0_pair_scores(ur, ui, sr, si, v, floor, r2, bs)
+
+        U_c = ur.astype(np.complex128) + 1j * ui.astype(np.complex128)
+        S_c = sr.astype(np.complex128) + 1j * si.astype(np.complex128)
+        for a in range(mc):
+            for b in range(a + 1, mc):
+                scores = [abs(np.sum(np.conj(U_c[a]) * U_c[b] * S_c[s])) ** 2 for s in range(nsh)]
+                want_s = int(np.argmax(scores))
+                want_r = scores[want_s]
+                if want_r >= floor:
+                    np.testing.assert_allclose(r2[a, b], want_r, rtol=1e-4, atol=1e-4)
+                    assert int(bs[a, b]) == want_s
+                elif r2[a, b] >= floor:
+                    pytest.fail(f"spurious score above floor: got {r2[a, b]} vs ref {want_r}")
+
+        # tier0_match over >=18 nodes tests whole-vector (>16 lanes) dead-row pre-pruning + partial masking.
+        nodes = 20
+        u_same = np.repeat(U_c[:1].astype(np.complex64), nodes, axis=0)
+        v_same = np.ones(nodes, dtype=np.float64)
+        order = np.arange(nodes, dtype=np.int64)
+        lags = np.arange(-2, 3, dtype=np.int64)
+        sizes = np.full(nodes, 3, dtype=np.int32)
+        sizes[16] = 2
+        sizes[17] = 2
+        out_a = np.empty(nodes // 2, dtype=np.int32)
+        out_b = np.empty(nodes // 2, dtype=np.int32)
+        out_dl = np.empty(nodes // 2, dtype=np.int64)
+        cnt = _core.tier0_match(order, u_same, v_same, sr, si, lags, 0.5, sizes, 4, 24, out_a, out_b, out_dl)
+        for i in range(cnt):
+            assert int(sizes[out_a[i]]) + int(sizes[out_b[i]]) <= 4
+        assert cnt == 1 and (int(out_a[0]), int(out_b[0])) == (16, 17)
+    finally:
+        mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", mf.targets())
+@pytest.mark.parametrize("reach", [0, 1, 2, 4, 8])
+@pytest.mark.parametrize("length", [13, 31])
+def test_tier0_retention_lag_unroll_exactness(target, reach, length):
+    """tier0_retention matches float64 reference across 4/2/1-lag unroll tails, ISAs, and NaN lanes."""
+    from matchedfilter import _core
+
+    mf.set_target(target)
+    try:
+        R = 8
+        nc, nt = 3, 7
+        rng = np.random.default_rng(6100 + reach * 37 + length)
+        bvecs = (rng.standard_normal((nc, length)) + 1j * rng.standard_normal((nc, length))).astype(np.complex64)
+        wc = (rng.standard_normal((nt, length)) + 1j * rng.standard_normal((nt, length))).astype(np.complex64)
+        exp_all = (rng.standard_normal((2 * R + 1, length)) + 1j * rng.standard_normal((2 * R + 1, length))).astype(np.complex64)
+        offsets = np.array([0, 3, 4, 7], dtype=np.int32)
+        members = np.array([4, 1, 6, 0, 2, 5, 3], dtype=np.int32)
+        got = np.empty(nt, dtype=np.float64)
+        _core.tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, got)
+
+        lags = exp_all[R - reach:R + reach + 1].astype(np.complex128)
+        for c in range(nc):
+            p0, p1 = int(offsets[c]), int(offsets[c + 1])
+            for p in range(p0, p1):
+                t = int(members[p])
+                if p1 - p0 <= 1:
+                    assert got[t] == 0.0
+                else:
+                    prod = np.conj(bvecs[c].astype(np.complex128)) * wc[t].astype(np.complex128)
+                    want = float(np.max(np.abs(lags @ prod) ** 2))
+                    np.testing.assert_allclose(got[t], want, rtol=1e-4, atol=1e-4)
+
+        # Verify NaN propagation individually in every unrolled lag lane (offsets mod 4 and remainder).
+        if reach == 4 and length == 13:
+            for lane_off in (0, 1, 2, 3, 8):
+                ex_bad = exp_all.copy()
+                ex_bad[R - reach + lane_off, 0] = np.nan
+                got_bad = np.zeros(nt, dtype=np.float64)
+                _core.tier0_retention(bvecs, wc, ex_bad, offsets, members, R, reach, got_bad)
+                assert got_bad[0] == 0.0
+                assert np.all(np.isnan(got_bad[1:]))
+    finally:
+        mf.set_target(None)
+
+
+def test_single_band_noise_records_cache_isolation(monkeypatch):
+    """Single-band retention noise records stay isolated in _SINGLE_NOISE_RECORDS and share _extend_signal."""
+    from collections import OrderedDict
+    from matchedfilter import _gatedraws as gd
+
+    monkeypatch.setattr(gd, "_NOISE_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SINGLE_NOISE_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SIGNAL_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SIGNAL_CACHE", OrderedDict())
+    monkeypatch.setattr(gd, "_NOISE_CACHE", OrderedDict())
+    monkeypatch.setattr(gd, "_SIMILAR", {})
+    monkeypatch.setattr(gd, "_SIMILAR_COUNT", {})
+
+    n = 1024
+    f = np.arange(n, dtype=np.float64)
+    power = np.where((f >= 16) & (f < n // 2), 1.0, 0.0).astype(np.float64)
+    power /= power.sum()
+    bands = [64, 128, 256, 512]
+    base = gd._noise_records(power, n, bands, 2048, gd._SEED)
+    base_key = gd._key(power, n, bands, gd._SEED)
+    assert base_key in gd._NOISE_RECORDS
+
+    # Probe more distinct single-band alphas than _RECORDS_MAX (= 8).
+    alphas = np.linspace(0.85, 0.99, 12)
+    for a in alphas:
+        single = gd._noise_records(power, n, [128], 2048, gd._SEED, alphas=(float(a),))
+        assert len(single) == 1
+    assert base_key in gd._NOISE_RECORDS
+    assert gd._NOISE_RECORDS[base_key][1] is base
+    assert len(gd._SINGLE_NOISE_RECORDS) == 12
+
+    # Single-band _signal_records with alpha < 1.0 must share _SINGLE_NOISE_RECORDS with _noise_records.
+    sb_fb = np.array([power[:128].sum()], dtype=np.float64)
+    gd._signal_records(power, n, [128], sb_fb, 6.0, 64, gd._SEED, alphas=(0.91,))
+    assert len(gd._NOISE_RECORDS) == 1  # untouched
+    assert gd._key(power, n, [128], gd._SEED, (0,), (0.91,)) in gd._SINGLE_NOISE_RECORDS
+
+    gd.release_draws()
+    assert len(gd._SINGLE_NOISE_RECORDS) == 0
+    assert len(gd._NOISE_RECORDS) == 0
+
 
 
 

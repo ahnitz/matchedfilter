@@ -253,8 +253,11 @@ ap_mf_plan *ap_mf_create_pairbatch_sparse(size_t n, int ndata, int ntmpl){
   return create_mf(n,ndata,ntmpl,1,1,NULL);
 }
 
+static void corr_fwd_invalidate_plan(const ap_mf_plan *p);
+
 void ap_mf_destroy(ap_mf_plan *p){
   if(!p) return;
+  corr_fwd_invalidate_plan(p);
   ap_mf_release_series(p);
   ap_free((void *)p->bptr);
   if(p->fft) ap_destroy(p->fft);
@@ -1087,6 +1090,43 @@ typedef struct {
 static pthread_mutex_t corr_fwd_mu = PTHREAD_MUTEX_INITIALIZER;
 static corr_fwd_entry corr_fwd_tab[16];
 static unsigned corr_fwd_hand;
+
+static void corr_fwd_invalidate_plan(const ap_mf_plan *p){
+  void *to_free[32];
+  int nfree = 0;
+  pthread_mutex_lock(&corr_fwd_mu);
+  for(int i = 0; i < 16; i++){
+    corr_fwd_entry *e = &corr_fwd_tab[i];
+    if(e->p == p){
+      e->p = NULL;
+      if(e->busy == 0){
+        if(e->cdr) to_free[nfree++] = e->cdr;
+        if(e->cdi) to_free[nfree++] = e->cdi;
+        e->cdr = NULL;
+        e->cdi = NULL;
+        e->cap = 0;
+      }
+    }
+  }
+  pthread_mutex_unlock(&corr_fwd_mu);
+  for(int i = 0; i < nfree; i++) ap_free(to_free[i]);
+}
+
+void ap_mf_trim_caches(void){
+  void *to_free[32];
+  int nfree = 0;
+  pthread_mutex_lock(&corr_fwd_mu);
+  for(int i = 0; i < 16; i++){
+    corr_fwd_entry *e = &corr_fwd_tab[i];
+    if(e->busy == 0){
+      if(e->cdr) to_free[nfree++] = e->cdr;
+      if(e->cdi) to_free[nfree++] = e->cdi;
+      memset(e, 0, sizeof(*e));
+    }
+  }
+  pthread_mutex_unlock(&corr_fwd_mu);
+  for(int i = 0; i < nfree; i++) ap_free(to_free[i]);
+}
 
 #if defined(__x86_64__) && defined(__GNUC__)
 __attribute__((target("avx512f")))

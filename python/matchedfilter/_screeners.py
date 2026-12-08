@@ -424,12 +424,12 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     numpy.ndarray
         ``(nt,)`` float64 retentions, at most 1.
     """
-    cid = np.repeat(np.arange(offsets.size - 1), np.diff(offsets))
-    sizes = np.diff(offsets)[cid]
+    sizes = np.diff(offsets)
     out = np.asarray(alphas, dtype=np.float64).copy()
-    multi = np.flatnonzero(sizes > 1)
-    if multi.size == 0:
+    if not np.any(sizes > 1):
         return out
+    cid = np.repeat(np.arange(sizes.size, dtype=np.int32), sizes)
+    multi = np.flatnonzero(sizes[cid] > 1)
     t_m = members[multi]
     cid_m = cid[multi]
     v_c_all = np.sum(
@@ -440,12 +440,22 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     v_c = v_c_all[cid_m]
     reach = min(R, int(lag_pad) * R)
     max_mag2 = np.empty(out.size, dtype=np.float64)
+    bvecs_c = (bvecs if (isinstance(bvecs, np.ndarray) and bvecs.dtype == np.complex64
+                         and bvecs.flags.c_contiguous) else np.ascontiguousarray(bvecs, dtype=np.complex64))
+    wc_c = (WC64 if (isinstance(WC64, np.ndarray) and WC64.dtype == np.complex64
+                     and WC64.flags.c_contiguous) else np.ascontiguousarray(WC64, dtype=np.complex64))
+    exp_c = (exp_all64 if (isinstance(exp_all64, np.ndarray) and exp_all64.dtype == np.complex64
+                           and exp_all64.flags.c_contiguous) else np.ascontiguousarray(exp_all64, dtype=np.complex64))
+    off_c = (offsets if (isinstance(offsets, np.ndarray) and offsets.dtype == np.int32
+                         and offsets.flags.c_contiguous) else np.ascontiguousarray(offsets, dtype=np.int32))
+    mem_c = (members if (isinstance(members, np.ndarray) and members.dtype == np.int32
+                         and members.flags.c_contiguous) else np.ascontiguousarray(members, dtype=np.int32))
     _core.tier0_retention(
-        np.ascontiguousarray(bvecs, dtype=np.complex64),
-        np.ascontiguousarray(WC64, dtype=np.complex64),
-        np.ascontiguousarray(exp_all64, dtype=np.complex64),
-        np.ascontiguousarray(offsets, dtype=np.int32),
-        np.ascontiguousarray(members, dtype=np.int32),
+        bvecs_c,
+        wc_c,
+        exp_c,
+        off_c,
+        mem_c,
         int(R),
         int(reach),
         max_mag2,

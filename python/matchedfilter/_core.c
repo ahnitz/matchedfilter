@@ -4603,6 +4603,35 @@ static PyObject *M_t2s_plans(PyObject *self, PyObject *args){
   return PyLong_FromLongLong(t2s_made);
 }
 
+static void t2s_trim_caches(void){
+  for(int i = 0; i < T2S_SLOTS; i++){
+    if(t2s_tab[i].busy) continue;
+    if(t2s_tab[i].plan) ap_destroy(t2s_tab[i].plan);
+    if(t2s_tab[i].buf) ap_free(t2s_tab[i].buf);
+    memset(&t2s_tab[i], 0, sizeof(t2s_tab[i]));
+  }
+}
+
+void ap_tier0_trim_scratch(void);
+void ap_tier0_pass_trim_scratch(void);
+
+static PyObject *M_trim_caches(PyObject *self, PyObject *args){
+  (void)self; (void)args;
+  ap_mf_trim_caches();
+  td_followup_trim_caches();
+  t2s_trim_caches();
+  ap_tier0_trim_scratch();
+  ap_tier0_pass_trim_scratch();
+  ap_heap_trim();
+  Py_RETURN_NONE;
+}
+
+static PyObject *M_trim_heap(PyObject *self, PyObject *args){
+  (void)self; (void)args;
+  ap_heap_trim();
+  Py_RETURN_NONE;
+}
+
 static int t2s_take(size_t n){
   const char *isa = ap_isa();
   int spare = -1;
@@ -5732,6 +5761,8 @@ static PyMethodDef methods[]={
   {"window_bin_keep",M_window_bin_keep,METH_VARARGS,"window_bin_keep(win_starts, binsize, t, s, v, keep, is_float) -> kept count, or -1 when not ordered by template then sample"},
   {"taps_to_spectra",M_taps_to_spectra,METH_VARARGS,"taps_to_spectra(taps, counts, n, max_taps, out_spectra, complex=False)"},
   {"_t2s_plans",M_t2s_plans,METH_NOARGS,"_t2s_plans() -> FFT plans taps_to_spectra has made (it keeps them per block length)"},
+  {"trim_caches",M_trim_caches,METH_NOARGS,"trim_caches() -> release idle C forward/followup/scratch caches and trim heap"},
+  {"trim_heap",M_trim_heap,METH_NOARGS,"trim_heap() -> return free glibc heap arenas to the OS when supported"},
   {NULL,NULL,0,NULL}};
 static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"matchedfilter._core",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__core(void){

@@ -1096,31 +1096,30 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
               else _gatedraws._signal_records(p, n, bands, Fb, float(snr), nsamp, _gatedraws._SEED, **sr_kw)["p"])
     # the signals in the window local to them, the noise in the window searched (local_window)
     sig_win = _gatedraws.local_window(p_base, n, bands, win)
-    drawn = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
-    if drawn is None:
-        return nothing
-    sig, lags = drawn
-    noise = _gatedraws.noise_block_maxima(p_base, n, bands, nsim=nsim, window=win)
-    memo = ("choose", id(sig[0]), id(noise), n, float(snr), float(fd), tuple(bands), win,
-            int(nsim), int(nsamp))
 
-    # Build joint multi-tier signal & noise matrices per clustered Tier-0 band (matching chain_thresholds)
     t0_single = bool(getattr(cost, "tier0_single", True))
     min_t0_len = 1 if t0_single else 2
+    chains = [c for c in _gatedraws.enumerate_chains(n, max_tiers, floor, bands=bands)
+              if not (first is not None and (len(c) < min_t0_len or c[0] != first))]
+    if not chains:
+        return nothing
+    wanted_b0 = {c[0] for c in chains if len(c) >= min_t0_len}
+
+    # Build joint multi-tier signal & noise matrices per clustered Tier-0 band (matching chain_thresholds)
     t0_draws = {}
-    if tier0_clusters and int(max_tiers) >= min_t0_len and len(bands) >= min_t0_len:
+    if tier0_clusters and wanted_b0:
         t0_map = {}
         for b, sp in tier0_clusters.items():
             a, lp = (sp.alpha, sp.lag_pad) if hasattr(sp, "alpha") else sp
             t0_map[int(b)] = (round(max(0.0, min(1.0, float(a))), 4), max(0, int(lp)))
         cand_t0 = bands if t0_single else bands[:-1]
-        t0_bands = [b for b in cand_t0 if b in t0_map]
+        t0_bands = [b for b in cand_t0 if b in t0_map and b in wanted_b0]
         for b0 in t0_bands:
             a0, lp0 = t0_map[b0]
             al_b0 = tuple(a0 if b == b0 else 1.0 for b in bands)
             lp_b0 = tuple(lp0 if b == b0 else 0 for b in bands)
             drawn_b0 = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win,
-                                    lags_too=True, alphas=al_b0)
+                                                lags_too=True, alphas=al_b0)
             if drawn_b0 is None:
                 continue
             sig_b0, lags_b0 = drawn_b0
@@ -1130,12 +1129,23 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
                        float(fd), tuple(bands), win, int(nsim), int(nsamp))
             t0_draws[b0] = (sig_b0, noise_b0, memo_b0, lags_b0)
 
+    need_base_noise = any(not (len(c) >= min_t0_len and c[0] in t0_draws) for c in chains)
+    need_base_lags = any(len(c) == 1 and c[0] in t0_draws for c in chains)
+    sig = noise = memo = lags = None
+    if need_base_noise or need_base_lags:
+        drawn = _gatedraws._signal_table(p_base, n, bands, snr, nsamp, window=sig_win, lags_too=True)
+        if drawn is None:
+            return nothing
+        sig, lags = drawn
+    if need_base_noise:
+        noise = _gatedraws.noise_block_maxima(p_base, n, bands, nsim=nsim, window=win)
+        memo = ("choose", id(sig[0]), id(noise), n, float(snr), float(fd), tuple(bands), win,
+                int(nsim), int(nsamp))
+
     plans = []
     shared = True
     band_forward = _config.get("MF_BAND_FORWARD")       # read once for every chain's feed
-    for chain in _gatedraws.enumerate_chains(n, max_tiers, floor, bands=bands):
-        if first is not None and (len(chain) < min_t0_len or chain[0] != first):
-            continue
+    for chain in chains:
         offs = tuple(offsets_by_band[b] for b in chain)
         if len(chain) >= min_t0_len and chain[0] in t0_draws:
             sig_use, noise_use, memo_use, lags_use = t0_draws[chain[0]]

@@ -31,10 +31,11 @@
 #include <functional>
 #include <vector>
 
-extern "C" int ap_tier0_pair_scores(const float *ur, const float *ui, const float *sr,
-                                    const float *si, const double *v, long long mc,
-                                    long long len, long long nsh, float floor, float *r2,
-                                    int32_t *bs);
+extern "C" int ap_tier0_pair_scores_sized(const float *ur, const float *ui, const float *sr,
+                                          const float *si, const double *v, long long mc,
+                                          long long len, long long nsh, float floor,
+                                          const int32_t *sizes, long long size_cap,
+                                          float *r2, int32_t *bs);
 
 namespace {
 
@@ -51,7 +52,7 @@ struct Matcher {
   float floor;
   std::vector<float> ur, ui, r2, sym, row;
   std::vector<double> vc;
-  std::vector<int32_t> bs;
+  std::vector<int32_t> bs, sc;
   std::vector<Cand> cand;
   std::vector<Pair> pairs;
   std::vector<uint8_t> used, open;
@@ -164,6 +165,7 @@ struct Matcher {
     r2.resize((size_t)(mc * mc));
     bs.resize((size_t)(mc * mc));
     row.resize((size_t)mc);
+    if (sizes) sc.resize((size_t)mc);
     for (long long i = 0; i < mc; i++) {
       const float *u = U + 2 * idx[i] * K;
       for (long long k = 0; k < K; k++) {
@@ -171,9 +173,11 @@ struct Matcher {
         ui[i * K + k] = u[2 * k + 1];
       }
       vc[i] = v[idx[i]];
+      if (sizes) sc[i] = sizes[idx[i]];
     }
-    if (ap_tier0_pair_scores(ur.data(), ui.data(), sr, si, vc.data(), mc, K, nsh, floor,
-                             r2.data(), bs.data()) != 0)
+    if (ap_tier0_pair_scores_sized(ur.data(), ui.data(), sr, si, vc.data(), mc, K, nsh, floor,
+                                   sizes ? sc.data() : nullptr, size_cap,
+                                   r2.data(), bs.data()) != 0)
       throw std::bad_alloc();
     if (sizes)
       for (long long i = 0; i < mc; i++)
@@ -267,8 +271,8 @@ extern "C" long long ap_tier0_pairs_within(
       }
       vg[i] = v[grp[i]];
     }
-    if (ap_tier0_pair_scores(ur.data(), ui.data(), sr, si, vg.data(), m, K, nsh, floor32,
-                             r2.data(), bs.data()) != 0)
+    if (ap_tier0_pair_scores_sized(ur.data(), ui.data(), sr, si, vg.data(), m, K, nsh, floor32,
+                                   nullptr, 0, r2.data(), bs.data()) != 0)
       throw std::bad_alloc();
     cand.clear();
     for (long long i = 0; i < m; i++)

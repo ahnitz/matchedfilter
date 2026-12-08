@@ -92,6 +92,8 @@ typedef struct {
 /* The batch scratch, from a pool of one (a second caller at once gets a temporary). */
 TdBatchScratch *td_bscr_acquire(void);
 void td_bscr_release(TdBatchScratch *ws);
+/* Release all idle cached follow-up plans and scratch buffers. */
+void td_followup_trim_caches(void);
 /* Grow *ptr to hold want elements of elem_sz bytes (0, or -1 when out of memory). */
 int td_grow_raw(void **ptr, size_t *cap, size_t want, size_t elem_sz);
 int cmp_blk_ord(const void *a, const void *b);
