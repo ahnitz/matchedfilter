@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+
 #if AP_HAVE_AVX1
 #include <immintrin.h>
 #include "backend.h"
@@ -160,21 +162,36 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   int32_t *bidx = ap_scratch64((size_t)(mca * mcp) * sizeof(int32_t));
   float *ta = ap_scratch64((size_t)(Q * mca + mca) * sizeof(float)), *ea = ta + Q * mca;
   float *tb = ap_scratch64((size_t)(Q * mcp + mcp) * sizeof(float)), *eb = tb + Q * mcp;
+  double *col_e = ap_scratch64((size_t)len * sizeof(double));
+  int32_t *perm = ap_scratch64((size_t)len * sizeof(int32_t));
   int rc = -1;
-  if (utr && uti && tr && ti && ar && ai && best && bidx && ta && tb) {
+  if (utr && uti && tr && ti && ar && ai && best && bidx && ta && tb && col_e && perm) {
     rc = 0;
+    // Order frequency bins by descending chunk energy so Cauchy-Schwarz stops early in Stretch 0.
+    memset(col_e, 0, (size_t)len * sizeof(double));
+    for (long long b = 0; b < mc; b++) {
+      const float *rb = ur + b * len, *ib = ui + b * len;
+      for (long long k = 0; k < len; k++)
+        col_e[k] += (double)rb[k] * (double)rb[k] + (double)ib[k] * (double)ib[k];
+    }
+    for (long long k = 0; k < len; k++) perm[k] = (int32_t)k;
+    std::stable_sort(perm, perm + len,
+                     [col_e](int32_t a, int32_t b) { return col_e[a] > col_e[b]; });
     memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
     memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
-    for (long long b = 0; b < mc; b++)
-      for (long long k = 0; k < len; k++) {
-        utr[k * mcp + b] = ur[b * len + k];
-        uti[k * mcp + b] = ui[b * len + k];
-      }
     memset(ar, 0, (size_t)(mca * len) * sizeof(float));
     memset(ai, 0, (size_t)(mca * len) * sizeof(float));
-    memcpy(ar, ur, (size_t)(mc * len) * sizeof(float));
-    memcpy(ai, ui, (size_t)(mc * len) * sizeof(float));
-    // the tails and error terms; padding is zero
+    for (long long b = 0; b < mc; b++) {
+      const float *rb = ur + b * len, *ib = ui + b * len;
+      float *arb = ar + b * len, *aib = ai + b * len;
+      for (long long k = 0; k < len; k++) {
+        const int32_t pk = perm[k];
+        const float rval = rb[pk], ival = ib[pk];
+        utr[k * mcp + b] = arb[k] = rval;
+        uti[k * mcp + b] = aib[k] = ival;
+      }
+    }
+    // the tails and error terms over the permuted bin order; padding is zero
     memset(ta, 0, (size_t)(Q * mca + mca) * sizeof(float));
     memset(tb, 0, (size_t)(Q * mcp + mcp) * sizeof(float));
     const double eps = (8.0 * (double)len + 64.0) / 16777216.0;
@@ -182,7 +199,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
       double tail = 0.0;
       for (long long q = kStretches - 1, k = len - 1; q >= 0; q--) {
         for (; k >= len * q / kStretches; k--) {
-          const double xr = ur[b * len + k], xi = ui[b * len + k];
+          const double xr = ar[b * len + k], xi = ai[b * len + k];
           tail += xr * xr + xi * xi;
         }
         if (q > 0) ta[(q - 1) * mca + b] = tb[(q - 1) * mcp + b] = (float)sqrt(tail);
@@ -202,9 +219,10 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
         bidx[a * mcp + b] = 0;
       }
     for (long long s = 0; s < nsh; s++) {
-      // B_s[k][b] = U_b[k] S_s[k]
+      // B_s[k][b] = U_b[perm[k]] S_s[perm[k]]
       for (long long k = 0; k < len; k++) {
-        const V c = hn::Set(df, sr[s * len + k]), d = hn::Set(df, si[s * len + k]);
+        const int32_t pk = perm[k];
+        const V c = hn::Set(df, sr[s * len + pk]), d = hn::Set(df, si[s * len + pk]);
         for (long long b0 = 0; b0 < mcp; b0 += N) {
           const V xr = hn::Load(df, utr + k * mcp + b0), xi = hn::Load(df, uti + k * mcp + b0);
           hn::Store(hn::NegMulAdd(d, xi, hn::Mul(c, xr)), df, tr + k * mcp + b0);
@@ -231,7 +249,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
     }
   }
   ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti); ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
-  ap_free(ta); ap_free(tb);
+  ap_free(ta); ap_free(tb); ap_free(col_e); ap_free(perm);
   return rc;
 }
 
@@ -274,6 +292,58 @@ void RefineLags(const double *prod_ab, const double *exp_all, const int64_t *pdl
       const double mag = hypot(re, im);
       if (mag > best_abs) {
         best_abs = mag;
+        best_d = dl;
+        best_re = re;
+        best_im = im;
+      }
+    }
+    out_dl[i] = (int64_t)best_d;
+    if (out_g) {
+      out_g[2 * i] = best_re;
+      out_g[2 * i + 1] = best_im;
+    }
+  }
+}
+
+/* Float32 + FMA fine-lag refinement around each pair's coarse lag pdl[i] over
+   [max(-R, pdl[i] - half_span), min(R, pdl[i] + half_span)]. Compares squared magnitude
+   inside the lag loop to avoid per-lag hypot/sqrt calls. */
+void RefineLagsF32(const float *prod_ab, const float *exp_all, const int64_t *pdl,
+                   long long npairs, long long len, long long R, long long half_span,
+                   int64_t *out_dl, float *out_g) {
+  const hn::ScalableTag<float> df;
+  using VF = hn::Vec<decltype(df)>;
+  const long long W = (long long)hn::Lanes(df);
+  for (long long i = 0; i < npairs; i++) {
+    const float *pa = prod_ab + i * 2 * len;
+    long long lo = pdl[i] - half_span;
+    long long hi = pdl[i] + half_span;
+    if (lo < -R) lo = -R;
+    if (hi > R) hi = R;
+    float best_abs2 = -1.0f, best_re = 0.0f, best_im = 0.0f;
+    long long best_d = lo;
+    for (long long dl = lo; dl <= hi; dl++) {
+      const float *ex = exp_all + (dl + R) * 2 * len;
+      VF vre = hn::Zero(df), vim = hn::Zero(df);
+      long long k = 0;
+      for (; k + W <= len; k += W) {
+        VF ar, ai, br, bi;
+        hn::LoadInterleaved2(df, pa + 2 * k, ar, ai);
+        hn::LoadInterleaved2(df, ex + 2 * k, br, bi);
+        vre = hn::NegMulAdd(ai, bi, hn::MulAdd(ar, br, vre));
+        vim = hn::MulAdd(ai, br, hn::MulAdd(ar, bi, vim));
+      }
+      float re = hn::ReduceSum(df, vre);
+      float im = hn::ReduceSum(df, vim);
+      for (; k < len; k++) {
+        const float ar = pa[2 * k], ai = pa[2 * k + 1];
+        const float br = ex[2 * k], bi = ex[2 * k + 1];
+        re += ar * br - ai * bi;
+        im += ar * bi + ai * br;
+      }
+      const float mag2 = re * re + im * im;
+      if (mag2 > best_abs2) {
+        best_abs2 = mag2;
         best_d = dl;
         best_re = re;
         best_im = im;
@@ -447,6 +517,60 @@ static void RefineLags(const double *prod_ab, const double *exp_all, const int64
   }
 }
 
+static void RefineLagsF32(const float *prod_ab, const float *exp_all, const int64_t *pdl,
+                          long long npairs, long long len, long long R, long long half_span,
+                          int64_t *out_dl, float *out_g) {
+  for (long long i = 0; i < npairs; i++) {
+    const float *pa = prod_ab + i * 2 * len;
+    long long lo = pdl[i] - half_span;
+    long long hi = pdl[i] + half_span;
+    if (lo < -R) lo = -R;
+    if (hi > R) hi = R;
+    float best_abs2 = -1.0f, best_re = 0.0f, best_im = 0.0f;
+    long long best_d = lo;
+    for (long long dl = lo; dl <= hi; dl++) {
+      const float *ex = exp_all + (dl + R) * 2 * len;
+      __m256 vre = _mm256_setzero_ps(), vim = _mm256_setzero_ps();
+      long long k = 0;
+      for (; k + 8 <= len; k += 8) {
+        const __m256 p0 = _mm256_loadu_ps(pa + 2 * k);
+        const __m256 p1 = _mm256_loadu_ps(pa + 2 * k + 8);
+        const __m256 ar = _mm256_shuffle_ps(p0, p1, 0x88);
+        const __m256 ai = _mm256_shuffle_ps(p0, p1, 0xDD);
+        const __m256 e0 = _mm256_loadu_ps(ex + 2 * k);
+        const __m256 e1 = _mm256_loadu_ps(ex + 2 * k + 8);
+        const __m256 br = _mm256_shuffle_ps(e0, e1, 0x88);
+        const __m256 bi = _mm256_shuffle_ps(e0, e1, 0xDD);
+        vre = _mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(ar, br), vre), _mm256_mul_ps(ai, bi));
+        vim = _mm256_add_ps(_mm256_mul_ps(ai, br), _mm256_add_ps(_mm256_mul_ps(ar, bi), vim));
+      }
+      alignas(32) float rbuf[8], ibuf[8];
+      _mm256_store_ps(rbuf, vre);
+      _mm256_store_ps(ibuf, vim);
+      float re = ((rbuf[0] + rbuf[1]) + (rbuf[2] + rbuf[3])) + ((rbuf[4] + rbuf[5]) + (rbuf[6] + rbuf[7]));
+      float im = ((ibuf[0] + ibuf[1]) + (ibuf[2] + ibuf[3])) + ((ibuf[4] + ibuf[5]) + (ibuf[6] + ibuf[7]));
+      for (; k < len; k++) {
+        const float ar = pa[2 * k], ai = pa[2 * k + 1];
+        const float br = ex[2 * k], bi = ex[2 * k + 1];
+        re += ar * br - ai * bi;
+        im += ar * bi + ai * br;
+      }
+      const float mag2 = re * re + im * im;
+      if (mag2 > best_abs2) {
+        best_abs2 = mag2;
+        best_d = dl;
+        best_re = re;
+        best_im = im;
+      }
+    }
+    out_dl[i] = (int64_t)best_d;
+    if (out_g) {
+      out_g[2 * i] = best_re;
+      out_g[2 * i + 1] = best_im;
+    }
+  }
+}
+
 }  // namespace avx1
 }  // namespace ap_tier0
 HWY_POP_ATTRIBUTES
@@ -455,6 +579,7 @@ HWY_POP_ATTRIBUTES
 namespace ap_tier0 {
 HWY_EXPORT(PairScores);
 HWY_EXPORT(RefineLags);
+HWY_EXPORT(RefineLagsF32);
 #if AP_HAVE_AVX1
 static inline bool use_avx1() {
   const ap_backend *b = ap_backend_active();
@@ -482,6 +607,18 @@ static void DispatchRefine(const double *prod_ab, const double *exp_all, const i
 #endif
   HWY_DYNAMIC_DISPATCH(RefineLags)(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl, out_g);
 }
+static void DispatchRefineF32(const float *prod_ab, const float *exp_all, const int64_t *pdl,
+                              long long npairs, long long len, long long R, long long half_span,
+                              int64_t *out_dl, float *out_g) {
+#if AP_HAVE_AVX1
+  if (use_avx1()) {
+    avx1::RefineLagsF32(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl, out_g);
+    return;
+  }
+#endif
+  HWY_DYNAMIC_DISPATCH(RefineLagsF32)(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl,
+                                      out_g);
+}
 }  // namespace ap_tier0
 /* The tier-0 pair scores of an mc-template chunk (see the top of this file), for the best
    target this CPU runs: exact where they reach floor, below floor where they do not.
@@ -497,5 +634,11 @@ extern "C" void ap_tier0_refine_lags(const double *prod_ab, const double *exp_al
                                      long long R, long long half_span, int64_t *out_dl,
                                      double *out_g) {
   ap_tier0::DispatchRefine(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl, out_g);
+}
+extern "C" void ap_tier0_refine_lags_f32(const float *prod_ab, const float *exp_all,
+                                         const int64_t *pdl, long long npairs, long long len,
+                                         long long R, long long half_span, int64_t *out_dl,
+                                         float *out_g) {
+  ap_tier0::DispatchRefineF32(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl, out_g);
 }
 #endif

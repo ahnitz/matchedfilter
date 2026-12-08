@@ -153,10 +153,10 @@ def test_a_pass_matches_the_numpy_implementation(seed, s_step):
     assert count == len(accepted) and nc == len(v_out) and reach == max(dl_out)
     assert out["offsets"][:nc + 1].tolist() == offsets and out["members"].tolist() == members
     assert out["dl"][:nc].tolist() == dl_out
-    # equal to rounding: numpy's complex modulus is not the same on every machine
-    np.testing.assert_allclose(out["vecs"][:nc], vecs, rtol=0, atol=1e-11)
-    np.testing.assert_allclose(out["v"][:nc], v_out, rtol=1e-12)
-    np.testing.assert_allclose(out["alphas"], want_alphas, rtol=0, atol=1e-11)
+    # Screener synthesis runs in float32 + FMA; matches float64 NumPy reference within float32 rounding.
+    np.testing.assert_allclose(out["vecs"][:nc], vecs, rtol=0, atol=2e-3)
+    np.testing.assert_allclose(out["v"][:nc], v_out, rtol=1e-5)
+    np.testing.assert_allclose(out["alphas"], want_alphas, rtol=0, atol=5e-4)
 
 
 def test_a_pass_that_accepts_nothing_says_so():

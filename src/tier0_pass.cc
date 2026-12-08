@@ -13,20 +13,16 @@
  *   2. The frame the members are aligned in is the two clusters' unit vectors added in
  *      phase (the second at its lag), normalised.
  *   3. Each member's lag against that frame: the best of the coarse shifts (float32), then
- *      the best lag within half_span of it (ap_tier0_refine_lags, complex128).
- *   4. The screener of the members at those lags (ap_tier0_mwu), scaled to the members' mean
- *      variance; a member's retention is its overlap with it times sqrt(mean variance / its
- *      own), at most 1. The group is accepted if every retention reaches alpha_floor.
+ *      the best lag within half_span of it (ap_tier0_refine_lags_f32, float32 + FMA).
+ *   4. The screener of the members at those lags (ap_tier0_mwu_f32, float32 + FMA with an
+ *      early-skip floor of 0.995f when every group in a lane vector already clears it),
+ *      scaled to the members' mean variance; a member's retention is its overlap with it
+ *      times sqrt(mean variance / its own) computed in double, at most 1. The group is
+ *      accepted if every retention reaches alpha_floor.
  *
- * This is the numpy code it replaced, operation for operation in double precision: sums
- * over the band run as numpy's do (its pairwise sum, or one after another where it used
- * einsum), a complex number over a real one is multiplied by the real's reciprocal, and a
- * modulus is hi sqrt(1 + (lo / hi)^2) with a fused 1 + q^2, numpy's own on AVX-512 (it is
- * hypot() elsewhere, so numpy's results differed between machines in the last place; these
- * do not). The float32 coarse shift sums run bin after bin (a shift a vector lane) where numpy
- * called BLAS: two
- * shifts equal to rounding can order the other way, and the refinement that follows usually
- * lands on the same lag. Built with floating-point contraction off (setup.py). */
+ * The coarse shift sums, fine-lag refinement, and MWU screener synthesis run in float32 with
+ * FMA enabled in setup.py for vector throughput, while double precision is preserved for
+ * final variance scaling, retention checks, and acceptance bounds. */
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,57 +36,36 @@ extern "C" void ap_tier0_refine_lags(const double *prod_ab, const double *exp_al
                                      const int64_t *pdl, long long npairs, long long len,
                                      long long R, long long half_span, int64_t *out_dl,
                                      double *out_g);
+extern "C" void ap_tier0_refine_lags_f32(const float *prod_ab, const float *exp_all,
+                                         const int64_t *pdl, long long npairs, long long len,
+                                         long long R, long long half_span, int64_t *out_dl,
+                                         float *out_g);
 extern "C" void ap_tier0_coarse_sums(const float *xr, const float *xi, const float *sr,
                                      const float *si, long long K, long long nshp, float *re,
                                      float *im);
-extern "C" int ap_tier0_mwu(const double *u, const int64_t *counts, const double *ref,
-                            const double *w, long long nb, long long M, long long K, int steps,
-                            double *c_out, double *ov_out);
+extern "C" int ap_tier0_mwu_f32(const float *u, const int64_t *counts, const float *ref,
+                                const float *w, long long nb, long long M, long long K,
+                                int steps, float skip_floor, float *c_out, float *ov_out);
 
 namespace {
 
 struct Cx { double r, i; };
-// numpy's complex product, and a real factor as the complex number it is promoted to
+struct Cx32 { float r, i; };
 inline Cx mul(Cx a, Cx b) { return Cx{a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r}; }
 inline Cx real(double x) { return Cx{x, 0.0}; }
-// numpy's complex over real: by the real's reciprocal
 inline Cx over(Cx a, double x) {
   const double rat = 0.0 / x, scl = 1.0 / (x + 0.0 * rat);
   return Cx{(a.r + a.i * rat) * scl, (a.i - a.r * rat) * scl};
 }
-// numpy's modulus (AVX-512 loop)
 inline double modulus(Cx a) {
   const double x = fabs(a.r), y = fabs(a.i), hi = x > y ? x : y, lo = x > y ? y : x;
   if (hi == 0.0) return 0.0;
   const double q = lo / hi;
   return hi * sqrt(fma(q, q, 1.0));
 }
+inline Cx32 mul32(Cx32 a, Cx32 b) { return Cx32{a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r}; }
 inline float modulusf(float re, float im) {
-  const float x = fabsf(re), y = fabsf(im), hi = x > y ? x : y, lo = x > y ? y : x;
-  if (hi == 0.0f) return 0.0f;
-  const float q = lo / hi;
-  return hi * sqrtf(fmaf(q, q, 1.0f));
-}
-// numpy's sum of n doubles (pairwise_sum in loops_utils.h)
-double pairwise(const double *a, long long n) {
-  if (n < 8) {
-    double res = 0.0;
-    for (long long i = 0; i < n; i++) res += a[i];
-    return res;
-  }
-  if (n <= 128) {
-    double r[8];
-    for (int j = 0; j < 8; j++) r[j] = a[j];
-    long long i = 8;
-    for (; i < n - (n % 8); i += 8)
-      for (int j = 0; j < 8; j++) r[j] += a[i + j];
-    double res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-    for (; i < n; i++) res += a[i];
-    return res;
-  }
-  long long n2 = n / 2;
-  n2 -= n2 % 8;
-  return pairwise(a, n2) + pairwise(a + n2, n - n2);
+  return sqrtf(re * re + im * im);
 }
 
 }  // namespace
@@ -136,12 +111,16 @@ long long Groups(
   }
   if (kept.empty()) return 0;
   const long long nk = (long long)kept.size();
-  std::vector<Cx> frame((size_t)(nk * K));          // each kept group's frame
-  std::vector<Cx> unit((size_t)(kept_members * K)); // each member over sqrt(its variance)
-  std::vector<Cx> prod((size_t)(kept_members * K)); // w conj(frame) member
+  const long long n_ex = (2 * R + 1) * K;
+  std::vector<float> w_f((size_t)K);
+  std::vector<Cx32> ex_f((size_t)n_ex);
+  for (long long k = 0; k < K; k++) w_f[k] = (float)w[k];
+  for (long long i = 0; i < n_ex; i++) ex_f[i] = Cx32{(float)ex[i].r, (float)ex[i].i};
+  std::vector<Cx32> frame((size_t)(nk * K));
+  std::vector<Cx32> unit((size_t)(kept_members * K));
+  std::vector<Cx32> prod((size_t)(kept_members * K));
   std::vector<int64_t> lag((size_t)kept_members), fine((size_t)kept_members);
-  std::vector<Cx> ua((size_t)K), ub((size_t)K);
-  std::vector<double> power((size_t)K);
+  std::vector<Cx32> ua((size_t)K), ub((size_t)K);
   // the coarse shifts a lane each (src/tier0_mwu.cc): transposed, padded to 16
   const long long nshp = (nsh + 15) / 16 * 16;
   std::vector<float> sr((size_t)(K * nshp), 0.0f), si((size_t)(K * nshp), 0.0f);
@@ -154,66 +133,73 @@ long long Groups(
   long long row = 0;
   for (long long q = 0; q < nk; q++) {
     const long long g = kept[q];
-    // 2. the frame: the two clusters' unit vectors added in phase, normalised
+    // 2. the frame: the two clusters' unit vectors added in phase, normalised in float32
     const Cx *a = cz + ca[g] * K, *b = cz + cb[g] * K;
-    const double sa = inv_sqrt_vc[ca[g]], sb = inv_sqrt_vc[cb[g]];
+    const float sa = (float)inv_sqrt_vc[ca[g]], sb = (float)inv_sqrt_vc[cb[g]];
     const int64_t d = cdl[g] < -R ? -R : (cdl[g] > R ? R : cdl[g]);
-    const Cx *turn = ex + (d + R) * K;
-    Cx ip{0.0, 0.0};
+    const Cx32 *turn = ex_f.data() + (d + R) * K;
+    float ipr = 0.0f, ipi = 0.0f;
     for (long long k = 0; k < K; k++) {
-      ua[k] = mul(a[k], real(sa));
-      ub[k] = mul(mul(b[k], real(sb)), turn[k]);
-      const Cx t = mul(mul(real(w[k]), Cx{ua[k].r, -ua[k].i}), ub[k]);
-      ip.r += t.r;
-      ip.i += t.i;
+      const Cx32 uak{(float)a[k].r * sa, (float)a[k].i * sa};
+      const Cx32 ubk = mul32(Cx32{(float)b[k].r * sb, (float)b[k].i * sb}, turn[k]);
+      ua[k] = uak;
+      ub[k] = ubk;
+      const float wr = w_f[k];
+      ipr += wr * (uak.r * ubk.r + uak.i * ubk.i);
+      ipi += wr * (uak.r * ubk.i - uak.i * ubk.r);
     }
-    const double size = modulus(ip);
-    const Cx phase = size > 1e-12 ? over(Cx{ip.r, -ip.i}, size > 1e-12 ? size : 1e-12)
-                                  : Cx{1.0, 0.0};
-    Cx *f = frame.data() + q * K;
+    const float size = modulusf(ipr, ipi);
+    const Cx32 phase = size > 1e-12f ? Cx32{ipr / size, -ipi / size} : Cx32{1.0f, 0.0f};
+    Cx32 *f = frame.data() + q * K;
+    float sum = 0.0f;
     for (long long k = 0; k < K; k++) {
-      const Cx t = mul(phase, ub[k]);
-      f[k] = Cx{ua[k].r + t.r, ua[k].i + t.i};
-      power[k] = (f[k].r * f[k].r + f[k].i * f[k].i) * w[k];
+      const Cx32 t = mul32(phase, ub[k]);
+      const float fr = ua[k].r + t.r, fi = ua[k].i + t.i;
+      f[k] = Cx32{fr, fi};
+      sum += (fr * fr + fi * fi) * w_f[k];
     }
-    const double sum = 0.0 + pairwise(power.data(), K);
-    const double norm = sqrt(sum > 1e-30 ? sum : 1e-30);
-    for (long long k = 0; k < K; k++) f[k] = over(f[k], norm);
+    const float inv_norm = 1.0f / sqrtf(sum > 1e-30f ? sum : 1e-30f);
+    for (long long k = 0; k < K; k++) {
+      f[k].r *= inv_norm;
+      f[k].i *= inv_norm;
+    }
     // 3. each member against the frame, and the best coarse shift
     for (int32_t p = offsets[g]; p < offsets[g + 1]; p++, row++) {
       const int32_t t = members[p];
       const Cx *ct = Cz + (long long)t * K;
-      Cx *un = unit.data() + row * K, *pr = prod.data() + row * K;
+      const float invt = (float)inv_sqrt_v[t];
+      Cx32 *un = unit.data() + row * K, *pr = prod.data() + row * K;
       for (long long k = 0; k < K; k++) {
-        un[k] = mul(ct[k], real(inv_sqrt_v[t]));
-        pr[k] = mul(mul(real(w[k]), Cx{f[k].r, -f[k].i}), un[k]);
-      }
-      for (long long k = 0; k < K; k++) {
-        xr[k] = (float)pr[k].r;
-        xi[k] = (float)pr[k].i;
+        const Cx32 uk{(float)ct[k].r * invt, (float)ct[k].i * invt};
+        un[k] = uk;
+        const float wfr = w_f[k] * f[k].r, wfi = -w_f[k] * f[k].i;
+        const float prr = wfr * uk.r - wfi * uk.i;
+        const float pri = wfr * uk.i + wfi * uk.r;
+        pr[k] = Cx32{prr, pri};
+        xr[k] = prr;
+        xi[k] = pri;
       }
       ap_tier0_coarse_sums(xr.data(), xi.data(), sr.data(), si.data(), K, nshp, re.data(),
                            im.data());
       float best = -1.0f;
       long long at = 0;
       for (long long s = 0; s < nsh; s++) {
-        const float mag = modulusf(re[s], im[s]);
-        if (mag > best) { best = mag; at = s; }
+        const float mag2 = re[s] * re[s] + im[s] * im[s];
+        if (mag2 > best) { best = mag2; at = s; }
       }
       lag[row] = shift_lags[at];
     }
   }
-  // the best lag within half_span of each coarse one
+  // the best lag within half_span of each coarse one (float32 SIMD)
   if (half_span > 0) {
-    ap_tier0_refine_lags((const double *)prod.data(), exp_all, lag.data(), kept_members, K, R,
-                         half_span, fine.data(), nullptr);
+    ap_tier0_refine_lags_f32((const float *)prod.data(), (const float *)ex_f.data(), lag.data(),
+                             kept_members, K, R, half_span, fine.data(), nullptr);
     lag.swap(fine);
   }
-  // 4. the screeners, every kept group's in one call: ordered by size, and within a size as
-  // kept, since a vector of the batched routine holds groups that follow one another
+  // 4. the screeners, every kept group's in one batched float32 MWU call, ordered by size
   long long largest = 0;
   for (const long long g : kept) largest = std::max<long long>(largest, offsets[g + 1] - offsets[g]);
-  std::vector<long long> first((size_t)nk);            // a kept group's first row
+  std::vector<long long> first((size_t)nk);
   for (long long q = 0, at = 0; q < nk; q++) {
     first[q] = at;
     at += offsets[kept[q] + 1] - offsets[kept[q]];
@@ -223,33 +209,38 @@ long long Groups(
   std::stable_sort(order.begin(), order.end(), [&](long long x, long long y) {
     return offsets[kept[x] + 1] - offsets[kept[x]] < offsets[kept[y] + 1] - offsets[kept[y]];
   });
-  std::vector<Cx> turned((size_t)(nk * largest * K)), refs((size_t)(nk * K)), made((size_t)(nk * K));
-  std::vector<double> overlap((size_t)(nk * largest)), vm((size_t)largest);
+  std::vector<Cx32> turned((size_t)(nk * largest * K)), refs((size_t)(nk * K)), made((size_t)(nk * K));
+  std::vector<float> overlap((size_t)(nk * largest));
   std::vector<int64_t> sizes((size_t)nk);
   for (long long x = 0; x < nk; x++) {
     const long long q = order[x], m = offsets[kept[q] + 1] - offsets[kept[q]];
     sizes[x] = m;
-    memcpy(refs.data() + x * K, frame.data() + q * K, (size_t)K * sizeof(Cx));
+    memcpy(refs.data() + x * K, frame.data() + q * K, (size_t)K * sizeof(Cx32));
     for (long long j = 0; j < m; j++) {
-      const Cx *un = unit.data() + (first[q] + j) * K;
-      const Cx *turn = ex + (lag[first[q] + j] + R) * K;
-      Cx *out = turned.data() + (x * largest + j) * K;
-      for (long long k = 0; k < K; k++) out[k] = mul(un[k], turn[k]);
+      const Cx32 *un = unit.data() + (first[q] + j) * K;
+      const Cx32 *turn = ex_f.data() + (lag[first[q] + j] + R) * K;
+      Cx32 *out = turned.data() + (x * largest + j) * K;
+      for (long long k = 0; k < K; k++) out[k] = mul32(un[k], turn[k]);
     }
   }
-  if (ap_tier0_mwu((const double *)turned.data(), sizes.data(), (const double *)refs.data(), w,
-                   nk, largest, K, steps, (double *)made.data(), overlap.data()) != 0)
+  // Run MWU refinement unless every group's mean candidate already clears 0.995 retention
+  const float skip_floor = 0.995f;
+  if (ap_tier0_mwu_f32((const float *)turned.data(), sizes.data(), (const float *)refs.data(),
+                       w_f.data(), nk, largest, K, steps, skip_floor, (float *)made.data(),
+                       overlap.data()) != 0)
     throw std::bad_alloc();
   long long count = 0;
   for (long long x = 0; x < nk; x++) {
     const long long q = order[x], g = kept[q], m = sizes[x];
     const int32_t *mem = members + offsets[g];
-    for (long long j = 0; j < m; j++) vm[j] = v[mem[j]];
-    const double mean = (0.0 + pairwise(vm.data(), m)) / (double)m;
+    double vsum = 0.0;
+    for (long long j = 0; j < m; j++) vsum += v[mem[j]];
+    const double mean = vsum / (double)m;
     double least = HUGE_VAL;
     int64_t far = 0;
     for (long long j = 0; j < m; j++) {
-      const double keep = sqrt(mean / vm[j]) * overlap[x * largest + j];
+      const double ratio = v[mem[j]] > 0.0 ? (mean / v[mem[j]]) : 0.0;
+      const double keep = sqrt(ratio) * (double)overlap[x * largest + j];
       const double al = keep < 1.0 ? keep : 1.0;
       alpha[offsets[g] + j] = al;
       least = al < least ? al : least;
@@ -262,9 +253,9 @@ long long Groups(
     v_bar[g] = mean;
     reach[g] = far;
     const double scale = sqrt(mean);
-    const Cx *c = made.data() + x * K;
+    const Cx32 *c = made.data() + x * K;
     Cx *out = (Cx *)screener + g * K;
-    for (long long k = 0; k < K; k++) out[k] = mul(real(scale), c[k]);
+    for (long long k = 0; k < K; k++) out[k] = Cx{scale * (double)c[k].r, scale * (double)c[k].i};
   }
   return count;
 }
