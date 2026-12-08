@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #if AP_HAVE_AVX1
@@ -626,8 +627,8 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
         const float r1 = hn::ReduceSum(df, vr1), i1 = hn::ReduceSum(df, vi1);
         const float m0 = r0 * r0 + i0 * i0, m1 = r1 * r1 + i1 * i1;
-        if (m0 > max2 || isnan(m0)) max2 = m0;
-        if (m1 > max2 || isnan(m1)) max2 = m1;
+        if (m0 > max2 || std::isnan(m0)) max2 = m0;
+        if (m1 > max2 || std::isnan(m1)) max2 = m1;
       }
       if (l < n_lags) {
         const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
@@ -640,7 +641,7 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         }
         const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
         const float m0 = r0 * r0 + i0 * i0;
-        if (m0 > max2 || isnan(m0)) max2 = m0;
+        if (m0 > max2 || std::isnan(m0)) max2 = m0;
       }
       out_max2[t] = (double)max2;
     }
@@ -909,7 +910,7 @@ static int RetentionF32(const float *bvecs, const float *wc, const float *exp_al
         const float re = ((rbuf[0] + rbuf[1]) + (rbuf[2] + rbuf[3])) + ((rbuf[4] + rbuf[5]) + (rbuf[6] + rbuf[7]));
         const float im = ((ibuf[0] + ibuf[1]) + (ibuf[2] + ibuf[3])) + ((ibuf[4] + ibuf[5]) + (ibuf[6] + ibuf[7]));
         const float m2 = re * re + im * im;
-        if (m2 > max2 || isnan(m2)) max2 = m2;
+        if (m2 > max2 || std::isnan(m2)) max2 = m2;
       }
       out_max2[t] = (double)max2;
     }

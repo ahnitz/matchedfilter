@@ -1038,8 +1038,9 @@ def _run_hmf_slice(plan, n, binsize, threshold, nd=4, t0=0, nt=32, start=0, end=
 
 
 @pytest.mark.parametrize("q15", [False, True])
-def test_cross_profile_shared_tier_accuracy_and_nbytes(q15):
+def test_cross_profile_shared_tier_accuracy_and_nbytes(monkeypatch, q15):
     """Cross-profile shared ``_core.HMF`` reuses owner's coarse tier store with minimal memory."""
+    monkeypatch.setenv("MF_GATE16", "0")
     n, nt, nd, binsize = 2048, 32, 4, 256
     ref_own, bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=711)
     tilt = np.linspace(1.0, 2.8, n, dtype=np.float64)
@@ -1363,8 +1364,9 @@ def test_tls_workspace_multithread_run_series(monkeypatch):
         np.testing.assert_allclose(got_snr, want_snr, rtol=2e-3, atol=2e-3)
 
 
-def test_skip_tier0_on_set_template_batch_restores_cleanly():
+def test_skip_tier0_on_set_template_batch_restores_cleanly(monkeypatch):
     """``set_template_batch(..., skip_tier0=True)`` skips initial Tier-0 load and restores on demand."""
+    monkeypatch.setenv("MF_GATE16", "0")
     n, nt, nd, binsize = 2048, 32, 2, 256
     power, bank = _make_chirp_bank(n, nt, 256, "aligo_o4_inspiral", seed=751)
     rng = np.random.default_rng(752)
@@ -1409,6 +1411,7 @@ def test_skip_tier0_on_set_template_batch_restores_cleanly():
 
 def test_hierarchical_filter_skip_tier0_and_search_cache_guard(monkeypatch):
     """``HierarchicalFilter`` wires ``skip_tier0`` and ``HierarchicalSearch`` preserves root caches."""
+    monkeypatch.setenv("MF_GATE16", "0")
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     monkeypatch.setenv("MF_DIRECT_REFINE", "0")
     n, nt, binsize = 2048, 32, 256
@@ -1467,8 +1470,9 @@ def test_hierarchical_filter_skip_tier0_and_search_cache_guard(monkeypatch):
         assert all(b == first for i, b in kept if start < i < nblocks)
 
 
-def test_hmf_dif_lazy_template_storage_and_hermitian_roundtrip():
+def test_hmf_dif_lazy_template_storage_and_hermitian_roundtrip(monkeypatch):
     """DIF plans avoid allocating both p->full and tmpls_half, support toggles, sharing, and restore."""
+    monkeypatch.setenv("MF_GATE16", "0")
     n, nt, nd, binsize = 512, 16, 2, 128
     half = n // 2
     rng = np.random.default_rng(901)
@@ -1662,7 +1666,6 @@ def test_pair_scores_liveness_across_targets_and_sizes(target, mc, length):
         U = np.ascontiguousarray(base_u / norms[:, None], dtype=np.complex64)
         Ur = np.ascontiguousarray(U.real, dtype=np.float32)
         Ui = np.ascontiguousarray(U.imag, dtype=np.float32)
-        nsh = 5
         k = np.arange(length, dtype=np.float64)
         lags = np.array([-4, -2, 0, 2, 4], dtype=np.float64)
         S = np.exp((-2j * np.pi / 1024) * (lags[:, None] * k[None, :])).astype(np.complex64)
@@ -1905,7 +1908,7 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
     hf_a7.set_templates(bank_a7)
     hf_a7._execution_plan()
     assert hf_a7._tier0_donors, "expected at least one cached Tier-0 donor entry"
-    for (b0_d, k0_d), entry in hf_a7._tier0_donors.items():
+    for entry in hf_a7._tier0_donors.values():
         d_prof, _, d_cl, d_whole, d_min_ratio = entry
         assert d_prof is None
         assert float(d_min_ratio) <= float(d_cl.ratio) + 1e-12
