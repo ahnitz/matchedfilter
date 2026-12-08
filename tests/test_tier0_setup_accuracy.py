@@ -1364,3 +1364,309 @@ def test_hierarchical_filter_skip_tier0_and_search_cache_guard(monkeypatch):
         assert all(b == first for i, b in kept if start < i < nblocks)
 
 
+def test_hmf_dif_lazy_template_storage_and_hermitian_roundtrip():
+    """DIF plans avoid allocating both p->full and tmpls_half, support toggles, sharing, and restore."""
+    n, nt, nd, binsize = 512, 16, 2, 128
+    half = n // 2
+    rng = np.random.default_rng(901)
+    k = np.arange(n, dtype=np.float64)
+
+    # Real time-domain chirps (Hermitian spectra) for round-trip parity checks.
+    real_tmpls = np.zeros((nt, n), dtype=np.float32)
+    for t in range(nt):
+        real_tmpls[t, :96] = rng.standard_normal(96).astype(np.float32)
+    # Packed half-spectrum convention: bin 0 real = DC, imag = Nyquist; k=1..n/2-1 positive bins.
+    specs_cplx = np.ascontiguousarray(np.fft.fft(real_tmpls, axis=1)[:, :half], dtype=np.complex64)
+    nyq = np.sum(real_tmpls * ((-1.0) ** np.arange(n)[None, :]), axis=1)
+    specs_herm = specs_cplx.copy()
+    specs_herm[:, 0] = specs_cplx[:, 0].real + 1j * nyq
+
+    power = np.ones(half, dtype=np.float32)
+    p_non = _core.HMF(n, nd, nt, [64, 128], 8, half)
+    base_bytes = p_non.nbytes
+    p_non.set_reference(power)
+    p_non.set_template_batch(0, specs_cplx, True)
+    bytes_loaded_non = p_non.nbytes
+    # Non-Hermitian DIF holds p->full without allocating duplicate tmpls_half; toggling adds tmpls_half.
+    p_non.set_hermitian(True)
+    bytes_toggled = p_non.nbytes
+    assert bytes_toggled - bytes_loaded_non >= nt * 2 * half * 4
+
+    # Plan put into Hermitian mode before loading templates drops p->full template storage cleanly.
+    p_herm = _core.HMF(n, nd, nt, [64, 128], 8, half)
+    p_herm.set_hermitian(True)
+    p_herm.set_reference(power)
+    p_herm.set_template_batch(0, specs_herm, False)
+    assert p_herm.nbytes < bytes_toggled
+
+    # Compare Hermitian run_series_sparse, then toggle 1 -> 0 and compare complex.
+    sig = rng.standard_normal(n * 2).astype(np.float32) * 0.05
+    sig[200:296] += 8.0 * real_tmpls[5, :96]
+    starts = np.array([0], dtype=np.uint64)
+    wstart = np.array([64], dtype=np.uint64)
+    wend = np.array([n - 64], dtype=np.uint64)
+    p_herm.set_real_series(True, 1)
+    p_herm.set_thresholds([0.5, 0.5])
+    rs_herm = p_herm.run_series_sparse(sig, starts, wstart, wend, 0, nt, binsize, 3.0, None)
+    assert int(rs_herm[-1]) > 0
+
+    # Shared child inherits owner's tmpls_half before/after set_hermitian(True) without crashing or leaking.
+    child_shared = _core.HMF(n, nd, nt, [64, 128], 8, half, p_herm)
+    child_shared.set_hermitian(True)
+    assert child_shared.nbytes < p_herm.nbytes
+    child_shared.set_reference(power)
+    child_shared.set_template_batch(0, specs_herm, False)
+    child_shared.set_real_series(True, 1)
+    child_shared.set_thresholds([0.5, 0.5])
+    rs_child = child_shared.run_series_sparse(sig, starts, wstart, wend, 0, nt, binsize, 3.0, None)
+    assert int(rs_child[-1]) == int(rs_herm[-1])
+
+    # Toggle p_herm 1 -> 0, reload complex templates, drop Tier-0, and verify hmf_tier_restore from p->full.
+    p_herm.set_hermitian(False)
+    p_herm.set_real_series(False, 1)
+    p_herm.set_template_batch(0, specs_cplx, True)
+    assert "tier0" in p_herm.released()
+    p_herm.set_thresholds([0.5, 0.5])
+    off0 = np.arange(0, nt + 1, 2, dtype=np.int32)
+    mem0 = np.arange(nt, dtype=np.int32)
+    s0 = np.ascontiguousarray(specs_cplx[::2, :64], dtype=np.complex64)
+    assert p_herm.set_tier0_clusters(s0, off0, mem0, 0)
+    data_td = rng.standard_normal((nd, n)).astype(np.float32) * 0.05
+    data = np.ascontiguousarray(np.fft.fft(data_td, axis=1), dtype=np.complex64)
+    full_t7 = np.zeros(n, dtype=np.complex64)
+    full_t7[:half] = specs_cplx[7]
+    data[0] += (12.0 * full_t7.astype(np.complex128) * np.exp((-2j * np.pi * 140 / n) * k)).astype(np.complex64)
+    p_herm.set_data_batch(0, data)
+    got_sub = _run_hmf_slice(p_herm, n, binsize, 3.0, nd=nd, t0=3, nt=6)
+    p_ref = _core.HMF(n, nd, nt, [64, 128], 8, half)
+    p_ref.set_reference(power)
+    p_ref.set_template_batch(0, specs_cplx, False)
+    p_ref.set_thresholds([0.5, 0.5])
+    assert p_ref.set_tier0_clusters(s0, off0, mem0, 0)
+    p_ref.set_data_batch(0, data)
+    want_sub = _run_hmf_slice(p_ref, n, binsize, 3.0, nd=nd, t0=3, nt=6)
+    np.testing.assert_array_equal(got_sub[0], want_sub[0])
+    np.testing.assert_allclose(got_sub[1], want_sub[1], rtol=1e-6, atol=1e-6)
+
+    # Edge case 1: child sets hermitian=True BEFORE owner; child's tmpls_half stays populated.
+    owner_late = _core.HMF(n, nd, nt, [64, 128], 8, half)
+    child_early = _core.HMF(n, nd, nt, [64, 128], 8, half, owner_late)
+    child_early.set_hermitian(True)
+    owner_late.set_hermitian(True)
+    owner_late.set_reference(power)
+    owner_late.set_template_batch(0, specs_herm, False)
+    child_early.set_reference(power)
+    child_early.set_template_batch(0, specs_herm, False)
+    child_early.set_real_series(True, 1)
+    child_early.set_thresholds([0.5, 0.5])
+    rs_late = child_early.run_series_sparse(sig, starts, wstart, wend, 0, nt, binsize, 3.0, None)
+    assert int(rs_late[-1]) == int(rs_herm[-1])
+
+    # Edge case 2: unloaded owner switches hermitian=True while hermitian=0 child uses shared p->full.
+    owner_keep = _core.HMF(n, nd, nt, [64, 128], 8, half)
+    child_cplx = _core.HMF(n, nd, nt, [64, 128], 8, half, owner_keep)
+    child_cplx.set_reference(power)
+    child_cplx.set_template_batch(0, specs_cplx, False)
+    owner_keep.set_hermitian(True)
+    child_cplx.set_thresholds([0.5, 0.5])
+    child_cplx.set_data_batch(0, data)
+    got_child_cplx = _run_hmf_slice(child_cplx, n, binsize, 3.0, nd=nd, t0=3, nt=6)
+    np.testing.assert_array_equal(got_child_cplx[0], want_sub[0])
+    np.testing.assert_allclose(got_child_cplx[1], want_sub[1], rtol=1e-6, atol=1e-6)
+    assert base_bytes > 0
+
+
+def test_lazy_plan_does_not_pin_noise_arrays(monkeypatch):
+    """_LazyPlan FIFO bounding and release_draws() unpin cached noise_block_maxima arrays."""
+    from matchedfilter import _gatedraws as gd, gatechain as gatechain_mod
+
+    n = 2048
+    k = np.arange(n, dtype=np.float64)
+    base = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float64)
+    monkeypatch.setattr(gatechain_mod, "_CHOICE_CACHE", type(gatechain_mod._CHOICE_CACHE)())
+    monkeypatch.setattr(gd, "_NOISE_CACHE", type(gd._NOISE_CACHE)())
+    monkeypatch.setattr(gd, "_SIGNAL_CACHE", type(gd._SIGNAL_CACHE)())
+    monkeypatch.setattr(gd, "_SIGNAL_RECORDS", type(gd._SIGNAL_RECORDS)())
+    monkeypatch.setattr(gd, "_NOISE_RECORDS", type(gd._NOISE_RECORDS)())
+    monkeypatch.setattr(gd, "_SIMILAR", {})
+    gatechain_mod._PENDING_PLANS.clear()
+
+    noise_refs = []
+    orig_noise = gd.noise_block_maxima
+
+    def spy_noise(*args, **kwargs):
+        arr = orig_noise(*args, **kwargs)
+        noise_refs.append(weakref.ref(arr))
+        return arr
+
+    monkeypatch.setattr(gd, "noise_block_maxima", spy_noise)
+
+    cached_results = []
+    for i in range(gatechain_mod._PENDING_CHOICE_MAX + 6):
+        # Distinct tilt beyond similarity tolerance forces fresh choose_chain entries.
+        tilt = 1.0 + 0.8 * (i / 25.0) * (k / n) ** 2 + 0.35 * np.sin(0.5 * (i + 1) * k / n)
+        prof = (base * tilt).astype(np.float32)
+        best, ranked = gatechain_mod.choose_chain(prof, n, 6.0, 1e-3, max_tiers=2, window=(192, n - 192))
+        assert best is not None and ranked
+        cached_results.append((ranked[0]["chain"], tuple(ranked[0]["thresholds"])))
+
+    # Clear recent noise caches so only _PENDING_PLANS could still pin recent arrays; old ones are already dead.
+    gd._NOISE_CACHE.clear()
+    for key in [key for key in gd._SIMILAR if key[0] == "noise"]:
+        del gd._SIMILAR[key]
+    gc.collect()
+    alive_mid = sum(1 for r in noise_refs if r() is not None)
+    assert alive_mid <= gatechain_mod._PENDING_CHOICE_MAX + 1
+
+    gd.release_draws()
+    gc.collect()
+    alive_after = sum(1 for r in noise_refs if r() is not None)
+    assert alive_after == 0
+
+    # Materialized plans already stored in _CHOICE_CACHE retain exact thresholds and reach.
+    for entry in gatechain_mod._CHOICE_CACHE.values():
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] is not None:
+            for p in entry[1]:
+                assert len(p["thresholds"]) == len(p["chain"])
+                assert len(p["reach"]) == len(p["chain"]) + 1
+
+
+@pytest.mark.parametrize("target", mf.targets())
+@pytest.mark.parametrize("mc,length", [(1, 64), (2, 64), (15, 128), (16, 128), (17, 128), (33, 256), (65, 256)])
+def test_pair_scores_liveness_across_targets_and_sizes(target, mc, length):
+    """Per-(block, row) liveness pruning in ScoreBlocks matches exact complex dot products across ISAs."""
+    mf.set_target(target)
+    rng = np.random.default_rng(1200 + mc * 31 + length)
+    base_u = (rng.standard_normal((mc, length)) + 1j * rng.standard_normal((mc, length))).astype(np.complex64)
+    # Force mix of strongly coherent pairs (every ~5th), incompatible variances, and orthogonal rows.
+    for i in range(mc):
+        if i % 5 == 1 and i > 0:
+            base_u[i] = (base_u[i - 1] + 0.05 * base_u[i]).astype(np.complex64)
+    norms = np.sqrt(np.sum(base_u.real ** 2 + base_u.imag ** 2, axis=1))
+    U = np.ascontiguousarray(base_u / norms[:, None], dtype=np.complex64)
+    Ur = np.ascontiguousarray(U.real, dtype=np.float32)
+    Ui = np.ascontiguousarray(U.imag, dtype=np.float32)
+    nsh = 5
+    k = np.arange(length, dtype=np.float64)
+    lags = np.array([-4, -2, 0, 2, 4], dtype=np.float64)
+    S = np.exp((-2j * np.pi / 1024) * (lags[:, None] * k[None, :])).astype(np.complex64)
+    Sr = np.ascontiguousarray(S.real, dtype=np.float32)
+    Si = np.ascontiguousarray(S.imag, dtype=np.float32)
+    v = rng.uniform(0.88, 1.02, size=mc).astype(np.float64)
+    if mc >= 6:
+        v[5] = v[0] * 0.70  # triggers variance ratio rejection (< 0.85)
+
+    for floor in (0.72, 0.0):
+        out_r2 = np.empty((mc, mc), dtype=np.float32)
+        out_s = np.empty((mc, mc), dtype=np.int32)
+        _core.tier0_pair_scores(Ur, Ui, Sr, Si, v, float(floor), out_r2, out_s)
+
+        # Brute-force float32 shift dot products for exact reference.
+        B = U[:, None, :] * S[None, :, :]  # (mc, nsh, length)
+        for a in range(mc):
+            for b in range(a + 1, mc):
+                vmin, vmax = min(v[a], v[b]), max(v[a], v[b])
+                if vmin < 0.85 * vmax:
+                    assert out_r2[a, b] == 0.0 and out_s[a, b] == 0
+                    continue
+                dots = np.sum(np.conj(U[a])[None, :] * B[b], axis=1, dtype=np.complex128)
+                mag2 = np.abs(dots) ** 2
+                best_s = int(np.argmax(mag2))
+                best_v = float(mag2[best_s])
+                if best_v >= floor:
+                    np.testing.assert_allclose(out_r2[a, b], best_v, rtol=5e-5, atol=5e-5)
+                    assert int(out_s[a, b]) == best_s
+                else:
+                    assert out_r2[a, b] < max(floor, 1e-4)
+
+
+@pytest.mark.parametrize("target", mf.targets())
+@pytest.mark.parametrize("length", [15, 16, 31, 64, 128])
+@pytest.mark.parametrize("lag_pad", [0, 1])
+def test_tier0_retention_simd_parity_across_targets(target, length, lag_pad):
+    """_core.tier0_retention matches vectorized complex64 matrix multiply across targets and edge lengths."""
+    mf.set_target(target)
+    rng = np.random.default_rng(3100 + length * 7 + lag_pad)
+    nt, R = 29, 8
+    offsets = np.array([0, 1, 4, 5, 11, 12, 20, 29], dtype=np.int32)
+    nc = offsets.size - 1
+    members = rng.permutation(nt).astype(np.int32)
+    bvecs = (rng.standard_normal((nc, length)) + 1j * rng.standard_normal((nc, length))).astype(np.complex64)
+    wc = (rng.standard_normal((nt, length)) + 1j * rng.standard_normal((nt, length))).astype(np.complex64)
+    k = np.arange(length, dtype=np.float64)
+    exp_all64 = np.ascontiguousarray(
+        np.exp((-2j * np.pi / 512) * (np.arange(-R, R + 1)[:, None] * k[None, :])),
+        dtype=np.complex64,
+    )
+    reach = min(R, lag_pad * R)
+    got = np.full(nt, -1.0, dtype=np.float64)
+    _core.tier0_retention(bvecs, wc, exp_all64, offsets, members, R, reach, got)
+
+    cid = np.repeat(np.arange(nc), np.diff(offsets))
+    sizes = np.diff(offsets)[cid]
+    taus = exp_all64[R - reach:R + reach + 1]
+    for pos in range(nt):
+        t = int(members[pos])
+        if sizes[pos] <= 1:
+            assert got[t] == 0.0
+        else:
+            z = (bvecs[int(cid[pos])].conj() * wc[t]) @ taus.T
+            want = float(np.max(z.real * z.real + z.imag * z.imag))
+            np.testing.assert_allclose(got[t], want, rtol=2e-5, atol=1e-5)
+
+    # Invalid offsets / out-of-range member / reach > R must raise ValueError cleanly.
+    with pytest.raises(ValueError):
+        _core.tier0_retention(bvecs, wc, exp_all64, offsets, members, R, R + 1, got)
+    bad_off = offsets.copy()
+    bad_off[2] = 0
+    with pytest.raises(ValueError):
+        _core.tier0_retention(bvecs, wc, exp_all64, bad_off, members, R, reach, got)
+
+
+@pytest.mark.parametrize("half_span", [0, 1, 3])
+def test_tier0_pair_level_tiled_matches_reference(half_span):
+    """_core.tier0_pair_level across >64-pair tiles matches exact complex128 NumPy reference."""
+    from test_tier0_pass import _pair_reference
+
+    rng = np.random.default_rng(4200 + half_span)
+    nt, K, R = 320, 128, 8
+    k = np.arange(K, dtype=np.float64)
+    W = rng.uniform(0.5, 2.0, K)
+    exp_all = np.exp((-2j * np.pi / 1024) * (np.arange(-R, R + 1)[:, None] * k[None, :]))
+    C = np.empty((nt, K), np.complex128)
+    for t in range(nt // 2):
+        base = np.exp(1j * (rng.uniform(0, 2 * np.pi) + 25.0 * ((t + 1) / (nt // 2)) * (k / K) ** 2))
+        C[2 * t] = base + 0.08 * (rng.standard_normal(K) + 1j * rng.standard_normal(K))
+        dl = int(rng.integers(-4, 5))
+        noise = (0.06 if t % 5 != 0 else 0.75) * (rng.standard_normal(K) + 1j * rng.standard_normal(K))
+        C[2 * t + 1] = (base + noise) * exp_all[R + dl]
+    v = np.sum((C.real ** 2 + C.imag ** 2) * W, axis=1)
+    inv_sqrt_v = 1.0 / np.sqrt(v)
+    pa = np.arange(0, nt, 2, dtype=np.int32)
+    pb = np.arange(1, nt, 2, dtype=np.int32)
+    assert pa.size == 160
+    pdl = rng.integers(-6, 7, pa.size).astype(np.int64)
+
+    want = _pair_reference(C, inv_sqrt_v, v, W, exp_all, half_span + 1, 0.85, nt, pa, pb, pdl)
+    assert want is not None
+    vecs_w, v_w, dl_w, off_w, mem_w, alpha_w = want
+
+    vecs = np.empty((nt, K), np.complex128)
+    v_out = np.empty(nt)
+    dl_out = np.empty(nt, np.int64)
+    off = np.empty(nt + 1, np.int32)
+    mem = np.empty(nt, np.int32)
+    alphas = np.empty(nt)
+    nc, reach = _core.tier0_pair_level(
+        C, inv_sqrt_v, v, W, exp_all, half_span, 0.85, nt, pa, pb, pdl,
+        vecs, v_out, dl_out, off, mem, alphas,
+    )
+    assert nc == len(v_w) and reach == max(dl_w)
+    assert off[:nc + 1].tolist() == off_w and mem.tolist() == mem_w
+    assert dl_out[:nc].tolist() == dl_w
+    np.testing.assert_allclose(vecs[:nc], vecs_w, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(v_out[:nc], v_w, rtol=1e-12)
+    np.testing.assert_allclose(alphas, alpha_w, rtol=0, atol=1e-11)
+
+
+

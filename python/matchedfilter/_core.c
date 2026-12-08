@@ -5644,6 +5644,56 @@ static PyObject *M_tier0_units(PyObject *self,PyObject *args){
   return PyLong_FromLongLong(count);
 }
 
+int ap_tier0_retention_f32(const float *bvecs, const float *wc, const float *exp_all,
+                           const int32_t *offsets, const int32_t *members, long long nc,
+                           long long len, long long R, long long reach,
+                           double *out_max2);                           /* src/tier0.cc */
+/* tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, out_max2): measure peak
+   squared inner product over lags [-reach, reach] for every multi-member cluster template. */
+static PyObject *M_tier0_retention(PyObject *self,PyObject *args){
+  (void)self;
+  enum { iBV,iWC,iEX,iOF,iME, oM2, NUSED };
+  static const char *const fmt[NUSED]={"Zf","Zf","Zf","i","i","d"};
+  static const int ndim[NUSED]={2,2,2,1,1,1};
+  PyObject *o[NUSED];
+  Py_buffer b[NUSED];
+  long long R=0, reach=0;
+  if(!PyArg_ParseTuple(args,"OOOOOLLO",&o[iBV],&o[iWC],&o[iEX],&o[iOF],&o[iME],&R,&reach,&o[oM2]))
+    return NULL;
+  if(!tier0_buffers(o,b,NUSED,fmt,ndim,oM2)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer dtypes or dimensions");
+    return NULL;
+  }
+  const Py_ssize_t nc=b[iBV].shape[0], len=b[iBV].shape[1];
+  const Py_ssize_t nt=b[iWC].shape[0], nlag=b[iEX].shape[0];
+  int ok = len>=1 && nc>=0 && nt>=0 && R>=0 && reach>=0 && reach<=R && nlag==2*R+1
+       && b[iWC].shape[1]==len && b[iEX].shape[1]==len
+       && b[iOF].shape[0]==nc+1 && b[iME].shape[0]==nt && b[oM2].shape[0]==nt;
+  if(ok){
+    const int32_t *off=(const int32_t*)b[iOF].buf;
+    const int32_t *mem=(const int32_t*)b[iME].buf;
+    ok = off[0]==0;
+    for(Py_ssize_t c=0;c<nc && ok;c++) ok = off[c]<=off[c+1];
+    if(ok) ok = off[nc]<=nt;
+    for(Py_ssize_t p=0;p<off[nc] && ok;p++) ok = mem[p]>=0 && mem[p]<nt;
+  }
+  int rc=0;
+  if(ok){
+    Py_BEGIN_ALLOW_THREADS
+    rc=ap_tier0_retention_f32((const float*)b[iBV].buf,(const float*)b[iWC].buf,
+        (const float*)b[iEX].buf,(const int32_t*)b[iOF].buf,(const int32_t*)b[iME].buf,
+        (long long)nc,(long long)len,R,reach,(double*)b[oM2].buf);
+    Py_END_ALLOW_THREADS
+  }
+  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  if(!ok){
+    PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer shapes or indices");
+    return NULL;
+  }
+  if(rc<0) return PyErr_NoMemory();
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
   {"map_stats",M_map_stats,METH_NOARGS,"map_stats() -> (count, bytes, idle count, idle bytes): the library's large blocks live, each a mapping of its own (alloc.h), and their bytes; and the freed ones kept for reuse (map_keep) and theirs"},
@@ -5659,6 +5709,7 @@ static PyMethodDef methods[]={
   {"tier0_band",M_tier0_band,METH_VARARGS,"tier0_band(H, p, scale, C, w, v, valid, inv, sqrt_w, wc) -> 0 or -1: a bank's templates over a band prepared for the shared screeners"},
   {"tier0_units",M_tier0_units,METH_VARARGS,"tier0_units(x, var, take, sqrt_w, k_lo, inv, u, order) -> count: rows' unit vectors and the marked rows by mean in-band frequency"},
   {"tier0_pair_level",M_tier0_pair_level,METH_VARARGS,"tier0_pair_level(...) -> (nc, reach): the first level of the shared-screener merging, the templates' coherent pairs made clusters of two"},
+  {"tier0_retention",M_tier0_retention,METH_VARARGS,"tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, out_max2): SIMD template-to-screener lag retention scores"},
   {"tier0_mwu",M_tier0_mwu,METH_VARARGS,"tier0_mwu(U, counts, ref, w, steps, c_out, ov_out, plain=0): each group's shared screener (mean or minimax) and its members' overlaps"},
   {"running_records",M_running_records,METH_VARARGS,"running_records(a, e0, dir, L, d0, pos, val) -> count or -1: the running maximum's records of a[e0], a[e0 + dir], ... (L values) as (distance i + d0, sqrt value), simulate's (src/records.cc)"},
   {"records_within",M_records_within,METH_VARARGS,"records_within(pos, val, off, reach, out, at=None): per row the value (and pos) of its last record within reach (gatechain's window maxima)"},

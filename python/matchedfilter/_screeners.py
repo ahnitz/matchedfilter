@@ -439,10 +439,18 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     )
     v_c = v_c_all[cid_m]
     reach = min(R, int(lag_pad) * R)
-    taus64 = exp_all64[R - reach:R + reach + 1]
-    z = (bvecs[cid_m].conj() * WC64[t_m]) @ taus64.T
-    max_mag2 = np.max(z.real * z.real + z.imag * z.imag, axis=1).astype(np.float64)
-    ov = np.sqrt(max_mag2) / np.sqrt(np.maximum(v_c, 1e-300))
+    max_mag2 = np.empty(out.size, dtype=np.float64)
+    _core.tier0_retention(
+        np.ascontiguousarray(bvecs, dtype=np.complex64),
+        np.ascontiguousarray(WC64, dtype=np.complex64),
+        np.ascontiguousarray(exp_all64, dtype=np.complex64),
+        np.ascontiguousarray(offsets, dtype=np.int32),
+        np.ascontiguousarray(members, dtype=np.int32),
+        int(R),
+        int(reach),
+        max_mag2,
+    )
+    ov = np.sqrt(max_mag2[t_m]) / np.sqrt(np.maximum(v_c, 1e-300))
     out[t_m] = np.minimum(1.0, np.sqrt(v_c / v[t_m]) * ov)
     return out
 

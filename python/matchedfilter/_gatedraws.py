@@ -48,10 +48,13 @@ def model_draws(fd):
 
 _NOISE_CACHE = OrderedDict()
 _CACHE_MAX = 12
+_RELEASE_HOOKS = []
 
 
 def release_draws():
     """Release transient Monte Carlo draw and record caches while keeping planned choices."""
+    for hook in list(_RELEASE_HOOKS):
+        hook()
     _signal_law._DRAWS.clear()
     _SIGNAL_CACHE.clear()
     _NOISE_CACHE.clear()

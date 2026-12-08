@@ -40,7 +40,7 @@ the draws it was made on; the split is part of the chain's plan.
 """
 import math
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import numpy as np
 
 from . import gatemodel as _gm
@@ -428,8 +428,8 @@ class _LazyPlan(dict):
         if pending is None:
             return
         self._pending = None
-        B, dB, th, hw, fd, noise, cols = pending
-        thresholds, halfwidth = _fit(B, dB, th, hw, fd)
+        B, dB, th, hw, fd, noise, cols, fit_fn = pending
+        thresholds, halfwidth = fit_fn(B, dB, th, hw, fd)
         super().__setitem__("thresholds", thresholds)
         super().__setitem__("reach", tuple(_reach(noise, cols, thresholds)))
         super().__setitem__("halfwidth", halfwidth)
@@ -649,7 +649,7 @@ def plan_chain(sig, noise, bands, chain, fd, cost, n, snr, prune=False, ntemplat
     if lazy_fit:
         return _LazyPlan(
             dict(chain=tuple(chain), offsets=offs, cost=c, q15=q15, search=search_info),
-            (B, dB, th, hw, fd, noise, cols),
+            (B, dB, th, hw, fd, noise, cols, _fit),
         )
     fit = _fit(B, dB, th, hw, fd)
     if fit is None:
@@ -926,7 +926,29 @@ def _flop_cost(chain, reach, n):
 
 
 _CHOICE_CACHE = OrderedDict()
-_PLAN_CACHE_MAX = 512
+_PLAN_CACHE_MAX = 4096
+_PENDING_CHOICE_MAX = 16
+_PENDING_PLANS = deque()
+
+
+def _track_pending_plans(plans):
+    """Bound live unmaterialized _LazyPlan draw references to recent choices."""
+    pending = [p for p in plans if isinstance(p, _LazyPlan) and p._pending is not None]
+    if pending:
+        _PENDING_PLANS.append(pending)
+    while len(_PENDING_PLANS) > _PENDING_CHOICE_MAX:
+        for p in _PENDING_PLANS.popleft():
+            p._materialize()
+
+
+def _release_pending_plans():
+    """Materialize any unmaterialized _LazyPlan entries so cached choices drop draw arrays."""
+    while _PENDING_PLANS:
+        for p in _PENDING_PLANS.popleft():
+            p._materialize()
+
+
+_gatedraws._RELEASE_HOOKS.append(_release_pending_plans)
 
 
 def _plan_cache_put(cache, key, value):
@@ -1148,6 +1170,7 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
     best = pick_stable(plans, lambda d: d["cost"],
                        lambda d: (len(d["chain"]), _flop_cost(d["chain"], d["search"]["reach"], n),
                                   d["chain"]))
+    _track_pending_plans(plans)
     if free_first:
         return best, plans, shared
     return best, plans

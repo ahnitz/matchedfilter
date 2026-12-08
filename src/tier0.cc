@@ -22,17 +22,99 @@
 #include <string.h>
 
 #include <algorithm>
+#include <vector>
 
 #if AP_HAVE_AVX1
 #include <immintrin.h>
 #include "backend.h"
 #endif
 
+#include "alloc.h"
+
+#ifndef AP_TIER0_PAIR_SCRATCH_DEFINED
+#define AP_TIER0_PAIR_SCRATCH_DEFINED
+namespace ap_tier0 {
+struct PairScratch {
+  float *utr = nullptr, *uti = nullptr, *tr = nullptr, *ti = nullptr;
+  float *ar = nullptr, *ai = nullptr, *best = nullptr, *ta = nullptr, *tb = nullptr;
+  int32_t *bidx = nullptr, *perm = nullptr;
+  double *col_e = nullptr;
+  long long cap_u = 0, cap_a = 0, cap_b = 0, cap_ta = 0, cap_tb = 0, cap_len = 0;
+
+  ~PairScratch() {
+    ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti);
+    ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
+    ap_free(ta); ap_free(tb); ap_free(col_e); ap_free(perm);
+  }
+
+  template <typename T>
+  static bool ensure_one(T **ptr, long long *cap, long long need) {
+    if (need <= *cap && *ptr) return true;
+    T *next = (T *)ap_scratch64((size_t)need * sizeof(T));
+    if (!next) return false;
+    ap_free(*ptr);
+    *ptr = next;
+    *cap = need;
+    return true;
+  }
+
+  bool ensure(long long len, long long mcp, long long mca, long long Q) {
+    const long long nu = len * mcp;
+    const long long na = mca * len;
+    const long long nb = mca * mcp;
+    const long long nta = Q * mca + mca;
+    const long long ntb = Q * mcp + mcp;
+    if (nu > cap_u || !utr || !uti || !tr || !ti) {
+      float *u1 = (float *)ap_scratch64((size_t)nu * sizeof(float));
+      float *u2 = (float *)ap_scratch64((size_t)nu * sizeof(float));
+      float *t1 = (float *)ap_scratch64((size_t)nu * sizeof(float));
+      float *t2 = (float *)ap_scratch64((size_t)nu * sizeof(float));
+      if (!u1 || !u2 || !t1 || !t2) {
+        ap_free(u1); ap_free(u2); ap_free(t1); ap_free(t2);
+        return false;
+      }
+      ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti);
+      utr = u1; uti = u2; tr = t1; ti = t2;
+      cap_u = nu;
+    }
+    if (na > cap_a || !ar || !ai) {
+      float *a1 = (float *)ap_scratch64((size_t)na * sizeof(float));
+      float *a2 = (float *)ap_scratch64((size_t)na * sizeof(float));
+      if (!a1 || !a2) { ap_free(a1); ap_free(a2); return false; }
+      ap_free(ar); ap_free(ai);
+      ar = a1; ai = a2;
+      cap_a = na;
+    }
+    if (nb > cap_b || !best || !bidx) {
+      float *b1 = (float *)ap_scratch64((size_t)nb * sizeof(float));
+      int32_t *b2 = (int32_t *)ap_scratch64((size_t)nb * sizeof(int32_t));
+      if (!b1 || !b2) { ap_free(b1); ap_free(b2); return false; }
+      ap_free(best); ap_free(bidx);
+      best = b1; bidx = b2;
+      cap_b = nb;
+    }
+    if (nta > 0 && !ensure_one(&ta, &cap_ta, nta)) return false;
+    if (ntb > 0 && !ensure_one(&tb, &cap_tb, ntb)) return false;
+    if (len > cap_len || !col_e || !perm) {
+      double *c1 = (double *)ap_scratch64((size_t)len * sizeof(double));
+      int32_t *p1 = (int32_t *)ap_scratch64((size_t)len * sizeof(int32_t));
+      if (!c1 || !p1) { ap_free(c1); ap_free(p1); return false; }
+      ap_free(col_e); ap_free(perm);
+      col_e = c1; perm = p1;
+      cap_len = len;
+    }
+    return true;
+  }
+};
+
+static thread_local PairScratch tl_pair_scratch;
+}  // namespace ap_tier0
+#endif
+
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "tier0.cc"
 #include "hwy/foreach_target.h"  // must come before highway.h
 #include "hwy/highway.h"
-#include "alloc.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace ap_tier0 {
@@ -80,43 +162,150 @@ void ScoreBlocks(const float *u0, const float *w0, const float *tr, const float 
   constexpr long long A = 4;
   // re_j += ur_j br + ui_j bi, im_j += ui_j br - ur_j bi for rows a0 .. a0 + 3, per block
   V re[NB][A], im[NB][A];
-  for (int c = 0; c < NB; c++)
+  uint8_t row_mask[NB];
+  for (int c = 0; c < NB; c++) {
+    row_mask[c] = (uint8_t)((1u << A) - 1u);
     for (long long j = 0; j < A; j++) re[c][j] = im[c][j] = hn::Zero(df);
+  }
   const V lowest = hn::Set(df, floor);
   for (int q = 0; q < kStretches; q++) {
-    for (long long k = len * q / kStretches; k < len * (q + 1) / kStretches; k++) {
-      V br[NB], bi[NB];
-      for (int c = 0; c < NB; c++) {
-        br[c] = hn::Load(df, tr + k * mcp + b0 + c * N);
-        bi[c] = hn::Load(df, ti + k * mcp + b0 + c * N);
-      }
-      for (long long j = 0; j < A; j++) {
-        const V x = hn::Set(df, u0[j * len + k]), y = hn::Set(df, w0[j * len + k]);
+    const long long k_lo = len * q / kStretches;
+    const long long k_hi = len * (q + 1) / kStretches;
+    bool all_full = true;
+    for (int c = 0; c < NB; c++) all_full = all_full && (row_mask[c] == (uint8_t)((1u << A) - 1u));
+    if (all_full) {
+      for (long long k = k_lo; k < k_hi; k++) {
+        V br[NB], bi[NB];
         for (int c = 0; c < NB; c++) {
-          re[c][j] = hn::MulAdd(x, br[c], hn::MulAdd(y, bi[c], re[c][j]));
-          im[c][j] = hn::MulAdd(y, br[c], hn::NegMulAdd(x, bi[c], im[c][j]));
+          br[c] = hn::Load(df, tr + k * mcp + b0 + c * N);
+          bi[c] = hn::Load(df, ti + k * mcp + b0 + c * N);
+        }
+        for (long long j = 0; j < A; j++) {
+          const V x = hn::Set(df, u0[j * len + k]), y = hn::Set(df, w0[j * len + k]);
+          for (int c = 0; c < NB; c++) {
+            re[c][j] = hn::MulAdd(x, br[c], hn::MulAdd(y, bi[c], re[c][j]));
+            im[c][j] = hn::MulAdd(y, br[c], hn::NegMulAdd(x, bi[c], im[c][j]));
+          }
+        }
+      }
+    } else {
+      // Accumulate only live (c, j) rows; dead blocks and dead rows stay skipped in registers.
+      for (int c = 0; c < NB; c++) {
+        const uint8_t mask = row_mask[c];
+        if (!mask) continue;
+        int lj[A];
+        int nj = 0;
+        for (int j = 0; j < A; j++) {
+          if ((mask >> j) & 1u) lj[nj++] = j;
+        }
+        const float *trc = tr + b0 + c * N;
+        const float *tic = ti + b0 + c * N;
+        switch (nj) {
+          case 1: {
+            const int j0 = lj[0];
+            V r0 = re[c][j0], i0 = im[c][j0];
+            const float *ur0 = u0 + j0 * len, *wi0 = w0 + j0 * len;
+            for (long long k = k_lo; k < k_hi; k++) {
+              const V br = hn::Load(df, trc + k * mcp), bi = hn::Load(df, tic + k * mcp);
+              const V x0 = hn::Set(df, ur0[k]), y0 = hn::Set(df, wi0[k]);
+              r0 = hn::MulAdd(x0, br, hn::MulAdd(y0, bi, r0));
+              i0 = hn::MulAdd(y0, br, hn::NegMulAdd(x0, bi, i0));
+            }
+            re[c][j0] = r0; im[c][j0] = i0;
+            break;
+          }
+          case 2: {
+            const int j0 = lj[0], j1 = lj[1];
+            V r0 = re[c][j0], i0 = im[c][j0], r1 = re[c][j1], i1 = im[c][j1];
+            const float *ur0 = u0 + j0 * len, *wi0 = w0 + j0 * len;
+            const float *ur1 = u0 + j1 * len, *wi1 = w0 + j1 * len;
+            for (long long k = k_lo; k < k_hi; k++) {
+              const V br = hn::Load(df, trc + k * mcp), bi = hn::Load(df, tic + k * mcp);
+              const V x0 = hn::Set(df, ur0[k]), y0 = hn::Set(df, wi0[k]);
+              r0 = hn::MulAdd(x0, br, hn::MulAdd(y0, bi, r0));
+              i0 = hn::MulAdd(y0, br, hn::NegMulAdd(x0, bi, i0));
+              const V x1 = hn::Set(df, ur1[k]), y1 = hn::Set(df, wi1[k]);
+              r1 = hn::MulAdd(x1, br, hn::MulAdd(y1, bi, r1));
+              i1 = hn::MulAdd(y1, br, hn::NegMulAdd(x1, bi, i1));
+            }
+            re[c][j0] = r0; im[c][j0] = i0;
+            re[c][j1] = r1; im[c][j1] = i1;
+            break;
+          }
+          case 3: {
+            const int j0 = lj[0], j1 = lj[1], j2 = lj[2];
+            V r0 = re[c][j0], i0 = im[c][j0], r1 = re[c][j1], i1 = im[c][j1], r2 = re[c][j2],
+              i2 = im[c][j2];
+            const float *ur0 = u0 + j0 * len, *wi0 = w0 + j0 * len;
+            const float *ur1 = u0 + j1 * len, *wi1 = w0 + j1 * len;
+            const float *ur2 = u0 + j2 * len, *wi2 = w0 + j2 * len;
+            for (long long k = k_lo; k < k_hi; k++) {
+              const V br = hn::Load(df, trc + k * mcp), bi = hn::Load(df, tic + k * mcp);
+              const V x0 = hn::Set(df, ur0[k]), y0 = hn::Set(df, wi0[k]);
+              r0 = hn::MulAdd(x0, br, hn::MulAdd(y0, bi, r0));
+              i0 = hn::MulAdd(y0, br, hn::NegMulAdd(x0, bi, i0));
+              const V x1 = hn::Set(df, ur1[k]), y1 = hn::Set(df, wi1[k]);
+              r1 = hn::MulAdd(x1, br, hn::MulAdd(y1, bi, r1));
+              i1 = hn::MulAdd(y1, br, hn::NegMulAdd(x1, bi, i1));
+              const V x2 = hn::Set(df, ur2[k]), y2 = hn::Set(df, wi2[k]);
+              r2 = hn::MulAdd(x2, br, hn::MulAdd(y2, bi, r2));
+              i2 = hn::MulAdd(y2, br, hn::NegMulAdd(x2, bi, i2));
+            }
+            re[c][j0] = r0; im[c][j0] = i0;
+            re[c][j1] = r1; im[c][j1] = i1;
+            re[c][j2] = r2; im[c][j2] = i2;
+            break;
+          }
+          default: {
+            V r0 = re[c][0], i0 = im[c][0], r1 = re[c][1], i1 = im[c][1],
+              r2 = re[c][2], i2 = im[c][2], r3 = re[c][3], i3 = im[c][3];
+            for (long long k = k_lo; k < k_hi; k++) {
+              const V br = hn::Load(df, trc + k * mcp), bi = hn::Load(df, tic + k * mcp);
+              const V x0 = hn::Set(df, u0[k]), y0 = hn::Set(df, w0[k]);
+              r0 = hn::MulAdd(x0, br, hn::MulAdd(y0, bi, r0));
+              i0 = hn::MulAdd(y0, br, hn::NegMulAdd(x0, bi, i0));
+              const V x1 = hn::Set(df, u0[len + k]), y1 = hn::Set(df, w0[len + k]);
+              r1 = hn::MulAdd(x1, br, hn::MulAdd(y1, bi, r1));
+              i1 = hn::MulAdd(y1, br, hn::NegMulAdd(x1, bi, i1));
+              const V x2 = hn::Set(df, u0[2 * len + k]), y2 = hn::Set(df, w0[2 * len + k]);
+              r2 = hn::MulAdd(x2, br, hn::MulAdd(y2, bi, r2));
+              i2 = hn::MulAdd(y2, br, hn::NegMulAdd(x2, bi, i2));
+              const V x3 = hn::Set(df, u0[3 * len + k]), y3 = hn::Set(df, w0[3 * len + k]);
+              r3 = hn::MulAdd(x3, br, hn::MulAdd(y3, bi, r3));
+              i3 = hn::MulAdd(y3, br, hn::NegMulAdd(x3, bi, i3));
+            }
+            re[c][0] = r0; im[c][0] = i0; re[c][1] = r1; im[c][1] = i1;
+            re[c][2] = r2; im[c][2] = i2; re[c][3] = r3; im[c][3] = i3;
+            break;
+          }
         }
       }
     }
     if (q + 1 == kStretches) break;
-    // can any pair of the blocks still matter?
-    bool live = false;
-    for (int c = 0; c < NB && !live; c++) {
+    // Prune each (block c, row j) independently once its upper bound drops below need.
+    uint8_t any_live = 0;
+    for (int c = 0; c < NB; c++) {
+      if (!row_mask[c]) continue;
       const V tcol = hn::Load(df, tb + q * mcp + b0 + c * N);
       const V ecol = hn::Load(df, eb + b0 + c * N);
-      for (long long j = 0; j < A && !live; j++) {
+      for (long long j = 0; j < A; j++) {
+        if (!((row_mask[c] >> j) & 1u)) continue;
         const V p = hn::Sqrt(hn::MulAdd(re[c][j], re[c][j], hn::Mul(im[c][j], im[c][j])));
         const V most = hn::MulAdd(hn::Set(df, ta[q * mca + j]), tcol,
                                   hn::MulAdd(hn::Set(df, ea[j]), ecol, p));
         const V need = hn::Max(lowest, hn::Load(df, best + j * mcp + b0 + c * N));
-        live = !hn::AllTrue(df, hn::Lt(hn::Mul(most, most), need));
+        if (hn::AllTrue(df, hn::Lt(hn::Mul(most, most), need)))
+          row_mask[c] &= (uint8_t)~(1u << j);
       }
+      any_live |= row_mask[c];
     }
-    if (!live) return;
+    if (!any_live) return;
   }
   const auto vs = hn::Set(di, s);
-  for (int c = 0; c < NB; c++)
+  for (int c = 0; c < NB; c++) {
+    if (!row_mask[c]) continue;
     for (long long j = 0; j < A; j++) {
+      if (!((row_mask[c] >> j) & 1u)) continue;
       const V val = hn::MulAdd(re[c][j], re[c][j], hn::Mul(im[c][j], im[c][j]));
       float *bp = best + j * mcp + b0 + c * N;
       int32_t *ip = bidx + j * mcp + b0 + c * N;
@@ -125,6 +314,7 @@ void ScoreBlocks(const float *u0, const float *w0, const float *tr, const float 
       hn::Store(hn::IfThenElse(gt, val, old), df, bp);
       hn::Store(hn::IfThenElse(hn::RebindMask(di, gt), vs, hn::Load(di, ip)), di, ip);
     }
+  }
 }
 
 /* Scores of every pair a < b of the chunk into r2[a mc + b] and the winning shift's index
@@ -148,25 +338,18 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
   const long long mcp = (mc + N - 1) / N * N;
   const long long mca = (mc + A - 1) / A * A;
   // U transposed (len x mcp), one shift's B = U S_s transposed, and per pair the best score
-  // and shift; 64-byte aligned: a row of mcp floats is whole vectors on every target. a's
-  // rows are padded to a multiple of A with zeros (their scores are never read). The rows'
-  // tail moduli at the stops and error terms (ScoreBlocks), as rows (ta, ea) and as
-  // columns (tb, eb).
-  float *utr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *uti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *tr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *ti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *ar = ap_scratch64((size_t)(mca * len) * sizeof(float));
-  float *ai = ap_scratch64((size_t)(mca * len) * sizeof(float));
-  float *best = ap_scratch64((size_t)(mca * mcp) * sizeof(float));
-  int32_t *bidx = ap_scratch64((size_t)(mca * mcp) * sizeof(int32_t));
-  float *ta = ap_scratch64((size_t)(Q * mca + mca) * sizeof(float)), *ea = ta + Q * mca;
-  float *tb = ap_scratch64((size_t)(Q * mcp + mcp) * sizeof(float)), *eb = tb + Q * mcp;
-  double *col_e = ap_scratch64((size_t)len * sizeof(double));
-  int32_t *perm = ap_scratch64((size_t)len * sizeof(int32_t));
-  int rc = -1;
-  if (utr && uti && tr && ti && ar && ai && best && bidx && ta && tb && col_e && perm) {
-    rc = 0;
+  // and shift; 64-byte aligned via thread-local PairScratch to avoid per-chunk alloc/free.
+  if (!tl_pair_scratch.ensure(len, mcp, mca, Q)) return -1;
+  float *utr = tl_pair_scratch.utr, *uti = tl_pair_scratch.uti;
+  float *tr = tl_pair_scratch.tr, *ti = tl_pair_scratch.ti;
+  float *ar = tl_pair_scratch.ar, *ai = tl_pair_scratch.ai;
+  float *best = tl_pair_scratch.best;
+  int32_t *bidx = tl_pair_scratch.bidx;
+  float *ta = tl_pair_scratch.ta, *ea = ta + Q * mca;
+  float *tb = tl_pair_scratch.tb, *eb = tb + Q * mcp;
+  double *col_e = tl_pair_scratch.col_e;
+  int32_t *perm = tl_pair_scratch.perm;
+  if (true) {
     // Order frequency bins by descending chunk energy so Cauchy-Schwarz stops early in Stretch 0.
     memset(col_e, 0, (size_t)len * sizeof(double));
     for (long long b = 0; b < mc; b++) {
@@ -248,9 +431,7 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
       }
     }
   }
-  ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti); ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
-  ap_free(ta); ap_free(tb); ap_free(col_e); ap_free(perm);
-  return rc;
+  return 0;
 }
 
 /* Exact complex128 fine-lag refinement around each pair's coarse lag pdl[i] over
@@ -357,6 +538,103 @@ void RefineLagsF32(const float *prod_ab, const float *exp_all, const int64_t *pd
   }
 }
 
+/* Measure each multi-member template's peak |sum_k conj(bvecs[c, k]) * wc[t, k] * exp[l, k]|^2
+   across lags [R - reach, R + reach], keeping only (len) product scratch in L1/registers. */
+int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
+                 const int32_t *offsets, const int32_t *members, long long nc,
+                 long long len, long long R, long long reach, double *out_max2) try {
+  const hn::ScalableTag<float> df;
+  using VF = hn::Vec<decltype(df)>;
+  const long long W = (long long)hn::Lanes(df);
+  const long long len_p = ((len + W - 1) / W) * W;
+  const long long n_lags = 2 * reach + 1;
+  std::vector<float> er((size_t)(n_lags * len_p), 0.0f);
+  std::vector<float> ei((size_t)(n_lags * len_p), 0.0f);
+  for (long long l = 0; l < n_lags; l++) {
+    const float *ex = exp_all + (R - reach + l) * 2 * len;
+    float *erl = er.data() + l * len_p;
+    float *eil = ei.data() + l * len_p;
+    long long k = 0;
+    for (; k + W <= len; k += W) {
+      VF xr, xi;
+      hn::LoadInterleaved2(df, ex + 2 * k, xr, xi);
+      hn::StoreU(xr, df, erl + k);
+      hn::StoreU(xi, df, eil + k);
+    }
+    for (; k < len; k++) {
+      erl[k] = ex[2 * k];
+      eil[k] = ex[2 * k + 1];
+    }
+  }
+  std::vector<float> pr((size_t)len_p, 0.0f);
+  std::vector<float> pi((size_t)len_p, 0.0f);
+  for (long long c = 0; c < nc; c++) {
+    const int32_t p0 = offsets[c], p1 = offsets[c + 1];
+    if (p1 - p0 <= 1) {
+      for (int32_t p = p0; p < p1; p++) out_max2[members[p]] = 0.0;
+      continue;
+    }
+    const float *bc = bvecs + c * 2 * len;
+    for (int32_t p = p0; p < p1; p++) {
+      const int32_t t = members[p];
+      const float *wt = wc + (long long)t * 2 * len;
+      long long k = 0;
+      for (; k + W <= len; k += W) {
+        VF br, bi, wr, wi;
+        hn::LoadInterleaved2(df, bc + 2 * k, br, bi);
+        hn::LoadInterleaved2(df, wt + 2 * k, wr, wi);
+        hn::StoreU(hn::MulAdd(br, wr, hn::Mul(bi, wi)), df, pr.data() + k);
+        hn::StoreU(hn::NegMulAdd(bi, wr, hn::Mul(br, wi)), df, pi.data() + k);
+      }
+      for (; k < len; k++) {
+        const float br = bc[2 * k], bi = bc[2 * k + 1];
+        const float wr = wt[2 * k], wi = wt[2 * k + 1];
+        pr[(size_t)k] = br * wr + bi * wi;
+        pi[(size_t)k] = br * wi - bi * wr;
+      }
+      float max2 = 0.0f;
+      long long l = 0;
+      for (; l + 1 < n_lags; l += 2) {
+        const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
+        const float *er1 = er0 + len_p, *ei1 = ei0 + len_p;
+        VF vr0 = hn::Zero(df), vi0 = hn::Zero(df);
+        VF vr1 = hn::Zero(df), vi1 = hn::Zero(df);
+        for (long long k2 = 0; k2 < len_p; k2 += W) {
+          const VF xr = hn::LoadU(df, pr.data() + k2), xi = hn::LoadU(df, pi.data() + k2);
+          const VF b0r = hn::LoadU(df, er0 + k2), b0i = hn::LoadU(df, ei0 + k2);
+          const VF b1r = hn::LoadU(df, er1 + k2), b1i = hn::LoadU(df, ei1 + k2);
+          vr0 = hn::NegMulAdd(xi, b0i, hn::MulAdd(xr, b0r, vr0));
+          vi0 = hn::MulAdd(xi, b0r, hn::MulAdd(xr, b0i, vi0));
+          vr1 = hn::NegMulAdd(xi, b1i, hn::MulAdd(xr, b1r, vr1));
+          vi1 = hn::MulAdd(xi, b1r, hn::MulAdd(xr, b1i, vi1));
+        }
+        const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
+        const float r1 = hn::ReduceSum(df, vr1), i1 = hn::ReduceSum(df, vi1);
+        const float m0 = r0 * r0 + i0 * i0, m1 = r1 * r1 + i1 * i1;
+        if (m0 > max2) max2 = m0;
+        if (m1 > max2) max2 = m1;
+      }
+      if (l < n_lags) {
+        const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
+        VF vr0 = hn::Zero(df), vi0 = hn::Zero(df);
+        for (long long k2 = 0; k2 < len_p; k2 += W) {
+          const VF xr = hn::LoadU(df, pr.data() + k2), xi = hn::LoadU(df, pi.data() + k2);
+          const VF b0r = hn::LoadU(df, er0 + k2), b0i = hn::LoadU(df, ei0 + k2);
+          vr0 = hn::NegMulAdd(xi, b0i, hn::MulAdd(xr, b0r, vr0));
+          vi0 = hn::MulAdd(xi, b0r, hn::MulAdd(xr, b0i, vi0));
+        }
+        const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
+        const float m0 = r0 * r0 + i0 * i0;
+        if (m0 > max2) max2 = m0;
+      }
+      out_max2[t] = (double)max2;
+    }
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return -1;
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace ap_tier0
 HWY_AFTER_NAMESPACE();
@@ -377,17 +655,13 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
   if (mc < 2) return 0;
   const long long mcp = (mc + N - 1) / N * N;
   const long long mca = (mc + A - 1) / A * A;
-  float *utr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *uti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *tr = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *ti = ap_scratch64((size_t)(len * mcp) * sizeof(float));
-  float *ar = ap_scratch64((size_t)(mca * len) * sizeof(float));
-  float *ai = ap_scratch64((size_t)(mca * len) * sizeof(float));
-  float *best = ap_scratch64((size_t)(mca * mcp) * sizeof(float));
-  int32_t *bidx = ap_scratch64((size_t)(mca * mcp) * sizeof(int32_t));
-  int rc = -1;
-  if (utr && uti && tr && ti && ar && ai && best && bidx) {
-    rc = 0;
+  if (!tl_pair_scratch.ensure(len, mcp, mca, 0)) return -1;
+  float *utr = tl_pair_scratch.utr, *uti = tl_pair_scratch.uti;
+  float *tr = tl_pair_scratch.tr, *ti = tl_pair_scratch.ti;
+  float *ar = tl_pair_scratch.ar, *ai = tl_pair_scratch.ai;
+  float *best = tl_pair_scratch.best;
+  int32_t *bidx = tl_pair_scratch.bidx;
+  if (true) {
     memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
     memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
     for (long long b = 0; b < mc; b++)
@@ -459,8 +733,7 @@ static int PairScores(const float *ur, const float *ui, const float *sr, const f
       }
     }
   }
-  ap_free(utr); ap_free(uti); ap_free(tr); ap_free(ti); ap_free(ar); ap_free(ai); ap_free(best); ap_free(bidx);
-  return rc;
+  return 0;
 }
 
 static void RefineLags(const double *prod_ab, const double *exp_all, const int64_t *pdl,
@@ -571,6 +844,65 @@ static void RefineLagsF32(const float *prod_ab, const float *exp_all, const int6
   }
 }
 
+static int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
+                        const int32_t *offsets, const int32_t *members, long long nc,
+                        long long len, long long R, long long reach, double *out_max2) try {
+  const long long n_lags = 2 * reach + 1;
+  const long long len_p = ((len + 7) / 8) * 8;
+  std::vector<float> er((size_t)(n_lags * len_p), 0.0f);
+  std::vector<float> ei((size_t)(n_lags * len_p), 0.0f);
+  for (long long l = 0; l < n_lags; l++) {
+    const float *ex = exp_all + (R - reach + l) * 2 * len;
+    float *erl = er.data() + l * len_p;
+    float *eil = ei.data() + l * len_p;
+    for (long long k = 0; k < len; k++) {
+      erl[k] = ex[2 * k];
+      eil[k] = ex[2 * k + 1];
+    }
+  }
+  std::vector<float> pr((size_t)len_p, 0.0f), pi((size_t)len_p, 0.0f);
+  for (long long c = 0; c < nc; c++) {
+    const int32_t p0 = offsets[c], p1 = offsets[c + 1];
+    if (p1 - p0 <= 1) {
+      for (int32_t p = p0; p < p1; p++) out_max2[members[p]] = 0.0;
+      continue;
+    }
+    const float *bc = bvecs + c * 2 * len;
+    for (int32_t p = p0; p < p1; p++) {
+      const int32_t t = members[p];
+      const float *wt = wc + (long long)t * 2 * len;
+      for (long long k = 0; k < len; k++) {
+        const float br = bc[2 * k], bi = bc[2 * k + 1];
+        const float wr = wt[2 * k], wi = wt[2 * k + 1];
+        pr[(size_t)k] = br * wr + bi * wi;
+        pi[(size_t)k] = br * wi - bi * wr;
+      }
+      float max2 = 0.0f;
+      for (long long l = 0; l < n_lags; l++) {
+        const float *erl = er.data() + l * len_p, *eil = ei.data() + l * len_p;
+        __m256 vre = _mm256_setzero_ps(), vim = _mm256_setzero_ps();
+        for (long long k = 0; k < len_p; k += 8) {
+          const __m256 ar = _mm256_loadu_ps(pr.data() + k), ai = _mm256_loadu_ps(pi.data() + k);
+          const __m256 br = _mm256_loadu_ps(erl + k), bi = _mm256_loadu_ps(eil + k);
+          vre = _mm256_sub_ps(_mm256_add_ps(_mm256_mul_ps(ar, br), vre), _mm256_mul_ps(ai, bi));
+          vim = _mm256_add_ps(_mm256_mul_ps(ai, br), _mm256_add_ps(_mm256_mul_ps(ar, bi), vim));
+        }
+        alignas(32) float rbuf[8], ibuf[8];
+        _mm256_store_ps(rbuf, vre);
+        _mm256_store_ps(ibuf, vim);
+        const float re = ((rbuf[0] + rbuf[1]) + (rbuf[2] + rbuf[3])) + ((rbuf[4] + rbuf[5]) + (rbuf[6] + rbuf[7]));
+        const float im = ((ibuf[0] + ibuf[1]) + (ibuf[2] + ibuf[3])) + ((ibuf[4] + ibuf[5]) + (ibuf[6] + ibuf[7]));
+        const float m2 = re * re + im * im;
+        if (m2 > max2) max2 = m2;
+      }
+      out_max2[t] = (double)max2;
+    }
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return -1;
+}
+
 }  // namespace avx1
 }  // namespace ap_tier0
 HWY_POP_ATTRIBUTES
@@ -580,6 +912,7 @@ namespace ap_tier0 {
 HWY_EXPORT(PairScores);
 HWY_EXPORT(RefineLags);
 HWY_EXPORT(RefineLagsF32);
+HWY_EXPORT(RetentionF32);
 #if AP_HAVE_AVX1
 static inline bool use_avx1() {
   const ap_backend *b = ap_backend_active();
@@ -619,6 +952,16 @@ static void DispatchRefineF32(const float *prod_ab, const float *exp_all, const 
   HWY_DYNAMIC_DISPATCH(RefineLagsF32)(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl,
                                       out_g);
 }
+static int DispatchRetentionF32(const float *bvecs, const float *wc, const float *exp_all,
+                                const int32_t *offsets, const int32_t *members, long long nc,
+                                long long len, long long R, long long reach, double *out_max2) {
+#if AP_HAVE_AVX1
+  if (use_avx1())
+    return avx1::RetentionF32(bvecs, wc, exp_all, offsets, members, nc, len, R, reach, out_max2);
+#endif
+  return HWY_DYNAMIC_DISPATCH(RetentionF32)(bvecs, wc, exp_all, offsets, members, nc, len, R,
+                                            reach, out_max2);
+}
 }  // namespace ap_tier0
 /* The tier-0 pair scores of an mc-template chunk (see the top of this file), for the best
    target this CPU runs: exact where they reach floor, below floor where they do not.
@@ -640,5 +983,12 @@ extern "C" void ap_tier0_refine_lags_f32(const float *prod_ab, const float *exp_
                                          long long R, long long half_span, int64_t *out_dl,
                                          float *out_g) {
   ap_tier0::DispatchRefineF32(prod_ab, exp_all, pdl, npairs, len, R, half_span, out_dl, out_g);
+}
+extern "C" int ap_tier0_retention_f32(const float *bvecs, const float *wc, const float *exp_all,
+                                      const int32_t *offsets, const int32_t *members, long long nc,
+                                      long long len, long long R, long long reach,
+                                      double *out_max2) {
+  return ap_tier0::DispatchRetentionF32(bvecs, wc, exp_all, offsets, members, nc, len, R, reach,
+                                        out_max2);
 }
 #endif

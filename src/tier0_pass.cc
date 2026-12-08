@@ -353,20 +353,61 @@ extern "C" long long ap_tier0_pair_level(
     int32_t *members, double *alphas, int64_t *reach) try {
   if (npairs == 0 || nt - npairs > max_nc) return 0;
   const Cx *Cz = (const Cx *)C, *ex = (const Cx *)exp_all;
-  std::vector<Cx> ua((size_t)(npairs * K)), ub((size_t)(npairs * K)), prod((size_t)(npairs * K));
-  for (long long i = 0; i < npairs; i++) {
+  std::vector<int64_t> lag((size_t)npairs);
+  std::vector<Cx> g((size_t)npairs, Cx{0.0, 0.0});
+  auto eval_exact_lag = [&](long long i, long long dl) -> Cx {
     const Cx *a = Cz + (long long)pa[i] * K, *b = Cz + (long long)pb[i] * K;
-    Cx *x = ua.data() + i * K, *y = ub.data() + i * K, *pr = prod.data() + i * K;
+    const Cx *turn = ex + (dl + R) * K;
+    const double scale = inv_sqrt_v[pa[i]] * inv_sqrt_v[pb[i]];
+    double re = 0.0, im = 0.0;
     for (long long k = 0; k < K; k++) {
-      x[k] = mul(a[k], real(inv_sqrt_v[pa[i]]));
-      y[k] = mul(b[k], real(inv_sqrt_v[pb[i]]));
-      pr[k] = mul(mul(real(w[k]), Cx{x[k].r, -x[k].i}), y[k]);
+      const Cx x{a[k].r, -a[k].i};
+      const Cx ab = mul(x, b[k]);
+      const Cx z = mul(ab, turn[k]);
+      const double wk = w[k] * scale;
+      re += wk * z.r;
+      im += wk * z.i;
+    }
+    return Cx{re, im};
+  };
+  if (half_span == 0) {
+    for (long long i = 0; i < npairs; i++) {
+      long long dl = pdl[i];
+      if (dl < -R) dl = -R;
+      if (dl > R) dl = R;
+      lag[i] = dl;
+      g[i] = eval_exact_lag(i, dl);
+    }
+  } else {
+    const long long nlag = 2 * R + 1;
+    std::vector<Cx32> ex_f((size_t)(nlag * K));
+    for (long long j = 0; j < nlag * K; j++) ex_f[j] = Cx32{(float)ex[j].r, (float)ex[j].i};
+    // Tiled L2-resident float32+FMA lag refinement, then exact double dot product on candidates.
+    constexpr long long kTile = 64;
+    const long long tile = npairs < kTile ? npairs : kTile;
+    std::vector<Cx32> prod_f((size_t)(tile * K)), g_f((size_t)tile);
+    const double pre_floor = rho_min > 1e-3 ? rho_min - 1e-3 : 0.0;
+    for (long long i0 = 0; i0 < npairs; i0 += kTile) {
+      const long long cnt = npairs - i0 < kTile ? npairs - i0 : kTile;
+      for (long long j = 0; j < cnt; j++) {
+        const long long i = i0 + j;
+        const Cx *a = Cz + (long long)pa[i] * K, *b = Cz + (long long)pb[i] * K;
+        const double inv_a = inv_sqrt_v[pa[i]], inv_b = inv_sqrt_v[pb[i]];
+        Cx32 *pf = prod_f.data() + j * K;
+        for (long long k = 0; k < K; k++) {
+          const Cx x = mul(a[k], real(inv_a)), y = mul(b[k], real(inv_b));
+          const Cx pr = mul(mul(real(w[k]), Cx{x.r, -x.i}), y);
+          pf[k] = Cx32{(float)pr.r, (float)pr.i};
+        }
+      }
+      ap_tier0_refine_lags_f32((const float *)prod_f.data(), (const float *)ex_f.data(), pdl + i0,
+                               cnt, K, R, half_span, lag.data() + i0, (float *)g_f.data());
+      for (long long j = 0; j < cnt; j++) {
+        const double r_est = hypot((double)g_f[j].r, (double)g_f[j].i);
+        if (r_est >= pre_floor) g[i0 + j] = eval_exact_lag(i0 + j, lag[i0 + j]);
+      }
     }
   }
-  std::vector<int64_t> lag((size_t)npairs);
-  std::vector<Cx> g((size_t)npairs);
-  ap_tier0_refine_lags((const double *)prod.data(), exp_all, pdl, npairs, K, R, half_span,
-                       lag.data(), (double *)g.data());
   // the pairs coherent enough, and the template each is paired with
   std::vector<long long> slot((size_t)nt, -1), partner((size_t)nt, -1);
   std::vector<double> rho((size_t)npairs);
@@ -389,14 +430,17 @@ extern "C" long long ap_tier0_pair_level(
     offsets[at] = (int32_t)pos;
     if (partner[t] > t) {
       const long long i = slot[t], b = partner[t];
-      const Cx *x = ua.data() + i * K, *y = ub.data() + i * K, *turn = ex + (lag[i] + R) * K;
+      const Cx *a_ptr = Cz + t * K, *b_ptr = Cz + b * K, *turn = ex + (lag[i] + R) * K;
+      const double inv_a = inv_sqrt_v[t], inv_b = inv_sqrt_v[b];
       const Cx psi = over(Cx{g[i].r, -g[i].i}, rho[i]);
       const double target = 0.5 * (v[t] + v[b]);
       const double coef = sqrt(target) / sqrt(2.0 * (1.0 + rho[i]));
       const double base = sqrt(0.5 * (1.0 + rho[i]));
       for (long long k = 0; k < K; k++) {
-        const Cx s = mul(psi, mul(y[k], turn[k]));
-        out[at * K + k] = mul(real(coef), Cx{x[k].r + s.r, x[k].i + s.i});
+        const Cx x = mul(a_ptr[k], real(inv_a));
+        const Cx y = mul(b_ptr[k], real(inv_b));
+        const Cx s = mul(psi, mul(y, turn[k]));
+        out[at * K + k] = mul(real(coef), Cx{x.r + s.r, x.i + s.i});
       }
       const double ra = sqrt(target / v[t]) * base, rb = sqrt(target / v[b]) * base;
       alphas[t] = ra < 1.0 ? ra : 1.0;

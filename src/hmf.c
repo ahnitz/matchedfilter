@@ -104,6 +104,7 @@ struct ap_hmf_plan {
      reads and does not free. full_user, on the plan that owns them, is the plan whose data
      rows the full plan holds: another plan's are not this one's (hmf_claim_full). */
   struct ap_hmf_plan *shared_from;
+  int nchildren;
   const struct ap_hmf_plan *full_user;
   int taps_shared;
   /* Q15 screen as the first tier's gate (ap_hmf_set_q15) */
@@ -422,6 +423,7 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
     ap_hmf_destroy(p); return NULL;
   }
   p->shared_from=owner;
+  if(owner) owner->nchildren++;
   p->trace=ap_env_flag("MF_HMF_TRACE",0);
   {
     const char *dump=ap_env_text("MF_HMF_DUMP");
@@ -431,9 +433,11 @@ static ap_hmf_plan *hmf_create(size_t n,size_t k,int ndata,int ntmpl,const size_
     p->full=owner ? owner->full : ap_mf_create(p->k, 2*p->nd, ntmpl);
     p->twiddles=ap_alloc64(2*p->k*sizeof(float));
     p->tw_scratch=ap_alloc64(2*p->k*sizeof(float));
-    p->tmpls_half=owner ? owner->tmpls_half : ap_alloc64((size_t)ntmpl*2*p->k*sizeof(float));
+    /* Non-Hermitian DIF plans read templates from p->full only; tmpls_half is allocated
+       lazily if set_hermitian(1) is enabled. */
+    p->tmpls_half=(owner && owner->tmpls_half) ? owner->tmpls_half : NULL;
     p->prod_scratch=ap_alloc64(2*p->n*sizeof(float));
-    if(!p->twiddles || !p->tw_scratch || !p->tmpls_half || !p->prod_scratch){
+    if(!p->twiddles || !p->tw_scratch || !p->prod_scratch){
       ap_hmf_destroy(p); return NULL;
     }
     const size_t N_tw = 2 * p->k;
@@ -496,6 +500,7 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(!p) return;
   hmf_free_tier0_clusters(p);
   hmf_free_tier1_clusters(p);
+  if(p->shared_from && p->shared_from->nchildren>0) p->shared_from->nchildren--;
   if(!p->shared_from) ap_mf_destroy(p->full);
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
@@ -516,7 +521,8 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   ap_free(p->dready); ap_free(p->dmirrored); ap_free(p->tready);
   if(p->twiddles) ap_free(p->twiddles);
   if(p->tw_scratch) ap_free(p->tw_scratch);
-  if(p->tmpls_half && !p->shared_from) ap_free(p->tmpls_half);
+  if(p->tmpls_half && (!p->shared_from || p->tmpls_half!=p->shared_from->tmpls_half))
+    ap_free(p->tmpls_half);
   if(p->prod_scratch) ap_free(p->prod_scratch);
   if(p->dump) fclose(p->dump);
   if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
@@ -541,6 +547,8 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
     total+=ap_block_bytes(p->tmpls_half)+ap_mf_nbytes(p->full)+ap_block_bytes(p->rtw);
     const ap_plan *plans[]={p->full_fft,p->half_fft,p->fwd_cplx_batch,p->fwd_real_batch};
     for(size_t i=0;i<sizeof(plans)/sizeof(plans[0]);i++) total+=ap_plan_nbytes(plans[i]);
+  } else if(p->tmpls_half && p->tmpls_half!=p->shared_from->tmpls_half){
+    total+=ap_block_bytes(p->tmpls_half);
   }
   if(!p->taps_shared){
     total+=ap_block_bytes(p->taps_slab)+ap_block_bytes(p->taps)+ap_block_bytes(p->tap_len);
@@ -858,10 +866,34 @@ void ap_hmf_clear_tier0_clusters(ap_hmf_plan *p);
 
 int ap_hmf_set_hermitian(ap_hmf_plan *p,int hermitian){
   if(!p) return -1;
-  if(p->hermitian == !!hermitian) return 0;
+  const int next=hermitian ? 1 : 0;
+  if(p->hermitian == next) return 0;
   ap_hmf_clear_tier0_clusters(p);
   ap_hmf_clear_tier1_clusters(p);
-  p->hermitian = hermitian ? 1 : 0;
+  if(p->is_dif){
+    if(next){
+      const int have_shared=p->shared_from && p->shared_from->tmpls_half;
+      if(have_shared){
+        if(p->tmpls_half && p->tmpls_half!=p->shared_from->tmpls_half) ap_free(p->tmpls_half);
+        p->tmpls_half=p->shared_from->tmpls_half;
+      } else if(!p->tmpls_half){
+        p->tmpls_half=ap_alloc64((size_t)p->nt*2*p->k*sizeof(float));
+        if(!p->tmpls_half) return -1;
+      }
+      int any_tready=0;
+      for(int t=0;t<p->nt;t++){
+        if(p->tready[t]!=1) continue;
+        any_tready=1;
+        if(!(have_shared && p->shared_from->hermitian==1 && p->shared_from->tready[t]==1)){
+          if(ap_mf_get_template(p->full,t,p->tmpls_half+(size_t)t*2*p->k)) return -1;
+        }
+      }
+      if(!p->shared_from && p->nchildren==0 && !any_tready && p->full) ap_mf_drop_templates(p->full);
+    } else {
+      if(p->full && ap_mf_hold_templates(p->full)) return -1;
+    }
+  }
+  p->hermitian = next;
   /* The packed DC/Nyquist convention changes both the coarse normalization
      and the refine's template layout. Replay rows already ingested. */
   if(p->is_dif){
@@ -1180,13 +1212,15 @@ static int hmf_tier_restore(ap_hmf_plan *p,int i){
       return -1;
     }
   }
-  float *row=p->is_dif ? NULL : ap_scratch64(2*p->n*sizeof(float));
-  if(!p->is_dif && !row) return -1;
+  const size_t rlen=p->is_dif ? p->k : p->n;
+  const int use_half=p->is_dif && p->hermitian && p->tmpls_half;
+  float *row=use_half ? NULL : ap_scratch64(2*rlen*sizeof(float));
+  if(!use_half && !row) return -1;
   int rc=0;
   for(int t=0;t<p->nt && !rc;t++){
     if(p->tready[t]!=1) continue;
     const float *spec=row;
-    if(p->is_dif) spec=p->tmpls_half+(size_t)t*2*p->k;
+    if(use_half) spec=p->tmpls_half+(size_t)t*2*p->k;
     else if(ap_mf_get_template(p->full,t,row)){ rc=-1; break; }
     rc=load_tier(p,tr,t,spec,0);
   }
@@ -1311,11 +1345,18 @@ static int set_template_impl(ap_hmf_plan *p,int t,const float *spec,int skip_tie
   if(p->tier0_clustered) ap_hmf_clear_tier0_clusters(p);
   if(p->tier1_clustered) ap_hmf_clear_tier1_clusters(p);
   const int shared_loaded=p->shared_from && p->shared_from->tready[t]!=0
-                          && p->shared_from->hermitian==p->hermitian;
+                          && p->shared_from->hermitian==p->hermitian
+                          && (!p->is_dif || !p->hermitian || p->tmpls_half==p->shared_from->tmpls_half);
   if(p->is_dif){
-    if(!shared_loaded && p->tmpls_half && spec!=p->tmpls_half+(size_t)t*2*p->k)
-      memcpy(p->tmpls_half+(size_t)t*2*p->k,spec,2*p->k*sizeof(float));
-    if(!p->hermitian && !shared_loaded && ap_mf_set_template(p->full,t,spec)) return -1;
+    if(p->hermitian){
+      if(!shared_loaded){
+        if(!p->tmpls_half) return -1;
+        if(spec!=p->tmpls_half+(size_t)t*2*p->k)
+          memcpy(p->tmpls_half+(size_t)t*2*p->k,spec,2*p->k*sizeof(float));
+      }
+    } else if(!shared_loaded){
+      if(ap_mf_hold_templates(p->full) || ap_mf_set_template(p->full,t,spec)) return -1;
+    }
   } else {
     if(!shared_loaded && ap_mf_set_template(p->full,t,spec)) return -1;
   }
