@@ -29,6 +29,20 @@ Alpha releases may change the API. Pin a version for reproducible work.
   for its next blocks (`_core.map_keep`), and unmaps them when it ends. A function's own
   scratch stays on the heap (`ap_scratch64`). A plan's `nbytes` counts its mappings at their
   mapped size; `_core.map_stats()` gives the mappings live and kept, and their bytes.
+- Tier-0 setup time cut across leaf banks and multi-detector profiles: float32 SIMD kernels
+  for MWU and lag refinement (`AVX1` and Highway targets), energy-sorted and energy-skewed
+  (`len/8, len/4, len/2, len`) early-pruning `PairScores`, reusable thread-local `Groups()`
+  scratch (`PassScratch`), and cross-profile donor cluster reuse preserving
+  `donor_min_ratio` and losing-band donors without rebuilding pairs.
+- Reduced steady-state memory and allocator fragmentation: cross-profile shared coarse tier
+  stores and shared Q15 tiers, `ap_scratch64`-pooled HMF thread workspaces, slimmed sparse
+  pairbatch plans, contiguous C taps slab, eager tier release, mapped `group_taps`, DIF
+  template deduplication on sub-views, `_LazyPlan` unpinning of noise draws after
+  materialization, and `malloc_trim(0)` (glibc) on `ap_map_keep(0)`.
+- Hardened Tier-1 Q15 pending bits and sharing guards, sparse continuous correlation
+  guards when `tre`/`tmre` are absent, `_ep_real` cleanup on profile recalibration,
+  NaN-safe `PairScores`/`RetentionF32` lag reductions, and exception-safe
+  `_LazyPlan._materialize()` / `release_draws()`.
 
 ## 0.1.0a11
 
