@@ -833,9 +833,9 @@ def test_calibrations_sharing_band_costs_in_any_order(monkeypatch, order):
                 assert b in cm.screen and cm.screen[b]["recheck"] >= 0, (n, b)
 
 
-def test_lazy_fit_and_shared_candidate_cache(monkeypatch):
-    """choose_chain fits Half-B thresholds lazily only when accessed, and chain_thresholds
-    reuses _CAND_CACHE across cost models that differ only in direct_lag."""
+def test_eager_plan_and_shared_candidate_cache(monkeypatch):
+    """choose_chain returns eagerly fit plain dict plans (holding no draw references), and
+    chain_thresholds reuses _CAND_CACHE across cost models that differ only in direct_lag."""
     gc = mf.gatechain
     prof = np.load(os.path.join(os.path.dirname(__file__), "data", "reference_profile_o2_h1l1_2048.npy"))
     cm = _recorded_model().with_direct(0.02)
@@ -846,10 +846,9 @@ def test_lazy_fit_and_shared_candidate_cache(monkeypatch):
     monkeypatch.setattr(gc, "_fit", lambda *a, **k: fits.append(1) or orig_fit(*a, **k))
     best, ranked = gc.choose_chain(prof, 2048, 6.0, 1e-3, cost=cm, max_tiers=3, window=(192, 1856))
     assert best is not None and len(ranked) > 5
-    # Only the winning plan (or none until thresholds are read) has been fit, not all ranked chains.
-    assert len(fits) <= 1
-    _ = [p["thresholds"] for p in ranked]
+    # Every returned plan is eagerly fit as a plain dict so cached choices pin no draw arrays.
     assert len(fits) == len(ranked)
+    assert all(type(p) is dict for p in ranked)
     for p in ranked:
         assert len(p["thresholds"]) == len(p["chain"])
         assert len(p["reach"]) == len(p["chain"]) + 1

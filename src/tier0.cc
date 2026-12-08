@@ -57,7 +57,7 @@ struct PairScratch {
   template <typename T>
   static bool ensure_one(T **ptr, long long *cap, long long need) {
     if (need <= *cap && *ptr) return true;
-    T *next = (T *)ap_scratch64((size_t)need * sizeof(T));
+    T *next = (T *)ap_alloc64((size_t)need * sizeof(T));
     if (!next) return false;
     ap_free(*ptr);
     *ptr = next;
@@ -72,10 +72,10 @@ struct PairScratch {
     const long long nta = Q * mca + mca;
     const long long ntb = Q * mcp + mcp;
     if (nu > cap_u || !utr || !uti || !tr || !ti) {
-      float *u1 = (float *)ap_scratch64((size_t)nu * sizeof(float));
-      float *u2 = (float *)ap_scratch64((size_t)nu * sizeof(float));
-      float *t1 = (float *)ap_scratch64((size_t)nu * sizeof(float));
-      float *t2 = (float *)ap_scratch64((size_t)nu * sizeof(float));
+      float *u1 = (float *)ap_alloc64((size_t)nu * sizeof(float));
+      float *u2 = (float *)ap_alloc64((size_t)nu * sizeof(float));
+      float *t1 = (float *)ap_alloc64((size_t)nu * sizeof(float));
+      float *t2 = (float *)ap_alloc64((size_t)nu * sizeof(float));
       if (!u1 || !u2 || !t1 || !t2) {
         ap_free(u1); ap_free(u2); ap_free(t1); ap_free(t2);
         return false;
@@ -85,16 +85,16 @@ struct PairScratch {
       cap_u = nu;
     }
     if (na > cap_a || !ar || !ai) {
-      float *a1 = (float *)ap_scratch64((size_t)na * sizeof(float));
-      float *a2 = (float *)ap_scratch64((size_t)na * sizeof(float));
+      float *a1 = (float *)ap_alloc64((size_t)na * sizeof(float));
+      float *a2 = (float *)ap_alloc64((size_t)na * sizeof(float));
       if (!a1 || !a2) { ap_free(a1); ap_free(a2); return false; }
       ap_free(ar); ap_free(ai);
       ar = a1; ai = a2;
       cap_a = na;
     }
     if (nb > cap_b || !best || !bidx) {
-      float *b1 = (float *)ap_scratch64((size_t)nb * sizeof(float));
-      int32_t *b2 = (int32_t *)ap_scratch64((size_t)nb * sizeof(int32_t));
+      float *b1 = (float *)ap_alloc64((size_t)nb * sizeof(float));
+      int32_t *b2 = (int32_t *)ap_alloc64((size_t)nb * sizeof(int32_t));
       if (!b1 || !b2) { ap_free(b1); ap_free(b2); return false; }
       ap_free(best); ap_free(bidx);
       best = b1; bidx = b2;
@@ -103,8 +103,8 @@ struct PairScratch {
     if (nta > 0 && !ensure_one(&ta, &cap_ta, nta)) return false;
     if (ntb > 0 && !ensure_one(&tb, &cap_tb, ntb)) return false;
     if (len > cap_len || !col_e || !perm) {
-      double *c1 = (double *)ap_scratch64((size_t)len * sizeof(double));
-      int32_t *p1 = (int32_t *)ap_scratch64((size_t)len * sizeof(int32_t));
+      double *c1 = (double *)ap_alloc64((size_t)len * sizeof(double));
+      int32_t *p1 = (int32_t *)ap_alloc64((size_t)len * sizeof(int32_t));
       if (!c1 || !p1) { ap_free(c1); ap_free(p1); return false; }
       ap_free(col_e); ap_free(perm);
       col_e = c1; perm = p1;
@@ -131,16 +131,16 @@ struct RetentionScratch {
   bool ensure(long long n_lags, long long len_p) {
     const long long ne = n_lags * len_p;
     if (ne > cap_e || !er || !ei) {
-      float *e1 = (float *)ap_scratch64((size_t)ne * sizeof(float));
-      float *e2 = (float *)ap_scratch64((size_t)ne * sizeof(float));
+      float *e1 = (float *)ap_alloc64((size_t)ne * sizeof(float));
+      float *e2 = (float *)ap_alloc64((size_t)ne * sizeof(float));
       if (!e1 || !e2) { ap_free(e1); ap_free(e2); return false; }
       ap_free(er); ap_free(ei);
       er = e1; ei = e2;
       cap_e = ne;
     }
     if (len_p > cap_p || !pr || !pi) {
-      float *p1 = (float *)ap_scratch64((size_t)len_p * sizeof(float));
-      float *p2 = (float *)ap_scratch64((size_t)len_p * sizeof(float));
+      float *p1 = (float *)ap_alloc64((size_t)len_p * sizeof(float));
+      float *p2 = (float *)ap_alloc64((size_t)len_p * sizeof(float));
       if (!p1 || !p2) { ap_free(p1); ap_free(p2); return false; }
       ap_free(pr); ap_free(pi);
       pr = p1; pi = p2;

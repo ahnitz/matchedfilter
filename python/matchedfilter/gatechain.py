@@ -40,7 +40,7 @@ the draws it was made on; the split is part of the chain's plan.
 """
 import math
 import weakref
-from collections import OrderedDict, deque
+from collections import OrderedDict
 import numpy as np
 
 from . import gatemodel as _gm
@@ -414,99 +414,8 @@ def _halfwidths(dist, allow, cost, chain, n, all_hws=None):
     return (None,) + tuple(h for h in all_hws[1:] if h <= hmax)
 
 
-class _LazyPlan(dict):
-    """A plan_chain dict whose fit-half thresholds and noise reach materialize on first read."""
-
-    __slots__ = ("_pending",)
-
-    def __init__(self, eager, pending):
-        super().__init__(eager)
-        self._pending = pending
-
-    def _materialize(self):
-        pending = self._pending
-        if pending is None:
-            return
-        B, dB, th, hw, fd, noise, cols, fit_fn = pending
-        fit = fit_fn(B, dB, th, hw, fd)
-        if fit is None:
-            self._pending = None
-            return
-        thresholds, halfwidth = fit
-        reach = tuple(_reach(noise, cols, thresholds))
-        super().__setitem__("thresholds", thresholds)
-        super().__setitem__("reach", reach)
-        super().__setitem__("halfwidth", halfwidth)
-        self._pending = None
-
-    def __getitem__(self, key):
-        if not super().__contains__(key) and self._pending is not None:
-            self._materialize()
-        return super().__getitem__(key)
-
-    def get(self, key, default=None):
-        if not super().__contains__(key) and self._pending is not None:
-            self._materialize()
-        return super().get(key, default)
-
-    def __contains__(self, key):
-        if super().__contains__(key):
-            return True
-        if self._pending is not None:
-            self._materialize()
-            return super().__contains__(key)
-        return False
-
-    def __len__(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().__len__()
-
-    def __iter__(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().__iter__()
-
-    def keys(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().keys()
-
-    def values(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().values()
-
-    def items(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().items()
-
-    def copy(self):
-        if self._pending is not None:
-            self._materialize()
-        return dict(self)
-
-    def __eq__(self, other):
-        if self._pending is not None:
-            self._materialize()
-        if isinstance(other, _LazyPlan) and other._pending is not None:
-            other._materialize()
-        return super().__eq__(other)
-
-    def __repr__(self):
-        if self._pending is not None:
-            self._materialize()
-        return super().__repr__()
-
-    def __reduce__(self):
-        if self._pending is not None:
-            self._materialize()
-        return (dict, (dict(self),))
-
-
 def plan_chain(sig, noise, bands, chain, fd, cost, n, snr, prune=False, ntemplates=None,
-               memo=None, lags=None, lazy_fit=False, offsets=None, far=False,
+               memo=None, lags=None, offsets=None, far=False,
                band_forward=_costmodel.READ_ENV):
     """The thresholds and direct-refine half-width for `chain` that meet the false-dismissal
     budget fd at minimum modelled cost.
@@ -651,11 +560,6 @@ def plan_chain(sig, noise, bands, chain, fd, cost, n, snr, prune=False, ntemplat
     missed = 0 if hw is None else dA.count_beyond(hw)
     search_info = dict(thresholds=th, reach=reach, halfwidth=hw, missed=missed, K=K)
     offs = (0,) * len(chain) if offsets is None else tuple(int(x) for x in offsets)
-    if lazy_fit:
-        return _LazyPlan(
-            dict(chain=tuple(chain), offsets=offs, cost=c, q15=q15, search=search_info),
-            (B, dB, th, hw, fd, noise, cols, _fit),
-        )
     fit = _fit(B, dB, th, hw, fd)
     if fit is None:
         return None
@@ -932,28 +836,6 @@ def _flop_cost(chain, reach, n):
 
 _CHOICE_CACHE = OrderedDict()
 _PLAN_CACHE_MAX = 4096
-_PENDING_CHOICE_MAX = 16
-_PENDING_PLANS = deque()
-
-
-def _track_pending_plans(plans):
-    """Bound live unmaterialized _LazyPlan draw references to recent choices."""
-    pending = [p for p in plans if isinstance(p, _LazyPlan) and p._pending is not None]
-    if pending:
-        _PENDING_PLANS.append(pending)
-    while len(_PENDING_PLANS) > _PENDING_CHOICE_MAX:
-        for p in _PENDING_PLANS.popleft():
-            p._materialize()
-
-
-def _release_pending_plans():
-    """Materialize any unmaterialized _LazyPlan entries so cached choices drop draw arrays."""
-    while _PENDING_PLANS:
-        for p in _PENDING_PLANS.popleft():
-            p._materialize()
-
-
-_gatedraws._RELEASE_HOOKS.append(_release_pending_plans)
 
 
 def _plan_cache_put(cache, key, value):
@@ -1160,7 +1042,7 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
         free = free_first and shared
         pl = plan_chain(sig_use, noise_use, bands, list(chain), fd, cost, n, snr, prune=True,
                         ntemplates=None if free else ntemplates, memo=memo_use,
-                        lags=lags_use, lazy_fit=True, offsets=offs, far=far,
+                        lags=lags_use, offsets=offs, far=far,
                         band_forward=band_forward)
         if free and pl is not None:
             search = pl["search"]
@@ -1171,7 +1053,7 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
                 shared = False
                 pl = plan_chain(sig_use, noise_use, bands, list(chain), fd, cost, n, snr,
                                 prune=True, ntemplates=ntemplates, memo=memo_use, lags=lags_use,
-                                lazy_fit=True, offsets=offs, far=far, band_forward=band_forward)
+                                offsets=offs, far=far, band_forward=band_forward)
         if pl is not None:
             plans.append(pl)
     plans.sort(key=lambda d: d["cost"])
@@ -1185,7 +1067,6 @@ def _choose_chain(power, n, snr, fd, cost, max_tiers, floor, nsim, window, ntemp
     best = pick_stable(plans, lambda d: d["cost"],
                        lambda d: (len(d["chain"]), _flop_cost(d["chain"], d["search"]["reach"], n),
                                   d["chain"]))
-    _track_pending_plans(plans)
     if free_first:
         return best, plans, shared
     return best, plans

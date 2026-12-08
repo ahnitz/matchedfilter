@@ -273,7 +273,7 @@ void ap_hmf_trim_caches(void){
 static float *hmf_ws_spec(hmf_ws *ws,int slot,size_t nfloats){
   if(!ws) return NULL;
   if(ws->spec_cap[slot]<nfloats){
-    float *buf=ap_scratch64(nfloats*sizeof(float));
+    float *buf=ap_alloc64(nfloats*sizeof(float));
     if(!buf) return NULL;
     ap_free(ws->spec[slot]);
     ws->spec[slot]=buf;
@@ -285,9 +285,8 @@ static float *hmf_ws_spec(hmf_ws *ws,int slot,size_t nfloats){
 static ap_peak *hmf_ws_cebuf(hmf_ws *ws,size_t npeaks){
   if(!ws) return NULL;
   if(ws->cebuf_cap<npeaks){
-    ap_peak *buf=ap_scratch64(npeaks*sizeof(ap_peak));
+    ap_peak *buf=ap_zalloc64(npeaks*sizeof(ap_peak));
     if(!buf) return NULL;
-    memset(buf,0,npeaks*sizeof(ap_peak));
     ap_free(ws->cebuf);
     ws->cebuf=buf;
     ws->cebuf_cap=npeaks;
@@ -299,10 +298,10 @@ static int hmf_ws_bind_q(hmf_ws *ws,ap_hmf_plan *p,int need_stat){
   if(!ws) return -1;
   const size_t np=(size_t)p->nd*(size_t)p->nt;
   if(ws->q_cap<np){
-    unsigned char *qp=ap_scratch64(np);
-    int *qd=ap_scratch64(np*sizeof(int));
-    int *qt=ap_scratch64(np*sizeof(int));
-    int16_t *qi=ap_scratch64(np*sizeof(int16_t));
+    unsigned char *qp=ap_alloc64(np);
+    int *qd=ap_alloc64(np*sizeof(int));
+    int *qt=ap_alloc64(np*sizeof(int));
+    int16_t *qi=ap_alloc64(np*sizeof(int16_t));
     if(!qp||!qd||!qt||!qi){
       ap_free(qp); ap_free(qd); ap_free(qt); ap_free(qi);
       return -1;
@@ -312,7 +311,7 @@ static int hmf_ws_bind_q(hmf_ws *ws,ap_hmf_plan *p,int need_stat){
     ws->q_cap=np;
   }
   if(need_stat && ws->qstat_cap<np){
-    float *qs=ap_scratch64(np*sizeof(float));
+    float *qs=ap_alloc64(np*sizeof(float));
     if(!qs) return -1;
     ap_free(ws->qstat);
     ws->qstat=qs;
@@ -1202,15 +1201,20 @@ static int hmf_resolve_tier_exec(ap_hmf_plan *p,int i,hmf_tier **out_exec,float 
   return 0;
 }
 
+/* Release a tier's own template copies and mark it DROPPED (restored lazily via hmf_tier_restore). */
+static void hmf_tier_drop_own(hmf_tier *tr){
+  if(!tr->shared_tier && tr->mf && !tr->dropped){
+    ap_mf_drop_templates(tr->mf);
+    ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
+  }
+  tr->dropped=1;
+}
+
 static int load_tiers(ap_hmf_plan *p,int t,const float *spec,int skip_tier0){
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
     if(i==0 && skip_tier0 && !tr->g16 && !p->dump){
-      if(!tr->shared_tier && tr->mf && !tr->dropped){
-        ap_mf_drop_templates(tr->mf);
-        ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
-      }
-      tr->dropped=1;
+      hmf_tier_drop_own(tr);
       continue;
     }
     if(tr->shared_tier){
@@ -1276,11 +1280,7 @@ int ap_hmf_release_unused(ap_hmf_plan *p){
   for(int i=0;i<p->ntiers && i<2;i++){
     hmf_tier *tr=&p->tier[i];
     if(tr->dropped || hmf_tier_reads_own(p,i)) continue;
-    if(!tr->shared_tier){
-      ap_mf_drop_templates(tr->mf);
-      ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
-    }
-    tr->dropped=1;
+    hmf_tier_drop_own(tr);
   }
   return 0;
 }
@@ -2143,7 +2143,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
     if(rc*nb0[i]>max_pk) max_pk=rc*nb0[i];
     if(rc>max_cnt) max_cnt=rc;
   }
-  slab_pk=ap_scratch64(max_pk*sizeof(ap_peak));
+  slab_pk=ap_alloc64(max_pk*sizeof(ap_peak));
   slab_cnt=malloc(max_cnt*sizeof(int));
   if(!slab_pk||!slab_cnt) goto fail;
 

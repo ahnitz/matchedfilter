@@ -1376,39 +1376,34 @@ class HierarchicalSearch:
         # per channel, the row a unit of middles takes in the root batch's slots
         row_bytes = length * np.dtype(np.complex64).itemsize * len(channels)
         unit_rows = [row_bytes if isinstance(unit[0], Inner) else 0 for unit in units]
-        root_outs, kept_chunks, envelopes = {}, set(), {}
+        root_cache, envelopes = {}, {}
         root_batch = self._inner.get(id(root))
 
         def _root_mem():
             outs_b = sum(a.nbytes for key, a in self._root_outs.items() if key[0] == id(root))
             return outs_b + (root_batch.bank.kept_series_bytes if root_batch is not None else 0)
 
-        def _drop_chunk_kept(k):
-            if k in kept_chunks and root_batch is not None:
-                for out in root_outs.get(k, {}).values():
+        def _drop_root_chunk(k, kept_only=False):
+            entry = root_cache.get(k) if kept_only else root_cache.pop(k, None)
+            if entry is None:
+                return
+            outs, is_kept = entry
+            if is_kept and root_batch is not None:
+                for out in outs.values():
                     root_batch.bank.release_series(series=out)
-                kept_chunks.discard(k)
-
-        def _drop_chunk(k):
-            _drop_chunk_kept(k)
-            outs = root_outs.pop(k, None)
-            if outs:
+                entry[1] = False
+            if not kept_only:
                 for c, out in outs.items():
                     self._root_outs.pop((id(root), c, len(out), k), None)
 
         def _evict_cached(avail):
             limit = max(0, avail)
-            while (root_outs or kept_chunks) and _root_mem() > limit:
-                if not root_outs:
-                    if root_batch is not None:
-                        root_batch.bank.release_series()
-                    kept_chunks.clear()
-                    break
-                ev_k = next(reversed(root_outs))
-                if ev_k in kept_chunks:
-                    _drop_chunk_kept(ev_k)
+            while root_cache and _root_mem() > limit:
+                ev_k = next(reversed(root_cache))
+                if root_cache[ev_k][1]:
+                    _drop_root_chunk(ev_k, kept_only=True)
                 if _root_mem() > limit:
-                    _drop_chunk(ev_k)
+                    _drop_root_chunk(ev_k)
 
         # Per unit kind -- a leaf directly below the root (False), a row of middles (True),
         # whose bytes grow differently -- what its units measured so far held when built
@@ -1515,31 +1510,31 @@ class HierarchicalSearch:
                     win = {key: w for key, w in all_win.items() if key[0] in pads}
                     if any(win.values()):
                         # Compute or reuse chunk k's root output within budget headroom
-                        if k in root_outs:
-                            cur_roots = root_outs[k]
+                        if k in root_cache:
+                            cur_roots = root_cache[k][0]
                         else:
                             chunk_bytes = sum(2 * (len(inputs[c].spectra[k]) - 1) * 4 for c in active)
                             has_trans = any(key[0] == id(root) and key[3] == "transient"
                                             for key in self._root_outs)
                             rem_uncached = sum(1 for j in range(k, nchunks)
-                                               if j not in root_outs and chunks.get(j, True) is not None)
+                                               if j not in root_cache and chunks.get(j, True) is not None)
                             all_fit = (block_need + _root_mem() + rem_uncached * chunk_bytes
                                        <= self.memory_budget)
                             trans_reserve = 0 if (all_fit or has_trans) else chunk_bytes
                             can_cache = ((not last) and (block_need + _root_mem() + chunk_bytes
                                                          + trans_reserve <= self.memory_budget))
-                            if (not can_cache and not has_trans and root_outs
+                            if (not can_cache and not has_trans and root_cache
                                     and block_need + _root_mem() + chunk_bytes > self.memory_budget):
                                 _evict_cached(self.memory_budget - block_need - chunk_bytes)
                             held_r, _ = self._roots(root, inputs, k, active,
                                                     slot=(k if can_cache else "transient"))
                             cur_roots = {c: held_r[c][id(root)] for c in active}
                             if can_cache:
-                                root_outs[k] = cur_roots
-                                if inner and later_mid and root_batch is not None:
+                                is_kept = bool(inner and later_mid and root_batch is not None)
+                                if is_kept:
                                     for c in active:
                                         root_batch.bank.keep_series(cur_roots[c])
-                                    kept_chunks.add(k)
+                                root_cache[k] = [cur_roots, is_kept]
                         if k not in envelopes:
                             envelopes[k] = {}
                             if on_series is not None:
@@ -1554,19 +1549,21 @@ class HierarchicalSearch:
                                      pads, self._live(root, block_leaves, win, active), on_peaks,
                                      [], [], {})
                         ready = self._search_chunk(step)
-                        if k in kept_chunks and block_need + _root_mem() > self.memory_budget:
-                            _drop_chunk_kept(k)
+                        if block_need + _root_mem() > self.memory_budget:
+                            _drop_root_chunk(k, kept_only=True)
                         if not trimmed:
-                            # Return unused kept mappings (and release transient calibration
-                            # draws on the last block) before running leaf peak callbacks.
+                            # Return unused kept mappings and idle scratch/heap buffers
+                            # (plus transient calibration draws on the last block) before
+                            # running leaf peak callbacks.
                             if last:
                                 _gatedraws.release_draws()
                             _core.map_keep(0)
+                            _core.trim_caches()
                             trimmed = True
                         self._finish_leaves(step, ready)
                         ready = step = held = cur_roots = None
-                        if last and k in root_outs:
-                            _drop_chunk(k)
+                        if last:
+                            _drop_root_chunk(k)
                     if last and on_chunk is not None:
                         on_chunk(ChunkContext(k, active, tags))
                 self._trial_run.end_block()
@@ -1602,7 +1599,8 @@ class HierarchicalSearch:
                                   if unit_row[u] is not None]
                     root_batch.bank.release_series(keep_templates=later_rows)
                     if not later_rows:
-                        kept_chunks.clear()
+                        for entry in root_cache.values():
+                            entry[1] = False
                 else:
                     _core.map_keep(max(0, int(self.memory_budget) - _root_mem()))
                 # The bound (memory_budget): the budget, or a block of one unit above it as

@@ -372,6 +372,7 @@ def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
     has_maps = sys.platform != "win32"
     prev_keep = _core.map_keep(0)
     try:
+        _core.trim_caches()
         base_cnt, base_bytes = _core.map_stats()[:2]
         n, nt, nblocks = 1024, 4, 64  # 64 * 1024 * 4 = 256 KiB -> mapped corr_fwd_tab buffers on every ISA
         rng = np.random.default_rng(4201)
@@ -440,13 +441,14 @@ def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
         bank = mf.TimeDomainFilterBank(
             taps, cnts, engine="hier", threshold=100.0, binsize=64,
             data_sample_rate=256.0, tap_sample_rate=256.0, fft_lengths=(256,),
+            device="cpu",
         )
         td_ser = rng.standard_normal(4096).astype(np.float32)
         res1 = bank.filter_series(td_ser, windows=[(256, 3072)], binsize=64, threshold=100.0, template_index=0)
-        gc.collect()
+        bank_maps = _core.map_stats()[:2]
         _core.trim_heap()
         _core.trim_caches()
-        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
+        assert _core.map_stats()[:2] <= bank_maps
 
         # Subsequent calls after trimming caches must work identically.
         spec_out2 = np.empty((3, 256), dtype=np.complex64)
@@ -456,5 +458,10 @@ def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
         assert len(res1) == len(res2)
         for arr1, arr2 in zip(res1, res2):
             np.testing.assert_array_equal(arr1, arr2)
+
+        del bank
+        gc.collect()
+        _core.trim_caches()
+        assert _core.map_stats()[:2] == (base_cnt, base_bytes)
     finally:
         _core.map_keep(prev_keep)

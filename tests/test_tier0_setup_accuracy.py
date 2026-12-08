@@ -1535,6 +1535,7 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
     del hf_rec
 
     # A5 & A6: mixed-size run_series_batch_sparse leaves no dangling dspec and keeps map_stats invariant.
+    _core.trim_caches()
     _core.map_keep(0)
     before_maps = _core.map_stats()[:2]
     rng = np.random.default_rng(7703)
@@ -1560,6 +1561,7 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
     assert len(out_batch) == 2
     del out_batch, p_small, p_big, pl
     gc.collect()
+    _core.trim_caches()
     _core.map_keep(0)
     assert _core.map_stats()[:2] == before_maps
 

@@ -428,16 +428,15 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     out = np.asarray(alphas, dtype=np.float64).copy()
     if not np.any(sizes > 1):
         return out
-    cid = np.repeat(np.arange(sizes.size, dtype=np.int32), sizes)
-    multi = np.flatnonzero(sizes[cid] > 1)
-    t_m = members[multi]
-    cid_m = cid[multi]
-    v_c_all = np.sum(
-        (bvecs.real * bvecs.real + bvecs.imag * bvecs.imag) * W32[None, :],
-        axis=1,
-        dtype=np.float64,
+    multi_cids = np.flatnonzero(sizes > 1)
+    m_sizes = sizes[multi_cids]
+    t_m = members[np.repeat(sizes > 1, sizes)]
+    b_multi = bvecs[multi_cids]
+    w64 = np.asarray(W32, dtype=np.float64)
+    v_c = np.repeat(
+        np.dot(b_multi.real.astype(np.float64) ** 2 + b_multi.imag.astype(np.float64) ** 2, w64),
+        m_sizes,
     )
-    v_c = v_c_all[cid_m]
     reach = min(R, int(lag_pad) * R)
     max_mag2 = np.empty(out.size, dtype=np.float64)
     bvecs_c = (bvecs if (isinstance(bvecs, np.ndarray) and bvecs.dtype == np.complex64
