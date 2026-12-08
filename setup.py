@@ -119,10 +119,10 @@ SOURCES = (
     [("src/kernel.cc", CXX + ARCH, DEFS + AVX1), ("src/gate16.cc", CXX + ARCH, DEFS),
      ("src/gauss.cc", CXX + ARCH, DEFS + AVX1), ("src/records.cc", CXX + ARCH, DEFS),
      ("src/tier0.cc", CXX + ARCH, DEFS + AVX1),
-     # every product and sum its own operation: a group's result is the same in any vector lane
-     ("src/tier0_mwu.cc", CXX + ARCH + ["-ffp-contract=off"], DEFS),
+     # float32/FMA Tier-0 clustering kernels
+     ("src/tier0_mwu.cc", CXX + ARCH, DEFS),
+     ("src/tier0_pass.cc", CXX + ARCH, DEFS),
      # numpy's arithmetic, operation for operation
-     ("src/tier0_pass.cc", CXX + ARCH + ["-ffp-contract=off"], DEFS),
      ("src/tier0_match.cc", CXX + ARCH + ["-ffp-contract=off"], DEFS),
      ("src/tier0_prep.cc", CXX + ARCH + ["-ffp-contract=off"], DEFS)]
     + ([("src/kernel_avx1.cc", CXX + AVX1_ARCH, DEFS + AVX1)] if AVX1 else [])

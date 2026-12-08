@@ -1077,12 +1077,12 @@ class TimeDomainFilterBank:
             n_valid = int(chosen_N - l_data_max + 1)
 
             donor = getattr(self, '_tap_donor', None)
+            taps_dtype = (self._raw_taps.dtype if self._raw_taps is not None else
+                          (np.complex64 if self.complex_taps else np.float32))
+            group_taps = _mapped_zeros((T, orig_taps_max), dtype=taps_dtype)
             if self._raw_taps is not None and self._raw_taps.shape[1] >= orig_taps_max:
-                group_taps = np.ascontiguousarray(self._raw_taps[tmpl_indices, :orig_taps_max])
+                np.take(self._raw_taps[:, :orig_taps_max], tmpl_indices, axis=0, out=group_taps)
             else:
-                group_taps = np.zeros((T, orig_taps_max), dtype=self._raw_taps.dtype
-                                      if self._raw_taps is not None else
-                                      (np.complex64 if self.complex_taps else np.float32))
                 for r, g_idx in enumerate(tmpl_indices):
                     cnt = min(int(self.tap_counts[g_idx]), orig_taps_max)
                     if self._taps_list is not None:
@@ -1916,11 +1916,12 @@ class TimeDomainFilterBank:
                 # a further profile of loaded templates: its compiled plan, which reads the
                 # first one's templates
                 g.plan._ensure()
-            # Solve the plan's thresholds now, with the rest of the calibration: left to the
-            # first filtering call, a chain whose plan the choice did not already hold (one
-            # with second-tier shared screeners) solves them inside that call.
+            # Configure and cache direct prices, apply offsets/thresholds/clusters, and free
+            # unused tier copies now so per-group setup finishes before filtering starts.
             if g.is_hier and g.plan.device.kind == "cpu" and g.plan._pending_ref is not None:
-                g.plan._resolve()
+                if getattr(g.plan, "_taps", None) is not None and "_want_real" not in g.plan.__dict__:
+                    g.plan._want_real = bool(g.plan._taps[2])
+                g.plan._execution_plan()
 
     def set_reference_from_template(
         self,

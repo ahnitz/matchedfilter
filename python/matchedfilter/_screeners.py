@@ -168,6 +168,20 @@ def _band_slots(vectors, band, k0, k_lo):
     return out
 
 
+def _unwrap_band_slots(specs, band, k0, k_lo, length):
+    """Unwrap slot-aligned screener spectra ``(nc, band)`` back into ``(nc, length)`` bins."""
+    if k0 <= 0:
+        return np.ascontiguousarray(specs[:, :length], dtype=np.complex64)
+    out = np.empty((specs.shape[0], length), dtype=np.complex64)
+    first_slot = k_lo & (band - 1)
+    first = min(length, band - first_slot)
+    if first > 0:
+        out[:, :first] = specs[:, first_slot:first_slot + first]
+    if length > first:
+        out[:, first:] = specs[:, :length - first]
+    return out
+
+
 def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_arity=4,
                              pass2=None):
     """Build hierarchical Tier-0 screener banks up to ``max_arity`` (``k <= 2, 4, 8, 16``).
@@ -410,21 +424,178 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     numpy.ndarray
         ``(nt,)`` float64 retentions, at most 1.
     """
-    cid = np.repeat(np.arange(offsets.size - 1), np.diff(offsets))
-    sizes = np.diff(offsets)[cid]
+    sizes = np.diff(offsets)
     out = np.asarray(alphas, dtype=np.float64).copy()
-    multi = np.flatnonzero(sizes > 1)
-    if multi.size == 0:
+    if not np.any(sizes > 1):
         return out
+    cid = np.repeat(np.arange(sizes.size, dtype=np.int32), sizes)
+    multi = np.flatnonzero(sizes[cid] > 1)
     t_m = members[multi]
-    B64 = bvecs[cid[multi]]
-    v_c = np.sum((B64.real * B64.real + B64.imag * B64.imag) * W32[None, :], axis=1, dtype=np.float64)
+    cid_m = cid[multi]
+    v_c_all = np.sum(
+        (bvecs.real * bvecs.real + bvecs.imag * bvecs.imag) * W32[None, :],
+        axis=1,
+        dtype=np.float64,
+    )
+    v_c = v_c_all[cid_m]
     reach = min(R, int(lag_pad) * R)
-    taus64 = exp_all64[R - reach:R + reach + 1]
-    prod64 = B64.conj() * WC64[t_m]
-    ov = np.max(np.abs(prod64 @ taus64.T), axis=1).astype(np.float64) / np.sqrt(np.maximum(v_c, 1e-300))
+    max_mag2 = np.empty(out.size, dtype=np.float64)
+    bvecs_c = (bvecs if (isinstance(bvecs, np.ndarray) and bvecs.dtype == np.complex64
+                         and bvecs.flags.c_contiguous) else np.ascontiguousarray(bvecs, dtype=np.complex64))
+    wc_c = (WC64 if (isinstance(WC64, np.ndarray) and WC64.dtype == np.complex64
+                     and WC64.flags.c_contiguous) else np.ascontiguousarray(WC64, dtype=np.complex64))
+    exp_c = (exp_all64 if (isinstance(exp_all64, np.ndarray) and exp_all64.dtype == np.complex64
+                           and exp_all64.flags.c_contiguous) else np.ascontiguousarray(exp_all64, dtype=np.complex64))
+    off_c = (offsets if (isinstance(offsets, np.ndarray) and offsets.dtype == np.int32
+                         and offsets.flags.c_contiguous) else np.ascontiguousarray(offsets, dtype=np.int32))
+    mem_c = (members if (isinstance(members, np.ndarray) and members.dtype == np.int32
+                         and members.flags.c_contiguous) else np.ascontiguousarray(members, dtype=np.int32))
+    _core.tier0_retention(
+        bvecs_c,
+        wc_c,
+        exp_c,
+        off_c,
+        mem_c,
+        int(R),
+        int(reach),
+        max_mag2,
+    )
+    ov = np.sqrt(max_mag2[t_m]) / np.sqrt(np.maximum(v_c, 1e-300))
     out[t_m] = np.minimum(1.0, np.sqrt(v_c / v[t_m]) * ov)
     return out
+
+
+def reprice_tier0_cluster(donor, spectra, power, n, band, k0=0, min_alpha=0.85,
+                          max_alpha_drop=0.04):
+    """Re-normalize a donor ``Tier0Cluster`` and measure its retentions under a target profile.
+
+    Performs lightweight band setup (skipping unit-vector sorting), rescales each multi-member
+    screener so its variance under the target profile weights matches its members' mean
+    variance, replaces singleton screeners with the target profile's exact scaled templates,
+    recomputes exact member retentions via :func:`_screener_retention`, and rejects poor matches.
+
+    Parameters
+    ----------
+    donor : Tier0Cluster
+        Screener cluster built under a reference profile with matching ``band`` and ``k0``.
+    spectra : array_like
+        Complex frequency-domain template bank of shape ``(nt, k_bins)``.
+    power : array_like
+        Expected nonnegative filter-output power profile of length ``n``.
+    n : int
+        Full fine FFT block length.
+    band : int
+        Tier-0 coarse FFT band length.
+    k0 : int, optional
+        Starting fine bin offset of Tier 0 (default ``0``).
+    min_alpha : float or None, optional
+        Minimum allowed effective and worst-member retention (default ``0.85``; ``None``
+        disables this check).
+    max_alpha_drop : float or None, optional
+        Maximum allowed retention drop relative to ``donor.alpha`` (default ``0.04``; ``None``
+        disables this check).
+
+    Returns
+    -------
+    Tier0Cluster or None
+        Repriced screener cluster under the target profile, or ``None`` if incompatible or
+        rejected by retention guards.
+    """
+    if donor is None:
+        return None
+    n, b0, k0 = int(n), int(band), int(k0)
+    H = np.asarray(spectra)
+    if H.ndim != 2 or H.shape[0] < 2 or b0 < 1 or b0 >= n // 2 or n % b0 != 0:
+        return None
+    nt = int(H.shape[0])
+    offsets = np.asarray(donor.offsets, dtype=np.int32)
+    members = np.asarray(donor.members, dtype=np.int32)
+    nc = int(offsets.size) - 1
+    if (offsets.ndim != 1 or nc < 1 or int(offsets[0]) != 0 or int(offsets[-1]) != nt
+            or members.shape != (nt,) or np.asarray(donor.specs).shape != (nc, b0)):
+        return None
+    sizes = offsets[1:] - offsets[:-1]
+    if np.any(sizes < 1):
+        return None
+
+    # Lightweight target-profile band setup (no U64 unit vectors or frequency sort).
+    p = _norm_profile(np.asarray(power, dtype=np.float32), n)
+    k_lo, k_hi = _band_slice(n, b0, k0)
+    length = k_hi - k_lo
+    if length <= 0 or k_hi > H.shape[1]:
+        return None
+    p_band = p[k_lo:k_hi]
+    total = float(p_band.sum())
+    if total <= 0.0:
+        return None
+    H_band = np.ascontiguousarray(H[:, k_lo:k_hi], dtype=np.complex128)
+    C = np.empty((nt, length), dtype=np.complex128)
+    W = np.empty(length, dtype=np.float64)
+    v = np.empty(nt, dtype=np.float64)
+    valid = np.empty(nt, dtype=np.bool_)
+    inv_sqrt_v = np.empty(nt, dtype=np.float64)
+    sqrt_W = np.empty(length, dtype=np.float64)
+    WC64 = np.empty((nt, length), dtype=np.complex64)
+    if _core.tier0_band(H_band, np.ascontiguousarray(p_band, dtype=np.float64),
+                        1.0 / math.sqrt(total), C, W, v, valid.view(np.uint8), inv_sqrt_v,
+                        sqrt_W, WC64) != 0:
+        return None
+    if int(np.count_nonzero(valid)) < 2:
+        return None
+    W32 = W.astype(np.float32)
+    R, _, _, exp_all64, _, _, _, _, _ = _lag_tables(n, k_lo, k_hi, b0)
+
+    bvecs = _unwrap_band_slots(donor.specs, b0, k0, k_lo, length)
+    new_bvecs = np.empty_like(bvecs)
+
+    # Singletons take the target profile's exact scaled template directly.
+    single_idx = np.flatnonzero(sizes == 1)
+    if single_idx.size > 0:
+        new_bvecs[single_idx] = C[members[offsets[:-1][single_idx]]].astype(np.complex64)
+
+    # Multi-member screeners require all members to be valid and rescale to unit-noise parity.
+    multi_idx = np.flatnonzero(sizes >= 2)
+    if multi_idx.size > 0:
+        cid = np.repeat(np.arange(nc, dtype=np.int32), sizes)
+        in_multi = sizes[cid] >= 2
+        if not np.all(valid[members[in_multi]]):
+            return None
+        bvecs_m = bvecs[multi_idx]
+        v_c = np.sum(
+            (bvecs_m.real * bvecs_m.real + bvecs_m.imag * bvecs_m.imag) * W32[None, :],
+            axis=1,
+            dtype=np.float64,
+        )
+        if not np.all(np.isfinite(v_c) & (v_c > 0.0)):
+            return None
+        cluster_v_sum = np.add.reduceat(v[members], offsets[:-1])
+        target_v = cluster_v_sum[multi_idx] / sizes[multi_idx]
+        if not np.all(np.isfinite(target_v) & (target_v > 0.0)):
+            return None
+        new_bvecs[multi_idx] = (bvecs_m * np.sqrt(target_v / v_c)[:, None]).astype(np.complex64)
+
+    specs_out = _band_slots(new_bvecs, b0, k0, k_lo)
+    alphas = _screener_retention(
+        new_bvecs, offsets, members, np.ones(nt, dtype=np.float64), int(donor.lag_pad),
+        W32, WC64, exp_all64, int(R), v,
+    )
+    if not np.all(np.isfinite(alphas)):
+        return None
+    raw_a = float(np.mean(alphas) - 0.5 * np.std(alphas))
+    eff_a = max(0.5, min(1.0, math.floor(raw_a * 200.0 + 1e-9) / 200.0))
+    if min_alpha is not None and (eff_a < float(min_alpha) or float(np.min(alphas)) < float(min_alpha)):
+        return None
+    if max_alpha_drop is not None and eff_a < float(donor.alpha) - float(max_alpha_drop):
+        return None
+    return Tier0Cluster(
+        specs=specs_out,
+        offsets=offsets,
+        members=members,
+        lag_pad=int(donor.lag_pad),
+        ratio=float(donor.ratio),
+        alpha=eff_a,
+        member_alphas=np.asarray(alphas, dtype=np.float32),
+    )
 
 
 #: Smallest member retention a Tier-1 sub-screener may have (cluster_tier1_from_tier0).

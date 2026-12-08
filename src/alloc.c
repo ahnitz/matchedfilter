@@ -16,6 +16,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include "alloc.h"
 
 #if AP_HAVE_MAP
@@ -298,6 +301,12 @@ size_t ap_map_keep(size_t limit) {
 #else
   (void)limit;
   return 0;
+#endif
+}
+
+void ap_heap_trim(void) {
+#ifdef __GLIBC__
+  malloc_trim(0);
 #endif
 }
 

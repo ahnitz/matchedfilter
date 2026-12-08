@@ -54,7 +54,9 @@ typedef struct ap_mf_plan ap_mf_plan;
 
 ap_mf_plan *ap_mf_create(size_t n, int ndata, int ntmpl);
 ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl);
+ap_mf_plan *ap_mf_create_pairbatch_sparse(size_t n, int ndata, int ntmpl);
 void        ap_mf_destroy(ap_mf_plan *p);
+void        ap_mf_trim_caches(void);
 size_t      ap_mf_nbins(const ap_mf_plan *p, size_t binsize, size_t start, size_t end);
 /* The heap bytes the plan holds now: the allocator's size of every block it owns, buffers
    made on first use included once they exist, and its transform plans'. */
@@ -215,9 +217,12 @@ typedef struct ap_hmf_plan ap_hmf_plan;
 ap_hmf_plan *ap_hmf_create_chain(size_t n, size_t k, int ndata, int ntmpl,
                                  const size_t *bands, int ntiers, int series_group);
 /* A plan of the same templates as `owner` (same n, k, template count and data rows) with a
-   chain of its own, reading owner's full-resolution templates, half-spectrum templates and
-   taps instead of holding copies: the templates of a bank calibrated for several noise
-   profiles exist once. owner must outlive it; NULL where the two cannot share. */
+   chain of its own, reading owner's full-resolution templates, half-spectrum templates,
+   matching coarse tier stores, FFT kernels, and taps instead of holding copies: the
+   templates of a bank calibrated for several noise profiles exist once. owner must outlive
+   it, and owner and its shared children must execute sequentially (e.g. on one thread or
+   via ap_hmf_run_series_batch_sparse), not concurrently across threads; NULL where the two
+   cannot share. */
 ap_hmf_plan *ap_hmf_create_chain_shared(ap_hmf_plan *owner, size_t n, size_t k, int ndata, int ntmpl,
                                         const size_t *bands, int ntiers, int series_group);
 /* One finite threshold per tier, in coarse-output units; a negative value
@@ -257,6 +262,8 @@ int ap_hmf_get_q15(const ap_hmf_plan *p);
 int ap_hmf_q15_stats(const ap_hmf_plan *p, long *passed, unsigned long long *ticks);
 int ap_hmf_set_hermitian(ap_hmf_plan *p, int hermitian);
 void         ap_hmf_destroy(ap_hmf_plan *p);
+/* Release transient thread-local execution buffers held for idle threads. */
+void         ap_hmf_trim_caches(void);
 /* The heap bytes the plan holds now, as ap_mf_nbytes counts them: its own blocks, its tiers',
    screeners' and refine's plans, and its transform plans. What it reads from the plan it
    shares templates with (ap_hmf_create_chain_shared) is that plan's, not counted here. */
@@ -296,6 +303,7 @@ int    ap_hmf_set_reference(ap_hmf_plan *p, const float *power);
    caller's buffer may be reused or freed once this returns. */
 int    ap_hmf_set_data    (ap_hmf_plan *p, int d, const float *spec);
 int    ap_hmf_set_template(ap_hmf_plan *p, int t, const float *spec);
+int    ap_hmf_set_template_opts(ap_hmf_plan *p, int t, const float *spec, int skip_tier0);
 
 /* Same arguments and same output layout as ap_mf_run. */
 int ap_hmf_run(ap_hmf_plan *p, int d0, int nd, int t0, int nt,

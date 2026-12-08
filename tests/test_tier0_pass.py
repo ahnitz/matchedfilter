@@ -153,10 +153,10 @@ def test_a_pass_matches_the_numpy_implementation(seed, s_step):
     assert count == len(accepted) and nc == len(v_out) and reach == max(dl_out)
     assert out["offsets"][:nc + 1].tolist() == offsets and out["members"].tolist() == members
     assert out["dl"][:nc].tolist() == dl_out
-    # equal to rounding: numpy's complex modulus is not the same on every machine
-    np.testing.assert_allclose(out["vecs"][:nc], vecs, rtol=0, atol=1e-11)
+    # Screener synthesis runs in float32 + FMA; matches float64 NumPy reference within float32 rounding.
+    np.testing.assert_allclose(out["vecs"][:nc], vecs, rtol=0, atol=2e-3)
     np.testing.assert_allclose(out["v"][:nc], v_out, rtol=1e-12)
-    np.testing.assert_allclose(out["alphas"], want_alphas, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(out["alphas"], want_alphas, rtol=0, atol=5e-4)
 
 
 def test_a_pass_that_accepts_nothing_says_so():
@@ -281,3 +281,226 @@ def test_the_pair_level_gives_up_as_the_numpy_code_did():
                       np.empty(0, np.int64))[0] == 0
     with pytest.raises(ValueError):                          # a template in two pairs
         _run_pairs(C, inv_sqrt_v, v, W, exp_all, s_step, 0.5, 100, pa, np.where(pb == 3, 1, pb).astype(np.int32), pdl)
+
+
+def test_tier0_pass_cross_isa_and_subnormal_variance():
+    """tier0_pass (float32+FMA refine & MWU) agrees across ISAs and avoids NaN on subnormal variances."""
+    import matchedfilter as mf
+
+    nt, nc, K, R, s_step = 8, 4, 37, 8, 2
+    rng = np.random.default_rng(2025)
+    W = np.full(K, 1.0, dtype=np.float64)
+    k_idx = np.arange(K, dtype=np.float64)
+    n_ff = R * K * 2
+    all_dls = np.arange(-R, R + 1, dtype=np.int64)
+    exp_all = np.exp((-2j * np.pi / n_ff) * (all_dls[:, None] * k_idx[None, :])).astype(np.complex128)
+    dls = np.ascontiguousarray(all_dls[::s_step], dtype=np.int64)
+    shifts64 = np.ascontiguousarray(exp_all[::s_step].astype(np.complex64))
+
+    C = np.zeros((nt, K), dtype=np.complex128)
+    for g in range(4):
+        base = np.exp(1j * (1.2 * g * (k_idx / K) ** 2 + rng.uniform(0, 2 * np.pi)))
+        for j in range(2):
+            idx = 2 * g + j
+            drift = (0.01 if g == 0 else 0.15) * j * (k_idx / K)
+            vec = base * np.exp(1j * drift - (2j * np.pi * j / n_ff) * k_idx)
+            C[idx] = vec / np.linalg.norm(vec)
+
+    v = np.ones(nt, dtype=np.float64)
+    inv_sqrt_v = 1.0 / np.sqrt(v)
+    cur = np.ascontiguousarray(C[::2], dtype=np.complex128)
+    cur_v = np.full(nc, 2.0, dtype=np.float64)
+    inv_sqrt_vc = 1.0 / np.sqrt(cur_v)
+    cur_dl = np.zeros(nc, dtype=np.int64)
+    cur_offsets = np.arange(0, nt + 1, 2, dtype=np.int32)
+    cur_members = np.arange(nt, dtype=np.int32)
+    ca = np.array([0, 2], dtype=np.int64)
+    cb = np.array([1, 3], dtype=np.int64)
+    cdl = np.array([0, 0], dtype=np.int64)
+
+    ref_alphas = None
+    try:
+        for target in mf.targets():
+            mf.set_target(target)
+            out_v = np.empty((nc, K), dtype=np.complex128)
+            out_var = np.empty(nc, dtype=np.float64)
+            out_dl = np.empty(nc, dtype=np.int64)
+            out_off = np.empty(nc + 1, dtype=np.int32)
+            out_mem = np.empty(nt, dtype=np.int32)
+            out_al = np.ones(nt, dtype=np.float64)
+            cnt, _ = _core.tier0_pass(
+                C, inv_sqrt_v, v, W, exp_all, shifts64, dls, s_step - 1, cur, inv_sqrt_vc, cur_v, cur_dl,
+                cur_offsets, cur_members, ca, cb, cdl, 4, 0.90, out_v, out_var, out_dl, out_off, out_mem, out_al,
+            )
+            assert cnt == 2
+            assert np.all(np.isfinite(out_al)) and np.all(out_al >= 0.90)
+            if ref_alphas is None:
+                ref_alphas = out_al.copy()
+            else:
+                np.testing.assert_allclose(out_al, ref_alphas, rtol=0.0, atol=5e-4)
+    finally:
+        mf.set_target(None)
+
+    # Verify subnormal template variances (< float32 min normal 1.4e-45) do not produce NaN.
+    v_sub = np.full(nt, 1e-50, dtype=np.float64)
+    C_sub = C * np.sqrt(1e-50)
+    inv_sub = 1.0 / np.sqrt(v_sub)
+    cur_sub = np.ascontiguousarray(C_sub[::2], dtype=np.complex128)
+    cur_v_sub = np.full(nc, 2e-50, dtype=np.float64)
+    inv_vc_sub = 1.0 / np.sqrt(cur_v_sub)
+    out_v = np.empty((nc, K), dtype=np.complex128)
+    out_var = np.empty(nc, dtype=np.float64)
+    out_dl = np.empty(nc, dtype=np.int64)
+    out_off = np.empty(nc + 1, dtype=np.int32)
+    out_mem = np.empty(nt, dtype=np.int32)
+    out_al = np.ones(nt, dtype=np.float64)
+    cnt_sub, _ = _core.tier0_pass(
+        C_sub, inv_sub, v_sub, W, exp_all, shifts64, dls, s_step - 1, cur_sub, inv_vc_sub, cur_v_sub, cur_dl,
+        cur_offsets, cur_members, ca, cb, cdl, 4, 0.90, out_v, out_var, out_dl, out_off, out_mem, out_al,
+    )
+    assert cnt_sub == 2 and np.all(np.isfinite(out_al)) and np.all(out_al <= 1.0)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("length", [15, 16, 31, 64, 128])
+@pytest.mark.parametrize("lag_pad", [0, 1])
+def test_tier0_retention_simd_parity_across_targets(target, length, lag_pad):
+    """_core.tier0_retention matches vectorized complex64 matrix multiply across targets and edge lengths."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        rng = np.random.default_rng(3100 + length * 7 + lag_pad)
+        nt, R = 29, 8
+        offsets = np.array([0, 1, 4, 5, 11, 12, 20, 29], dtype=np.int32)
+        nc = offsets.size - 1
+        members = rng.permutation(nt).astype(np.int32)
+        bvecs = (rng.standard_normal((nc, length)) + 1j * rng.standard_normal((nc, length))).astype(np.complex64)
+        wc = (rng.standard_normal((nt, length)) + 1j * rng.standard_normal((nt, length))).astype(np.complex64)
+        k = np.arange(length, dtype=np.float64)
+        exp_all64 = np.ascontiguousarray(
+            np.exp((-2j * np.pi / 512) * (np.arange(-R, R + 1)[:, None] * k[None, :])),
+            dtype=np.complex64,
+        )
+        reach = min(R, lag_pad * R)
+        got = np.full(nt, -1.0, dtype=np.float64)
+        _core.tier0_retention(bvecs, wc, exp_all64, offsets, members, R, reach, got)
+
+        cid = np.repeat(np.arange(nc), np.diff(offsets))
+        sizes = np.diff(offsets)[cid]
+        taus = exp_all64[R - reach:R + reach + 1]
+        for pos in range(nt):
+            t = int(members[pos])
+            if sizes[pos] <= 1:
+                assert got[t] == 0.0
+            else:
+                z = (bvecs[int(cid[pos])].conj() * wc[t]) @ taus.T
+                want = float(np.max(z.real * z.real + z.imag * z.imag))
+                np.testing.assert_allclose(got[t], want, rtol=2e-5, atol=1e-5)
+
+        with pytest.raises(ValueError):
+            _core.tier0_retention(bvecs, wc, exp_all64, offsets, members, R, R + 1, got)
+        bad_off = offsets.copy()
+        bad_off[2] = 0
+        with pytest.raises(ValueError):
+            _core.tier0_retention(bvecs, wc, exp_all64, bad_off, members, R, reach, got)
+    finally:
+        mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("K", [128, 133])
+@pytest.mark.parametrize("half_span", [0, 1, 3])
+def test_tier0_pair_level_tiled_matches_reference(target, K, half_span):
+    """_core.tier0_pair_level across >64-pair tiles and SIMD tails matches exact complex128 reference."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        rng = np.random.default_rng(4200 + K + half_span)
+        nt, R = 320, 8
+        k = np.arange(K, dtype=np.float64)
+        W = rng.uniform(0.5, 2.0, K)
+        exp_all = np.exp((-2j * np.pi / 1024) * (np.arange(-R, R + 1)[:, None] * k[None, :]))
+        C = np.empty((nt, K), np.complex128)
+        for t in range(nt // 2):
+            base = np.exp(1j * (rng.uniform(0, 2 * np.pi) + 25.0 * ((t + 1) / (nt // 2)) * (k / K) ** 2))
+            C[2 * t] = base + 0.08 * (rng.standard_normal(K) + 1j * rng.standard_normal(K))
+            dl = int(rng.integers(-4, 5))
+            noise = (0.06 if t % 5 != 0 else (0.58 if t == 1 else 0.75)) * (
+                rng.standard_normal(K) + 1j * rng.standard_normal(K)
+            )
+            C[2 * t + 1] = (base + noise) * exp_all[R + dl]
+        v = np.sum((C.real ** 2 + C.imag ** 2) * W, axis=1)
+        inv_sqrt_v = 1.0 / np.sqrt(v)
+        pa = np.arange(0, nt, 2, dtype=np.int32)
+        pb = np.arange(1, nt, 2, dtype=np.int32)
+        assert pa.size == 160
+        pdl = rng.integers(-6, 7, pa.size).astype(np.int64)
+
+        want = _pair_reference(C, inv_sqrt_v, v, W, exp_all, half_span + 1, 0.85, nt, pa, pb, pdl)
+        assert want is not None
+        vecs_w, v_w, dl_w, off_w, mem_w, alpha_w = want
+
+        vecs = np.empty((nt, K), np.complex128)
+        v_out = np.empty(nt)
+        dl_out = np.empty(nt, np.int64)
+        off = np.empty(nt + 1, np.int32)
+        mem = np.empty(nt, np.int32)
+        alphas = np.empty(nt)
+        nc, reach = _core.tier0_pair_level(
+            C, inv_sqrt_v, v, W, exp_all, half_span, 0.85, nt, pa, pb, pdl,
+            vecs, v_out, dl_out, off, mem, alphas,
+        )
+        assert nc == len(v_w) and reach == max(dl_w)
+        assert off[:nc + 1].tolist() == off_w and mem.tolist() == mem_w
+        assert dl_out[:nc].tolist() == dl_w
+        np.testing.assert_allclose(vecs[:nc], vecs_w, rtol=0, atol=1e-11)
+        np.testing.assert_allclose(v_out[:nc], v_w, rtol=1e-12)
+        np.testing.assert_allclose(alphas, alpha_w, rtol=0, atol=1e-11)
+    finally:
+        mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("reach", [0, 1, 2, 4, 8])
+@pytest.mark.parametrize("length", [13, 31])
+def test_tier0_retention_lag_unroll_exactness(target, reach, length):
+    """tier0_retention matches float64 reference across 4/2/1-lag unroll tails, ISAs, and NaN lanes."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        R = 8
+        nc, nt = 3, 7
+        rng = np.random.default_rng(6100 + reach * 37 + length)
+        bvecs = (rng.standard_normal((nc, length)) + 1j * rng.standard_normal((nc, length))).astype(np.complex64)
+        wc = (rng.standard_normal((nt, length)) + 1j * rng.standard_normal((nt, length))).astype(np.complex64)
+        exp_all = (rng.standard_normal((2 * R + 1, length)) + 1j * rng.standard_normal((2 * R + 1, length))).astype(np.complex64)
+        offsets = np.array([0, 3, 4, 7], dtype=np.int32)
+        members = np.array([4, 1, 6, 0, 2, 5, 3], dtype=np.int32)
+        got = np.empty(nt, dtype=np.float64)
+        _core.tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, got)
+
+        lags = exp_all[R - reach:R + reach + 1].astype(np.complex128)
+        for c in range(nc):
+            p0, p1 = int(offsets[c]), int(offsets[c + 1])
+            for p in range(p0, p1):
+                t = int(members[p])
+                if p1 - p0 <= 1:
+                    assert got[t] == 0.0
+                else:
+                    prod = np.conj(bvecs[c].astype(np.complex128)) * wc[t].astype(np.complex128)
+                    want = float(np.max(np.abs(lags @ prod) ** 2))
+                    np.testing.assert_allclose(got[t], want, rtol=1e-4, atol=1e-4)
+
+        if reach == 4 and length == 13:
+            for lane_off in (0, 1, 2, 3, 8):
+                ex_bad = exp_all.copy()
+                ex_bad[R - reach + lane_off, 0] = np.nan
+                got_bad = np.zeros(nt, dtype=np.float64)
+                _core.tier0_retention(bvecs, wc, ex_bad, offsets, members, R, reach, got_bad)
+                assert got_bad[0] == 0.0
+                assert np.all(np.isnan(got_bad[1:]))
+    finally:
+        mf.set_target(None)

@@ -209,11 +209,15 @@ static PyObject *bind_set(filter_view f,PyObject *args,int is_data){
   if(r<0) return PyErr_Format(PyExc_IndexError,"index %d out of range",i);
   Py_RETURN_NONE;
 }
-/* set_data_batch(i0, buffer) and set_template_batch(i0, buffer): rows i0, i0+1, ..., one per
-   whole spectrum the buffer holds. Returns None. */
+/* set_data_batch(i0, buffer) and set_template_batch(i0, buffer[, skip_tier0]): rows i0, i0+1, ...,
+   one per whole spectrum the buffer holds. Returns None. */
 static PyObject *bind_set_batch(filter_view f,PyObject *args,int is_data){
-  int i0; Py_buffer b;
-  if(!PyArg_ParseTuple(args,"iy*",&i0,&b)) return NULL;
+  int i0; Py_buffer b; int skip_tier0 = 0;
+  if(f.hier && !is_data){
+    if(!PyArg_ParseTuple(args,"iy*|p",&i0,&b,&skip_tier0)) return NULL;
+  } else {
+    if(!PyArg_ParseTuple(args,"iy*",&i0,&b)) return NULL;
+  }
   const Py_ssize_t len = is_data ? f.n : f.k;
   Py_ssize_t rowbytes = len*2*(Py_ssize_t)sizeof(float);
   if(rowbytes <= 0 || b.len < rowbytes || b.len % rowbytes != 0){
@@ -230,7 +234,9 @@ static PyObject *bind_set_batch(filter_view f,PyObject *args,int is_data){
   int r = 0;
   Py_BEGIN_ALLOW_THREADS
   for(int k=0;k<count;k++){
-    r = set_spectrum(&f,is_data,i0+k,ptr+(size_t)k*len*2);
+    r = (f.hier && !is_data && skip_tier0)
+        ? ap_hmf_set_template_opts(f.p,i0+k,ptr+(size_t)k*len*2,1)
+        : set_spectrum(&f,is_data,i0+k,ptr+(size_t)k*len*2);
     if(r < 0) break;
   }
   Py_END_ALLOW_THREADS
@@ -1274,7 +1280,7 @@ static PyMethodDef HMF_methods[]={
   {"set_data",(PyCFunction)HMF_set_data_g,METH_VARARGS,"set_data(i, buffer)"},
   {"set_template",(PyCFunction)HMF_set_template_g,METH_VARARGS,"set_template(i, buffer)"},
   {"set_data_batch",(PyCFunction)HMF_set_data_batch_g,METH_VARARGS,"set_data_batch(i0, buffer)"},
-  {"set_template_batch",(PyCFunction)HMF_set_template_batch_g,METH_VARARGS,"set_template_batch(i0, buffer)"},
+  {"set_template_batch",(PyCFunction)HMF_set_template_batch_g,METH_VARARGS,"set_template_batch(i0, buffer[, skip_tier0])"},
   {"set_reference",(PyCFunction)HMF_set_reference_g,METH_VARARGS,"set_reference(buffer|None)"},
   {"set_thresholds",(PyCFunction)HMF_set_thresholds_g,METH_VARARGS,"set_thresholds([t per tier]); negative = unconfigured"},
   {"set_hermitian",(PyCFunction)HMF_set_hermitian_g,METH_VARARGS,"set_hermitian(bool)"},
@@ -4597,6 +4603,36 @@ static PyObject *M_t2s_plans(PyObject *self, PyObject *args){
   return PyLong_FromLongLong(t2s_made);
 }
 
+static void t2s_trim_caches(void){
+  for(int i = 0; i < T2S_SLOTS; i++){
+    if(t2s_tab[i].busy) continue;
+    if(t2s_tab[i].plan) ap_destroy(t2s_tab[i].plan);
+    if(t2s_tab[i].buf) ap_free(t2s_tab[i].buf);
+    memset(&t2s_tab[i], 0, sizeof(t2s_tab[i]));
+  }
+}
+
+void ap_tier0_trim_scratch(void);
+void ap_tier0_pass_trim_scratch(void);
+
+static PyObject *M_trim_caches(PyObject *self, PyObject *args){
+  (void)self; (void)args;
+  ap_mf_trim_caches();
+  ap_hmf_trim_caches();
+  td_followup_trim_caches();
+  t2s_trim_caches();
+  ap_tier0_trim_scratch();
+  ap_tier0_pass_trim_scratch();
+  ap_heap_trim();
+  Py_RETURN_NONE;
+}
+
+static PyObject *M_trim_heap(PyObject *self, PyObject *args){
+  (void)self; (void)args;
+  ap_heap_trim();
+  Py_RETURN_NONE;
+}
+
 static int t2s_take(size_t n){
   const char *isa = ap_isa();
   int spare = -1;
@@ -5638,6 +5674,56 @@ static PyObject *M_tier0_units(PyObject *self,PyObject *args){
   return PyLong_FromLongLong(count);
 }
 
+int ap_tier0_retention_f32(const float *bvecs, const float *wc, const float *exp_all,
+                           const int32_t *offsets, const int32_t *members, long long nc,
+                           long long len, long long R, long long reach,
+                           double *out_max2);                           /* src/tier0.cc */
+/* tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, out_max2): measure peak
+   squared inner product over lags [-reach, reach] for every multi-member cluster template. */
+static PyObject *M_tier0_retention(PyObject *self,PyObject *args){
+  (void)self;
+  enum { iBV,iWC,iEX,iOF,iME, oM2, NUSED };
+  static const char *const fmt[NUSED]={"Zf","Zf","Zf","i","i","d"};
+  static const int ndim[NUSED]={2,2,2,1,1,1};
+  PyObject *o[NUSED];
+  Py_buffer b[NUSED];
+  long long R=0, reach=0;
+  if(!PyArg_ParseTuple(args,"OOOOOLLO",&o[iBV],&o[iWC],&o[iEX],&o[iOF],&o[iME],&R,&reach,&o[oM2]))
+    return NULL;
+  if(!tier0_buffers(o,b,NUSED,fmt,ndim,oM2)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer dtypes or dimensions");
+    return NULL;
+  }
+  const Py_ssize_t nc=b[iBV].shape[0], len=b[iBV].shape[1];
+  const Py_ssize_t nt=b[iWC].shape[0], nlag=b[iEX].shape[0];
+  int ok = len>=1 && nc>=0 && nt>=0 && R>=0 && reach>=0 && reach<=R && nlag==2*R+1
+       && b[iWC].shape[1]==len && b[iEX].shape[1]==len
+       && b[iOF].shape[0]==nc+1 && b[iME].shape[0]==nt && b[oM2].shape[0]==nt;
+  if(ok){
+    const int32_t *off=(const int32_t*)b[iOF].buf;
+    const int32_t *mem=(const int32_t*)b[iME].buf;
+    ok = off[0]==0;
+    for(Py_ssize_t c=0;c<nc && ok;c++) ok = off[c]<=off[c+1];
+    if(ok) ok = off[nc]<=nt;
+    for(Py_ssize_t p=0;p<off[nc] && ok;p++) ok = mem[p]>=0 && mem[p]<nt;
+  }
+  int rc=0;
+  if(ok){
+    Py_BEGIN_ALLOW_THREADS
+    rc=ap_tier0_retention_f32((const float*)b[iBV].buf,(const float*)b[iWC].buf,
+        (const float*)b[iEX].buf,(const int32_t*)b[iOF].buf,(const int32_t*)b[iME].buf,
+        (long long)nc,(long long)len,R,reach,(double*)b[oM2].buf);
+    Py_END_ALLOW_THREADS
+  }
+  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  if(!ok){
+    PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer shapes or indices");
+    return NULL;
+  }
+  if(rc<0) return PyErr_NoMemory();
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[]={
   {"backend",M_backend,METH_NOARGS,"backend() -> name of the selected kernel"},
   {"map_stats",M_map_stats,METH_NOARGS,"map_stats() -> (count, bytes, idle count, idle bytes): the library's large blocks live, each a mapping of its own (alloc.h), and their bytes; and the freed ones kept for reuse (map_keep) and theirs"},
@@ -5653,6 +5739,7 @@ static PyMethodDef methods[]={
   {"tier0_band",M_tier0_band,METH_VARARGS,"tier0_band(H, p, scale, C, w, v, valid, inv, sqrt_w, wc) -> 0 or -1: a bank's templates over a band prepared for the shared screeners"},
   {"tier0_units",M_tier0_units,METH_VARARGS,"tier0_units(x, var, take, sqrt_w, k_lo, inv, u, order) -> count: rows' unit vectors and the marked rows by mean in-band frequency"},
   {"tier0_pair_level",M_tier0_pair_level,METH_VARARGS,"tier0_pair_level(...) -> (nc, reach): the first level of the shared-screener merging, the templates' coherent pairs made clusters of two"},
+  {"tier0_retention",M_tier0_retention,METH_VARARGS,"tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, out_max2): SIMD template-to-screener lag retention scores"},
   {"tier0_mwu",M_tier0_mwu,METH_VARARGS,"tier0_mwu(U, counts, ref, w, steps, c_out, ov_out, plain=0): each group's shared screener (mean or minimax) and its members' overlaps"},
   {"running_records",M_running_records,METH_VARARGS,"running_records(a, e0, dir, L, d0, pos, val) -> count or -1: the running maximum's records of a[e0], a[e0 + dir], ... (L values) as (distance i + d0, sqrt value), simulate's (src/records.cc)"},
   {"records_within",M_records_within,METH_VARARGS,"records_within(pos, val, off, reach, out, at=None): per row the value (and pos) of its last record within reach (gatechain's window maxima)"},
@@ -5675,6 +5762,8 @@ static PyMethodDef methods[]={
   {"window_bin_keep",M_window_bin_keep,METH_VARARGS,"window_bin_keep(win_starts, binsize, t, s, v, keep, is_float) -> kept count, or -1 when not ordered by template then sample"},
   {"taps_to_spectra",M_taps_to_spectra,METH_VARARGS,"taps_to_spectra(taps, counts, n, max_taps, out_spectra, complex=False)"},
   {"_t2s_plans",M_t2s_plans,METH_NOARGS,"_t2s_plans() -> FFT plans taps_to_spectra has made (it keeps them per block length)"},
+  {"trim_caches",M_trim_caches,METH_NOARGS,"trim_caches() -> release idle C forward/followup/HMF/scratch caches and trim heap"},
+  {"trim_heap",M_trim_heap,METH_NOARGS,"trim_heap() -> return free glibc heap arenas to the OS when supported"},
   {NULL,NULL,0,NULL}};
 static struct PyModuleDef mod={PyModuleDef_HEAD_INIT,"matchedfilter._core",NULL,-1,methods};
 PyMODINIT_FUNC PyInit__core(void){

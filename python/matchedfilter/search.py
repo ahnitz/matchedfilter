@@ -1459,6 +1459,9 @@ class HierarchicalSearch:
                         est_need = grown + guess * g[kind] + fixed + rows
                         if est_need > self.memory_budget:
                             break
+                        root_mem = _root_mem()
+                        if root_mem <= self.memory_budget // 2 and est_need + root_mem > self.memory_budget:
+                            break
                         _evict_cached(self.memory_budget - est_need)
                         predicted = guess
                     elif kind in g and built_templates.get(kind, 0):
@@ -1631,6 +1634,7 @@ class HierarchicalSearch:
                         for node in self._inner_below(child):
                             del self._inner[id(node)]
                 self._chunk_plans.clear()
+                _core.trim_heap()
                 start = stop
         finally:
             # Whether the run ended or a hook, windows or an interrupt stopped it, nothing of
@@ -1655,7 +1659,11 @@ class HierarchicalSearch:
             self._chunk_plans.clear()
             self._block_nodes = set()
             self._trial_run = None
-            _core.map_keep(keep_before)
+            _gatedraws.release_draws()
+            _core.map_keep(0)
+            _core.trim_caches()
+            if keep_before:
+                _core.map_keep(keep_before)
 
     def _inner_nodes(self, node):
         """node (an Inner) and every inner node below it."""

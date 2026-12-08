@@ -237,3 +237,180 @@ def test_rejects_what_it_cannot_index():
             _run(bad[0], bad[1], v, Sr, Si, lags, 0.5, None, 2, 48)
     with pytest.raises(ValueError):
         _run(order, U, v, Sr, Si, lags, 0.5, np.ones(19, np.int32), 2, 48)
+
+
+@pytest.mark.parametrize("length", [3, 97])
+def test_pair_scores_permutation_nonmonotonic_and_odd_lengths(length):
+    """PairScores energy-ordered permutation preserves exact scores on non-monotonic and odd-length bands."""
+    import matchedfilter as mf
+
+    mc, nsh = 14, 9
+    k = np.arange(length, dtype=np.float64)
+    # Multi-peak high-frequency spectrum (descending energy perm != identity).
+    profile = 0.05 + np.exp(-0.5 * ((k - 0.72 * length) / max(1.0, 0.08 * length)) ** 2)
+    profile += 0.6 * (k == (length - 1)).astype(np.float64)
+    U = np.zeros((mc, length), dtype=np.complex64)
+    v = np.ones(mc, dtype=np.float64)
+    for t in range(mc):
+        shift = (t % 4) - 1
+        ph = 0.2 * (t // 4) * np.sin(0.3 * k) - (2.0 * np.pi * shift / max(length, 4)) * k
+        vec = np.sqrt(profile) * np.exp(1j * ph)
+        vec /= np.linalg.norm(vec)
+        U[t] = vec.astype(np.complex64)
+        v[t] = 1.0 + 0.03 * (t % 3)
+
+    dls = np.arange(-4, 5, dtype=np.float64)
+    shifts = np.exp((-2j * np.pi / max(length * 8, 32)) * (dls[:, None] * k[None, :])).astype(np.complex64)
+    ur = np.ascontiguousarray(U.real, dtype=np.float32)
+    ui = np.ascontiguousarray(U.imag, dtype=np.float32)
+    sr = np.ascontiguousarray(shifts.real, dtype=np.float32)
+    si = np.ascontiguousarray(shifts.imag, dtype=np.float32)
+
+    exact = np.zeros((mc, mc), dtype=np.float64)
+    U128 = U.astype(np.complex128)
+    S128 = shifts.astype(np.complex128)
+    for a in range(mc):
+        for b in range(a + 1, mc):
+            exact[a, b] = max(abs(np.vdot(U128[a], U128[b] * S128[s])) ** 2 for s in range(nsh))
+
+    try:
+        for target in mf.targets():
+            mf.set_target(target)
+            r2_0 = np.empty((mc, mc), dtype=np.float32)
+            bs_0 = np.empty((mc, mc), dtype=np.int32)
+            _core.tier0_pair_scores(ur, ui, sr, si, v, 0.0, r2_0, bs_0)
+            np.testing.assert_allclose(r2_0, exact, rtol=0.0, atol=2e-5)
+
+            r2_f = np.empty((mc, mc), dtype=np.float32)
+            bs_f = np.empty((mc, mc), dtype=np.int32)
+            _core.tier0_pair_scores(ur, ui, sr, si, v, 0.7, r2_f, bs_f)
+            above = exact >= 0.7 + 1e-4
+            np.testing.assert_allclose(r2_f[above], r2_0[above], rtol=0.0, atol=1e-6)
+            assert np.all(bs_f[above] == bs_0[above])
+            assert np.all(r2_f[exact < 0.7 - 1e-3] < 0.7)
+    finally:
+        mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("mc,length", [(1, 64), (2, 64), (15, 128), (16, 128), (17, 128), (33, 256), (65, 256)])
+def test_pair_scores_liveness_across_targets_and_sizes(target, mc, length):
+    """Per-(block, row) liveness pruning in ScoreBlocks matches exact complex dot products across ISAs."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        rng = np.random.default_rng(1200 + mc * 31 + length)
+        base_u = (rng.standard_normal((mc, length)) + 1j * rng.standard_normal((mc, length))).astype(np.complex64)
+        for i in range(mc):
+            if i % 5 == 1 and i > 0:
+                base_u[i] = (base_u[i - 1] + 0.05 * base_u[i]).astype(np.complex64)
+        norms = np.sqrt(np.sum(base_u.real ** 2 + base_u.imag ** 2, axis=1))
+        U = np.ascontiguousarray(base_u / norms[:, None], dtype=np.complex64)
+        Ur = np.ascontiguousarray(U.real, dtype=np.float32)
+        Ui = np.ascontiguousarray(U.imag, dtype=np.float32)
+        k = np.arange(length, dtype=np.float64)
+        lags = np.array([-4, -2, 0, 2, 4], dtype=np.float64)
+        S = np.exp((-2j * np.pi / 1024) * (lags[:, None] * k[None, :])).astype(np.complex64)
+        Sr = np.ascontiguousarray(S.real, dtype=np.float32)
+        Si = np.ascontiguousarray(S.imag, dtype=np.float32)
+        v = rng.uniform(0.88, 1.02, size=mc).astype(np.float64)
+        if mc >= 6:
+            v[5] = v[0] * 0.70
+
+        for floor in (0.72, 0.0):
+            out_r2 = np.empty((mc, mc), dtype=np.float32)
+            out_s = np.empty((mc, mc), dtype=np.int32)
+            _core.tier0_pair_scores(Ur, Ui, Sr, Si, v, float(floor), out_r2, out_s)
+
+            B = U[:, None, :] * S[None, :, :]
+            for a in range(mc):
+                for b in range(a + 1, mc):
+                    vmin, vmax = min(v[a], v[b]), max(v[a], v[b])
+                    if vmin < 0.85 * vmax:
+                        assert out_r2[a, b] == 0.0 and out_s[a, b] == 0
+                        continue
+                    dots = np.sum(np.conj(U[a])[None, :] * B[b], axis=1, dtype=np.complex128)
+                    mag2 = np.abs(dots) ** 2
+                    best_s = int(np.argmax(mag2))
+                    best_v = float(mag2[best_s])
+                    if best_v >= floor:
+                        np.testing.assert_allclose(out_r2[a, b], best_v, rtol=5e-5, atol=5e-5)
+                        assert int(out_s[a, b]) == best_s
+                    else:
+                        assert out_r2[a, b] < max(floor, 1e-4)
+    finally:
+        mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("length", [1, 3, 5, 7, 13, 64])
+def test_tier0_pair_scores_edge_and_size_cap(target, length):
+    """PairScores handles zero/trailing-zero bins and small lengths; tier0_match honors size_cap."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        mc, nsh = 10, 5
+        rng = np.random.default_rng(5100 + length)
+        ur = np.zeros((mc, length), dtype=np.float32)
+        ui = np.zeros((mc, length), dtype=np.float32)
+        sr = np.ones((nsh, length), dtype=np.float32)
+        si = np.zeros((nsh, length), dtype=np.float32)
+        v = np.ones(mc, dtype=np.float64)
+        r2 = np.empty((mc, mc), dtype=np.float32)
+        bs = np.empty((mc, mc), dtype=np.int32)
+
+        # All-zero bins (eff_len == 0) must return zeros cleanly.
+        _core.tier0_pair_scores(ur, ui, sr, si, v, 0.5, r2, bs)
+        assert not np.any(r2)
+        assert not np.any(bs)
+
+        # Populate only the first half of bins (leaving trailing zero-energy bins) with normalized pairs.
+        active = max(1, length // 2 + (length == 1))
+        angles = np.linspace(0.0, 2.0 * np.pi, length, endpoint=False)
+        for s in range(nsh):
+            ph = np.exp(-1j * (s - 2) * angles)
+            sr[s] = ph.real.astype(np.float32)
+            si[s] = ph.imag.astype(np.float32)
+        for b in range(mc):
+            vec = np.zeros(length, dtype=np.complex64)
+            raw = rng.standard_normal(active) + 1j * rng.standard_normal(active)
+            raw /= np.linalg.norm(raw)
+            vec[:active] = raw.astype(np.complex64)
+            ur[b] = vec.real
+            ui[b] = vec.imag
+        floor = 0.25
+        _core.tier0_pair_scores(ur, ui, sr, si, v, floor, r2, bs)
+
+        U_c = ur.astype(np.complex128) + 1j * ui.astype(np.complex128)
+        S_c = sr.astype(np.complex128) + 1j * si.astype(np.complex128)
+        for a in range(mc):
+            for b in range(a + 1, mc):
+                scores = [abs(np.sum(np.conj(U_c[a]) * U_c[b] * S_c[s])) ** 2 for s in range(nsh)]
+                want_s = int(np.argmax(scores))
+                want_r = scores[want_s]
+                if want_r >= floor:
+                    np.testing.assert_allclose(r2[a, b], want_r, rtol=1e-4, atol=1e-4)
+                    assert int(bs[a, b]) == want_s
+                elif r2[a, b] >= floor:
+                    pytest.fail(f"spurious score above floor: got {r2[a, b]} vs ref {want_r}")
+
+        # tier0_match over >=18 nodes tests whole-vector (>16 lanes) dead-row pre-pruning + partial masking.
+        nodes = 20
+        u_same = np.repeat(U_c[:1].astype(np.complex64), nodes, axis=0)
+        v_same = np.ones(nodes, dtype=np.float64)
+        order = np.arange(nodes, dtype=np.int64)
+        lags = np.arange(-2, 3, dtype=np.int64)
+        sizes = np.full(nodes, 3, dtype=np.int32)
+        sizes[16] = 2
+        sizes[17] = 2
+        out_a = np.empty(nodes // 2, dtype=np.int32)
+        out_b = np.empty(nodes // 2, dtype=np.int32)
+        out_dl = np.empty(nodes // 2, dtype=np.int64)
+        cnt = _core.tier0_match(order, u_same, v_same, sr, si, lags, 0.5, sizes, 4, 24, out_a, out_b, out_dl)
+        for i in range(cnt):
+            assert int(sizes[out_a[i]]) + int(sizes[out_b[i]]) <= 4
+        assert cnt == 1 and (int(out_a[0]), int(out_b[0])) == (16, 17)
+    finally:
+        mf.set_target(None)

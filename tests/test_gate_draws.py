@@ -529,3 +529,104 @@ def test_simulate_numerical_equivalence_across_isas():
         for k in ref:
             assert vals[k].shape == ref[k].shape, (isa, ref_isa, k)
             np.testing.assert_allclose(vals[k], ref[k], rtol=1e-5, atol=1e-5, err_msg=f"{isa} vs {ref_isa} {k}")
+
+
+def test_lazy_plan_does_not_pin_noise_arrays(monkeypatch):
+    """_LazyPlan FIFO bounding and release_draws() unpin cached noise_block_maxima arrays."""
+    from collections import deque
+    import gc as py_gc
+    import weakref
+    from matchedfilter import _signal_law as sl
+    from spectral_profiles import make_spectral_profile
+
+    n = 2048
+    k = np.arange(n, dtype=np.float64)
+    base = make_spectral_profile("aligo_o4_inspiral", n).astype(np.float64)
+    monkeypatch.setattr(gc, "_CHOICE_CACHE", type(gc._CHOICE_CACHE)())
+    monkeypatch.setattr(gc, "_PENDING_PLANS", deque())
+    monkeypatch.setattr(gd, "_NOISE_CACHE", type(gd._NOISE_CACHE)())
+    monkeypatch.setattr(gd, "_SIGNAL_CACHE", type(gd._SIGNAL_CACHE)())
+    monkeypatch.setattr(gd, "_SIGNAL_RECORDS", type(gd._SIGNAL_RECORDS)())
+    monkeypatch.setattr(gd, "_NOISE_RECORDS", type(gd._NOISE_RECORDS)())
+    monkeypatch.setattr(gd, "_SINGLE_NOISE_RECORDS", type(gd._SINGLE_NOISE_RECORDS)())
+    monkeypatch.setattr(gd, "_SIMILAR", {})
+    monkeypatch.setattr(gd, "_SIMILAR_COUNT", {})
+    monkeypatch.setattr(sl, "_DRAWS", type(sl._DRAWS)())
+
+    noise_refs = []
+    orig_noise = gd.noise_block_maxima
+
+    def spy_noise(*args, **kwargs):
+        arr = orig_noise(*args, **kwargs)
+        noise_refs.append(weakref.ref(arr))
+        return arr
+
+    monkeypatch.setattr(gd, "noise_block_maxima", spy_noise)
+
+    for i in range(gc._PENDING_CHOICE_MAX + 6):
+        # Distinct tilt beyond similarity tolerance forces fresh choose_chain entries.
+        tilt = 1.0 + 0.8 * (i / 25.0) * (k / n) ** 2 + 0.35 * np.sin(0.5 * (i + 1) * k / n)
+        prof = (base * tilt).astype(np.float32)
+        best, ranked = gc.choose_chain(prof, n, 6.0, 1e-3, max_tiers=2, window=(192, n - 192))
+        assert best is not None and ranked
+
+    # Clear recent noise caches so only _PENDING_PLANS could still pin recent arrays; old ones are already dead.
+    gd._NOISE_CACHE.clear()
+    for key in [key for key in gd._SIMILAR if key[0] == "noise"]:
+        del gd._SIMILAR[key]
+    py_gc.collect()
+    alive_mid = sum(1 for r in noise_refs if r() is not None)
+    assert alive_mid <= gc._PENDING_CHOICE_MAX + 1
+
+    gd.release_draws()
+    py_gc.collect()
+    alive_after = sum(1 for r in noise_refs if r() is not None)
+    assert alive_after == 0
+
+    # Materialized plans already stored in _CHOICE_CACHE retain exact thresholds and reach.
+    for entry in gc._CHOICE_CACHE.values():
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] is not None:
+            for p in entry[1]:
+                assert len(p["thresholds"]) == len(p["chain"])
+                assert len(p["reach"]) == len(p["chain"]) + 1
+
+
+def test_single_band_noise_records_cache_isolation(monkeypatch):
+    """Single-band retention noise records stay isolated in _SINGLE_NOISE_RECORDS and share _extend_signal."""
+    from collections import OrderedDict
+
+    monkeypatch.setattr(gd, "_NOISE_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SINGLE_NOISE_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SIGNAL_RECORDS", OrderedDict())
+    monkeypatch.setattr(gd, "_SIGNAL_CACHE", OrderedDict())
+    monkeypatch.setattr(gd, "_NOISE_CACHE", OrderedDict())
+    monkeypatch.setattr(gd, "_SIMILAR", {})
+    monkeypatch.setattr(gd, "_SIMILAR_COUNT", {})
+
+    n = 1024
+    f = np.arange(n, dtype=np.float64)
+    power = np.where((f >= 16) & (f < n // 2), 1.0, 0.0).astype(np.float64)
+    power /= power.sum()
+    bands = [64, 128, 256, 512]
+    base = gd._noise_records(power, n, bands, 2048, gd._SEED)
+    base_key = gd._key(power, n, bands, gd._SEED)
+    assert base_key in gd._NOISE_RECORDS
+
+    # Probe more distinct single-band alphas than _RECORDS_MAX (= 8).
+    alphas = np.linspace(0.85, 0.99, 12)
+    for a in alphas:
+        single = gd._noise_records(power, n, [128], 2048, gd._SEED, alphas=(float(a),))
+        assert len(single) == 1
+    assert base_key in gd._NOISE_RECORDS
+    assert gd._NOISE_RECORDS[base_key][1] is base
+    assert len(gd._SINGLE_NOISE_RECORDS) == 12
+
+    # Single-band _signal_records with alpha < 1.0 must share _SINGLE_NOISE_RECORDS with _noise_records.
+    sb_fb = np.array([power[:128].sum()], dtype=np.float64)
+    gd._signal_records(power, n, [128], sb_fb, 6.0, 64, gd._SEED, alphas=(0.91,))
+    assert len(gd._NOISE_RECORDS) == 1  # untouched
+    assert gd._key(power, n, [128], gd._SEED, (0,), (0.91,)) in gd._SINGLE_NOISE_RECORDS
+
+    gd.release_draws()
+    assert len(gd._SINGLE_NOISE_RECORDS) == 0
+    assert len(gd._NOISE_RECORDS) == 0
