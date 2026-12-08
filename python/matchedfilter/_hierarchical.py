@@ -659,24 +659,24 @@ class HierarchicalFilter(MatchedFilter):
 
         Returns
         -------
-        tuple of (Tier0Cluster or None, bool)
-            ``(repriced_cluster, donor_whole)``, or ``(None, False)`` when no compatible donor
-            exists or repricing is rejected.
+        tuple of (Tier0Cluster or None, bool, float or None)
+            ``(repriced_cluster, donor_whole, donor_min_ratio)``, or ``(None, False, None)``
+            when no compatible donor exists or repricing is rejected.
         """
         donor = self.__dict__.get("_tier0_donors", {}).get((int(band), int(k0)))
         if donor is None:
-            return None, False
-        donor_profile, donor_ref, donor_cl, donor_whole = donor
+            return None, False, None
+        donor_profile, donor_ref, donor_cl, donor_whole, donor_min_ratio = donor
         if donor_profile == self.__dict__.get("_profile"):
-            return None, False
+            return None, False, None
         if _band_profile_cosine(donor_ref, self._pending_ref, self.n, band, k0) < _TIER0_REUSE_COS_MIN:
-            return None, False
+            return None, False, None
         repriced = _screeners.reprice_tier0_cluster(
             donor_cl, templates, self._pending_ref, self.n, band, k0=k0,
         )
         if repriced is None:
-            return None, False
-        return repriced, bool(donor_whole)
+            return None, False, None
+        return repriced, bool(donor_whole), float(donor_min_ratio)
 
     def _tier0_cluster_for_band(self, band, templates=None, forced_chain=None):
         """Lazily compute and memoize `Tier0Cluster` (or `None`) for `band` under `_pending_ref`."""
@@ -690,8 +690,9 @@ class HierarchicalFilter(MatchedFilter):
             self._tier0_clusters[b] = None
             return None
         k0 = int(self._profile_class.reference_offset(b))
-        repriced, _ = self._reuse_tier0_donor(b, k0, tmpl)
+        repriced, _, _ = self._reuse_tier0_donor(b, k0, tmpl)
         if repriced is not None:
+            raw_cands = ()
             cands = [repriced]
         else:
             raw_cands = self._tier0_candidates_for_band(b, templates=tmpl)
@@ -767,8 +768,10 @@ class HierarchicalFilter(MatchedFilter):
                 best_cost = c_val
                 best_cl = cand
         if best_cl is not None and repriced is None:
+            min_r = min((float(c.ratio) for c in raw_cands if c is not None),
+                        default=float(best_cl.ratio))
             self._tier0_donors[(b, k0)] = (
-                self.__dict__.get("_profile"), self._pending_ref, best_cl, False
+                self.__dict__.get("_profile"), self._pending_ref, best_cl, False, min_r
             )
         self._tier0_clusters[b] = best_cl
         return best_cl
@@ -1425,9 +1428,9 @@ class HierarchicalFilter(MatchedFilter):
             k0 = int(self._profile_class.reference_offset(b0))
             best_cand = None
             best_cand_b0_cost = uncl_by_b0[b0]
-            repriced, donor_whole = self._reuse_tier0_donor(b0, k0, templates)
+            repriced, donor_whole, donor_min_ratio = self._reuse_tier0_donor(b0, k0, templates)
             if repriced is not None:
-                shared[b0] = float(repriced.ratio)
+                shared[b0] = float(donor_min_ratio)
                 if donor_whole:
                     whole.add(b0)
                 cands = [repriced]
@@ -1455,9 +1458,14 @@ class HierarchicalFilter(MatchedFilter):
                 if cand_b0_cost < best_cand_b0_cost:
                     best_cand_b0_cost = cand_b0_cost
                     best_cand = cand
-            if best_cand is not None and repriced is None:
+            if repriced is None and cands:
+                donor_cl = best_cand if best_cand is not None else cands[-1]
+                donor_min_ratio = float(shared.get(b0, donor_cl.ratio))
+                donor_whole = (b0 in whole) and (
+                    float(donor_cl.ratio) <= donor_min_ratio + 1e-12
+                )
                 self._tier0_donors[(b0, k0)] = (
-                    cur_profile, self._pending_ref, best_cand, b0 in whole
+                    cur_profile, self._pending_ref, donor_cl, donor_whole, donor_min_ratio
                 )
             self._tier0_clusters[b0] = best_cand
             if best_cand is not None and best_cand_b0_cost < best_upper:
@@ -1599,7 +1607,7 @@ class HierarchicalFilter(MatchedFilter):
             state.update(_resolved=None, _mf=None, _q15=False, _tier0_clusters={},
                          _tier0_cand_cache={}, _tier1_clusters={}, _chosen_csig=(),
                          _synced_t0=None, _synced_t1=None, _chain=self._pinned)
-            for a in ("_applied_plan", "_applied_res", "_applied_real"):
+            for a in ("_applied_plan", "_applied_res", "_applied_real", "_ep_real"):
                 state.pop(a, None)
         owner = self.__dict__.get("_template_owner")
         if owner is not None and self._mf is not owner:

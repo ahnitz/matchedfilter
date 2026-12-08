@@ -131,9 +131,18 @@ constexpr int kBlocks = 1;
 constexpr int kBlocks = 2;
 #endif
 
-/* The band is summed in four stretches; after each of the first three a column block
-   whose pairs can no longer matter stops (ScoreBlocks). */
+/* The band is summed in four energy-skewed stretches (1/8, 1/8, 1/4, 1/2); after each
+   of the first three, dead (block, row) accumulators stop independently (ScoreBlocks). */
 constexpr int kStretches = 4;
+
+static inline long long StretchEnd(long long len, int q) {
+  switch (q) {
+    case 0: return len / 8;
+    case 1: return len / 4;
+    case 2: return len / 2;
+    default: return len;
+  }
+}
 
 /* Shift s's scores of rows a0 .. a0 + 3 (u0, w0: their real and imaginary parts, len apart)
    against the NB column blocks of B (tr, ti; len x mcp) from b0, folded into best and bidx
@@ -169,8 +178,8 @@ void ScoreBlocks(const float *u0, const float *w0, const float *tr, const float 
   }
   const V lowest = hn::Set(df, floor);
   for (int q = 0; q < kStretches; q++) {
-    const long long k_lo = len * q / kStretches;
-    const long long k_hi = len * (q + 1) / kStretches;
+    const long long k_lo = (q == 0) ? 0 : StretchEnd(len, q - 1);
+    const long long k_hi = StretchEnd(len, q);
     bool all_full = true;
     for (int c = 0; c < NB; c++) all_full = all_full && (row_mask[c] == (uint8_t)((1u << A) - 1u));
     if (all_full) {
@@ -358,8 +367,12 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
         col_e[k] += (double)rb[k] * (double)rb[k] + (double)ib[k] * (double)ib[k];
     }
     for (long long k = 0; k < len; k++) perm[k] = (int32_t)k;
-    std::stable_sort(perm, perm + len,
-                     [col_e](int32_t a, int32_t b) { return col_e[a] > col_e[b]; });
+    std::stable_sort(perm, perm + len, [col_e](int32_t a, int32_t b) {
+      const double ea = col_e[a], eb = col_e[b];
+      const bool na = !(ea == ea), nb = !(eb == eb);
+      if (na != nb) return !na;
+      return ea > eb;
+    });
     memset(utr, 0, (size_t)(len * mcp) * sizeof(float));
     memset(uti, 0, (size_t)(len * mcp) * sizeof(float));
     memset(ar, 0, (size_t)(mca * len) * sizeof(float));
@@ -381,7 +394,8 @@ int PairScores(const float *ur, const float *ui, const float *sr, const float *s
     for (long long b = 0; b < mc; b++) {
       double tail = 0.0;
       for (long long q = kStretches - 1, k = len - 1; q >= 0; q--) {
-        for (; k >= len * q / kStretches; k--) {
+        const long long k_start = (q == 0) ? 0 : StretchEnd(len, q - 1);
+        for (; k >= k_start; k--) {
           const double xr = ar[b * len + k], xi = ai[b * len + k];
           tail += xr * xr + xi * xi;
         }
@@ -497,8 +511,9 @@ void RefineLagsF32(const float *prod_ab, const float *exp_all, const int64_t *pd
   const long long W = (long long)hn::Lanes(df);
   for (long long i = 0; i < npairs; i++) {
     const float *pa = prod_ab + i * 2 * len;
-    long long lo = pdl[i] - half_span;
-    long long hi = pdl[i] + half_span;
+    const long long d0 = pdl[i] < -R ? -R : (pdl[i] > R ? R : pdl[i]);
+    long long lo = d0 - half_span;
+    long long hi = d0 + half_span;
     if (lo < -R) lo = -R;
     if (hi > R) hi = R;
     float best_abs2 = -1.0f, best_re = 0.0f, best_im = 0.0f;
@@ -611,8 +626,8 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
         const float r1 = hn::ReduceSum(df, vr1), i1 = hn::ReduceSum(df, vi1);
         const float m0 = r0 * r0 + i0 * i0, m1 = r1 * r1 + i1 * i1;
-        if (m0 > max2) max2 = m0;
-        if (m1 > max2) max2 = m1;
+        if (m0 > max2 || isnan(m0)) max2 = m0;
+        if (m1 > max2 || isnan(m1)) max2 = m1;
       }
       if (l < n_lags) {
         const float *er0 = er.data() + l * len_p, *ei0 = ei.data() + l * len_p;
@@ -625,7 +640,7 @@ int RetentionF32(const float *bvecs, const float *wc, const float *exp_all,
         }
         const float r0 = hn::ReduceSum(df, vr0), i0 = hn::ReduceSum(df, vi0);
         const float m0 = r0 * r0 + i0 * i0;
-        if (m0 > max2) max2 = m0;
+        if (m0 > max2 || isnan(m0)) max2 = m0;
       }
       out_max2[t] = (double)max2;
     }
@@ -795,8 +810,9 @@ static void RefineLagsF32(const float *prod_ab, const float *exp_all, const int6
                           int64_t *out_dl, float *out_g) {
   for (long long i = 0; i < npairs; i++) {
     const float *pa = prod_ab + i * 2 * len;
-    long long lo = pdl[i] - half_span;
-    long long hi = pdl[i] + half_span;
+    const long long d0 = pdl[i] < -R ? -R : (pdl[i] > R ? R : pdl[i]);
+    long long lo = d0 - half_span;
+    long long hi = d0 + half_span;
     if (lo < -R) lo = -R;
     if (hi > R) hi = R;
     float best_abs2 = -1.0f, best_re = 0.0f, best_im = 0.0f;
@@ -893,7 +909,7 @@ static int RetentionF32(const float *bvecs, const float *wc, const float *exp_al
         const float re = ((rbuf[0] + rbuf[1]) + (rbuf[2] + rbuf[3])) + ((rbuf[4] + rbuf[5]) + (rbuf[6] + rbuf[7]));
         const float im = ((ibuf[0] + ibuf[1]) + (ibuf[2] + ibuf[3])) + ((ibuf[4] + ibuf[5]) + (ibuf[6] + ibuf[7]));
         const float m2 = re * re + im * im;
-        if (m2 > max2) max2 = m2;
+        if (m2 > max2 || isnan(m2)) max2 = m2;
       }
       out_max2[t] = (double)max2;
     }

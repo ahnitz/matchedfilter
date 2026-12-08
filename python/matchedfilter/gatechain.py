@@ -427,12 +427,17 @@ class _LazyPlan(dict):
         pending = self._pending
         if pending is None:
             return
-        self._pending = None
         B, dB, th, hw, fd, noise, cols, fit_fn = pending
-        thresholds, halfwidth = fit_fn(B, dB, th, hw, fd)
+        fit = fit_fn(B, dB, th, hw, fd)
+        if fit is None:
+            self._pending = None
+            return
+        thresholds, halfwidth = fit
+        reach = tuple(_reach(noise, cols, thresholds))
         super().__setitem__("thresholds", thresholds)
-        super().__setitem__("reach", tuple(_reach(noise, cols, thresholds)))
+        super().__setitem__("reach", reach)
         super().__setitem__("halfwidth", halfwidth)
+        self._pending = None
 
     def __getitem__(self, key):
         if not super().__contains__(key) and self._pending is not None:

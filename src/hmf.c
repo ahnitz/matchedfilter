@@ -237,14 +237,18 @@ static hmf_ws *hmf_ws_get(void){
   return ws;
 }
 #else
-static hmf_ws hmf_ws_static;
+#if defined(_MSC_VER)
+__declspec(thread) static hmf_ws hmf_ws_static;
+#else
+_Thread_local static hmf_ws hmf_ws_static;
+#endif
 static hmf_ws *hmf_ws_get(void){ return &hmf_ws_static; }
 #endif
 
 static float *hmf_ws_spec(hmf_ws *ws,int slot,size_t nfloats){
   if(!ws) return NULL;
   if(ws->spec_cap[slot]<nfloats){
-    float *buf=ap_alloc64(nfloats*sizeof(float));
+    float *buf=ap_scratch64(nfloats*sizeof(float));
     if(!buf) return NULL;
     ap_free(ws->spec[slot]);
     ws->spec[slot]=buf;
@@ -256,8 +260,9 @@ static float *hmf_ws_spec(hmf_ws *ws,int slot,size_t nfloats){
 static ap_peak *hmf_ws_cebuf(hmf_ws *ws,size_t npeaks){
   if(!ws) return NULL;
   if(ws->cebuf_cap<npeaks){
-    ap_peak *buf=ap_zalloc64(npeaks*sizeof(ap_peak));
+    ap_peak *buf=ap_scratch64(npeaks*sizeof(ap_peak));
     if(!buf) return NULL;
+    memset(buf,0,npeaks*sizeof(ap_peak));
     ap_free(ws->cebuf);
     ws->cebuf=buf;
     ws->cebuf_cap=npeaks;
@@ -269,10 +274,10 @@ static int hmf_ws_bind_q(hmf_ws *ws,ap_hmf_plan *p,int need_stat){
   if(!ws) return -1;
   const size_t np=(size_t)p->nd*(size_t)p->nt;
   if(ws->q_cap<np){
-    unsigned char *qp=ap_alloc64(np);
-    int *qd=ap_alloc64(np*sizeof(int));
-    int *qt=ap_alloc64(np*sizeof(int));
-    int16_t *qi=ap_alloc64(np*sizeof(int16_t));
+    unsigned char *qp=ap_scratch64(np);
+    int *qd=ap_scratch64(np*sizeof(int));
+    int *qt=ap_scratch64(np*sizeof(int));
+    int16_t *qi=ap_scratch64(np*sizeof(int16_t));
     if(!qp||!qd||!qt||!qi){
       ap_free(qp); ap_free(qd); ap_free(qt); ap_free(qi);
       return -1;
@@ -282,7 +287,7 @@ static int hmf_ws_bind_q(hmf_ws *ws,ap_hmf_plan *p,int need_stat){
     ws->q_cap=np;
   }
   if(need_stat && ws->qstat_cap<np){
-    float *qs=ap_alloc64(np*sizeof(float));
+    float *qs=ap_scratch64(np*sizeof(float));
     if(!qs) return -1;
     ap_free(ws->qstat);
     ws->qstat=qs;
@@ -966,11 +971,14 @@ static inline void hmf_set_pending(hmf_tier *tr,int d,unsigned char mask){
   if((tr->pending[d]!=0) != (mask!=0)) tr->npending += mask ? 1 : -1;
   tr->pending[d]=mask;
 }
+static inline int hmf_tier_needs_q15(const ap_hmf_plan *p,int i){
+  return p->tier[i].qrows || (i==1 && p->tier1_clustered && p->tier1_qtm!=NULL);
+}
 static int hmf_tier_can_share(const ap_hmf_plan *p,const hmf_tier *tr){
   const hmf_tier *sh=tr->shared_tier;
   const ap_hmf_plan *own=p->shared_from;
   return own && sh && p->ref_on && own->ref_on && !own->nstale
-         && (!p->q15 || own->q15 || tr != &p->tier[0])
+         && (!p->q15 || own->q15 || (tr != &p->tier[0] && sh->qrows))
          && p->hermitian==own->hermitian
          && tr->m==sh->m && tr->k0==sh->k0
          && tr->ref_f>0.0f && sh->ref_f>0.0f
@@ -1030,7 +1038,7 @@ int ap_hmf_set_band_offsets(ap_hmf_plan *p,const size_t *k0s,int ntiers){
       if(p->dmirrored[d] && p->dspec[d]==p->dcopy+(size_t)d*row){
         for(int i=0;i<p->ntiers;i++){
           hmf_tier *tr=&p->tier[i];
-          const unsigned char qbit = tr->qrows ? HMF_PEND_Q15 : 0u;
+          const unsigned char qbit = hmf_tier_needs_q15(p,i) ? HMF_PEND_Q15 : 0u;
           if(tr->shared_tier && !((i==0 && p->tier0_clustered) || (i==1 && p->tier1_clustered))){
             hmf_set_pending(tr,d,(unsigned char)(HMF_PEND_MF | qbit));
             continue;
@@ -1288,7 +1296,7 @@ static int set_data_tiers(ap_hmf_plan *p,int d,const float *spec,int eager){
   p->dspec[d]=spec; p->dready[d]=0;
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
-    const unsigned char qbit = tr->qrows ? HMF_PEND_Q15 : 0u;
+    const unsigned char qbit = hmf_tier_needs_q15(p,i) ? HMF_PEND_Q15 : 0u;
     const int is_screened = (i==0 && p->tier0_clustered) || (i==1 && p->tier1_clustered);
     if(i>=eager || (tr->shared_tier && !is_screened)){
       hmf_set_pending(tr,d,(unsigned char)(HMF_PEND_MF | (tr->g16 ? HMF_PEND_G16 : 0u) | qbit));
@@ -1542,7 +1550,7 @@ static int hmf_cluster_replay_data(ap_hmf_plan *p,hmf_tier *tr,ap_mf_plan *cmf,v
     if(p->dmirrored[d] && p->dspec[d]==p->dcopy+(size_t)d*row){
       const int to_mf=(p->q15 || !cg16) ? 1 : 0;
       if(ingest_tier_data_target(p,tr,cmf,cg16,d,p->dcopy+(size_t)d*row,to_mf,1)) return -1;
-      if(!to_mf) hmf_set_pending(tr,d,HMF_PEND_MF);
+      if(!to_mf) hmf_set_pending(tr,d,(unsigned char)(tr->pending[d] | HMF_PEND_MF));
     }
   }
   return 0;
@@ -1641,6 +1649,11 @@ int ap_hmf_set_tier1_clusters(ap_hmf_plan *p,int nc,const float *specs,
   p->tier1_nt=nc;
   p->tier1_lag_pad=lag_pad;
   p->tier1_clustered=1;
+  if(cqtm){
+    for(int d=0;d<p->nd;d++)
+      if(p->dspec[d])
+        hmf_set_pending(&p->tier[1],d,(unsigned char)(p->tier[1].pending[d] | HMF_PEND_Q15));
+  }
 
   if(hmf_cluster_replay_data(p,&p->tier[1],cmf,cg16)){
     ap_hmf_clear_tier1_clusters(p);
@@ -2243,7 +2256,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
             }
             b0[k]+=cur_g;
           }
-          for(int j=0;j<cur_g;j++) cp->dtime[j]=NULL;
+          hmf_series_done(cp,cur_g);
           b0[cur_idx]+=cur_g;
         }
         lp->spec=NULL;
@@ -3348,6 +3361,7 @@ static int hmf_run_tier1_clustered(ap_hmf_plan *p,int d0,int fast_sparse,size_t 
                                qdr,qdr+tr->m,&tr->qds[gd]))
           return -1;
         hmf_set_pending(tr,gd,(unsigned char)(tr->pending[gd] & ~HMF_PEND_Q15));
+        if(tr->shared_tier) tr->shared_tier->tier_user=NULL;
       }
     }
     if(ap_q15_pairs_batch_on(p->full_fft,tr->m,tr->qdm,tr->qds,p->tier1_qtm,p->tier1_qts,

@@ -1296,7 +1296,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                       int nblocks,size_t lo,size_t hi,
                                       int t0,int nt,float *out,const size_t *bounds){
   if(!p||!series||!starts||!out||nblocks<1||nt<1||!ap_range_ok(t0,nt,p->nt)
-     ||lo>=hi||hi>p->n) return -1;
+     ||!(p->tre||p->tmre)||lo>=hi||hi>p->n) return -1;
   if(bounds)
     for(int b=0;b<nblocks;b++)
       if(bounds[2*b]<lo||bounds[2*b]>=bounds[2*b+1]||bounds[2*b+1]>hi) return -1;
@@ -1584,7 +1584,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                 const int cnt = nt - tt < W ? nt - tt : W;
                 const int base = t0 + tt;
                 const float *Tr, *Ti;
-                if(base % W == 0){
+                if(p->tre && base % W == 0){
                   Tr = p->tre + (size_t)(base / W) * n * W;
                   Ti = p->tim + (size_t)(base / W) * n * W;
                 }else{
@@ -1772,7 +1772,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
           const int cnt=nt-tt<W?nt-tt:W;
           const int base=t0+tt;
           const float *Tr,*Ti;
-          if(base%W==0){
+          if(p->tre && base%W==0){
             Tr=p->tre+(size_t)(base/W)*n*W;
             Ti=p->tim+(size_t)(base/W)*n*W;
           }else{

@@ -53,17 +53,19 @@ _RELEASE_HOOKS = []
 
 def release_draws():
     """Release transient Monte Carlo draw and record caches while keeping planned choices."""
-    for hook in list(_RELEASE_HOOKS):
-        hook()
-    _signal_law._DRAWS.clear()
-    _SIGNAL_CACHE.clear()
-    _NOISE_CACHE.clear()
-    _SIGNAL_RECORDS.clear()
-    _NOISE_RECORDS.clear()
-    for key in [k for k in _SIMILAR if k[0] in ("noise", "signal-records")]:
-        del _SIMILAR[key]
-    _SIMILAR_COUNT.pop("noise", None)
-    _SIMILAR_COUNT.pop("signal-records", None)
+    try:
+        for hook in list(_RELEASE_HOOKS):
+            hook()
+    finally:
+        _signal_law._DRAWS.clear()
+        _SIGNAL_CACHE.clear()
+        _NOISE_CACHE.clear()
+        _SIGNAL_RECORDS.clear()
+        _NOISE_RECORDS.clear()
+        for key in [k for k in _SIMILAR if k[0] in ("noise", "signal-records")]:
+            del _SIMILAR[key]
+        _SIMILAR_COUNT.pop("noise", None)
+        _SIMILAR_COUNT.pop("signal-records", None)
 
 
 def _band_slice(n, b, k0):

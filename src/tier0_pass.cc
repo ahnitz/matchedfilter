@@ -72,6 +72,15 @@ inline float modulusf(float re, float im) {
 
 namespace {
 
+/* Reusable per-thread buffers for Groups() so repeated passes avoid heap churn. */
+struct PassScratch {
+  std::vector<long long> kept, first, order;
+  std::vector<int64_t> lag, fine, sizes;
+  std::vector<float> w_f, sr, si, xr, xi, re, im, overlap;
+  std::vector<Cx32> ex_f, frame, unit, prod, ua, ub, turned, refs, made;
+};
+static thread_local PassScratch tl_pass_scratch;
+
 /* Every candidate made a group or turned down. accepted (ncand): 1 for a group that is
    accepted. members, alpha (the candidates' member counts summed) and offsets (ncand + 1):
    every candidate's sorted members and, for an accepted one, their retentions. screener
@@ -87,8 +96,10 @@ long long Groups(
     double alpha_floor, uint8_t *accepted, double *screener, double *v_bar, int64_t *reach,
     int32_t *members, int32_t *offsets, double *alpha) {
   const Cx *Cz = (const Cx *)C, *ex = (const Cx *)exp_all, *cz = (const Cx *)cur;
+  PassScratch &ws = tl_pass_scratch;
   // 1. every candidate's members, sorted; those whose variances are compatible go on
-  std::vector<long long> kept;
+  std::vector<long long> &kept = ws.kept;
+  kept.clear();
   long long total = 0, kept_members = 0;
   offsets[0] = 0;
   for (long long g = 0; g < ncand; g++) {
@@ -112,24 +123,32 @@ long long Groups(
   if (kept.empty()) return 0;
   const long long nk = (long long)kept.size();
   const long long n_ex = (2 * R + 1) * K;
-  std::vector<float> w_f((size_t)K);
-  std::vector<Cx32> ex_f((size_t)n_ex);
+  std::vector<float> &w_f = ws.w_f; w_f.resize((size_t)K);
+  std::vector<Cx32> &ex_f = ws.ex_f; ex_f.resize((size_t)n_ex);
   for (long long k = 0; k < K; k++) w_f[k] = (float)w[k];
   for (long long i = 0; i < n_ex; i++) ex_f[i] = Cx32{(float)ex[i].r, (float)ex[i].i};
-  std::vector<Cx32> frame((size_t)(nk * K));
-  std::vector<Cx32> unit((size_t)(kept_members * K));
-  std::vector<Cx32> prod((size_t)(kept_members * K));
-  std::vector<int64_t> lag((size_t)kept_members), fine((size_t)kept_members);
-  std::vector<Cx32> ua((size_t)K), ub((size_t)K);
+  std::vector<Cx32> &frame = ws.frame; frame.resize((size_t)(nk * K));
+  std::vector<Cx32> &unit = ws.unit; unit.resize((size_t)(kept_members * K));
+  std::vector<Cx32> &prod = ws.prod; prod.resize((size_t)(kept_members * K));
+  std::vector<int64_t> &lag = ws.lag; lag.resize((size_t)kept_members);
+  std::vector<int64_t> &fine = ws.fine; fine.resize((size_t)kept_members);
+  std::vector<Cx32> &ua = ws.ua; ua.resize((size_t)K);
+  std::vector<Cx32> &ub = ws.ub; ub.resize((size_t)K);
   // the coarse shifts a lane each (src/tier0_mwu.cc): transposed, padded to 16
   const long long nshp = (nsh + 15) / 16 * 16;
-  std::vector<float> sr((size_t)(K * nshp), 0.0f), si((size_t)(K * nshp), 0.0f);
+  std::vector<float> &sr = ws.sr; sr.resize((size_t)(K * nshp));
+  std::vector<float> &si = ws.si; si.resize((size_t)(K * nshp));
+  std::fill(sr.begin(), sr.begin() + (size_t)(K * nshp), 0.0f);
+  std::fill(si.begin(), si.begin() + (size_t)(K * nshp), 0.0f);
   for (long long s = 0; s < nsh; s++)
     for (long long k = 0; k < K; k++) {
       sr[k * nshp + s] = shifts[2 * (s * K + k)];
       si[k * nshp + s] = shifts[2 * (s * K + k) + 1];
     }
-  std::vector<float> xr((size_t)K), xi((size_t)K), re((size_t)nshp), im((size_t)nshp);
+  std::vector<float> &xr = ws.xr; xr.resize((size_t)K);
+  std::vector<float> &xi = ws.xi; xi.resize((size_t)K);
+  std::vector<float> &re = ws.re; re.resize((size_t)nshp);
+  std::vector<float> &im = ws.im; im.resize((size_t)nshp);
   long long row = 0;
   for (long long q = 0; q < nk; q++) {
     const long long g = kept[q];
@@ -199,19 +218,21 @@ long long Groups(
   // 4. the screeners, every kept group's in one batched float32 MWU call, ordered by size
   long long largest = 0;
   for (const long long g : kept) largest = std::max<long long>(largest, offsets[g + 1] - offsets[g]);
-  std::vector<long long> first((size_t)nk);
+  std::vector<long long> &first = ws.first; first.resize((size_t)nk);
   for (long long q = 0, at = 0; q < nk; q++) {
     first[q] = at;
     at += offsets[kept[q] + 1] - offsets[kept[q]];
   }
-  std::vector<long long> order((size_t)nk);
+  std::vector<long long> &order = ws.order; order.resize((size_t)nk);
   for (long long q = 0; q < nk; q++) order[q] = q;
   std::stable_sort(order.begin(), order.end(), [&](long long x, long long y) {
     return offsets[kept[x] + 1] - offsets[kept[x]] < offsets[kept[y] + 1] - offsets[kept[y]];
   });
-  std::vector<Cx32> turned((size_t)(nk * largest * K)), refs((size_t)(nk * K)), made((size_t)(nk * K));
-  std::vector<float> overlap((size_t)(nk * largest));
-  std::vector<int64_t> sizes((size_t)nk);
+  std::vector<Cx32> &turned = ws.turned; turned.resize((size_t)(nk * largest * K));
+  std::vector<Cx32> &refs = ws.refs; refs.resize((size_t)(nk * K));
+  std::vector<Cx32> &made = ws.made; made.resize((size_t)(nk * K));
+  std::vector<float> &overlap = ws.overlap; overlap.resize((size_t)(nk * largest));
+  std::vector<int64_t> &sizes = ws.sizes; sizes.resize((size_t)nk);
   for (long long x = 0; x < nk; x++) {
     const long long q = order[x], m = offsets[kept[q] + 1] - offsets[kept[q]];
     sizes[x] = m;

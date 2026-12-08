@@ -16,6 +16,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include "alloc.h"
 
 #if AP_HAVE_MAP
@@ -294,9 +297,15 @@ size_t ap_map_keep(size_t limit) {
   }
   if (!idle_n && !idle_limit) { free(idle_tab); idle_tab = NULL; idle_cap = 0; }
   pthread_mutex_unlock(&map_lock);
+#ifdef __GLIBC__
+  if (limit == 0) malloc_trim(0);
+#endif
   return prev;
 #else
   (void)limit;
+#ifdef __GLIBC__
+  if (limit == 0) malloc_trim(0);
+#endif
   return 0;
 #endif
 }
