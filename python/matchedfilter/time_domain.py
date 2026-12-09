@@ -196,12 +196,18 @@ def _gpu_small_blocks(device, engine, binsize):
 
 
 def _default_block_sizes(data_sample_rate, analytic, engine, binsize, device):
-    """The block sizes a bank built without fft_lengths may take: from 1024 at or below
-    1024 Hz, for an analytic series, or where 1024-sample blocks fit the device
-    (_small_blocks_fit, _gpu_small_blocks); else from 2048."""
+    """The block sizes a bank built without fft_lengths may take: from 512 for a CPU
+    hierarchical bank with a peak granularity; else from 1024 at or below 1024 Hz, for an
+    analytic series, or where 1024-sample blocks fit the device (_small_blocks_fit,
+    _gpu_small_blocks); else from 2048."""
+    try:
+        is_cpu = _device.parse(device).kind == "cpu"
+    except (TypeError, ValueError):
+        is_cpu = False
+    if is_cpu and engine == 'hier' and binsize is not None:
+        return (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
     if (data_sample_rate <= 1024.0 or analytic
-            or ((engine == 'flat' or (engine == 'hier' and binsize is not None))
-                and _small_blocks_fit(device))
+            or (engine == 'flat' and _small_blocks_fit(device))
             or _gpu_small_blocks(device, engine, binsize)):
         return (1024, 2048, 4096, 8192, 16384, 32768, 65536)
     return (2048, 4096, 8192, 16384, 32768, 65536)
@@ -948,6 +954,15 @@ class TimeDomainFilterBank:
         if fft_lengths is None:
             candidate_ns = _default_block_sizes(self.data_sample_rate, self.analytic, self.engine,
                                                 binsize, device)
+            if self.engine == 'hier' and (isinstance(coarse_band_hz, (tuple, list)) or (coarse_band_hz or 0) > 0):
+                pinned_hz = (tuple(float(b) for b in coarse_band_hz)
+                             if isinstance(coarse_band_hz, (tuple, list)) else (float(coarse_band_hz),))
+                valid_for_pinned = tuple(
+                    n for n in candidate_ns
+                    if all(64 <= int(round(b * n / self.data_sample_rate)) < n for b in pinned_hz)
+                )
+                if valid_for_pinned:
+                    candidate_ns = valid_for_pinned
         else:
             # Block sizes are powers of two from 128; the hierarchical engine's gates run up
             # to 65536. (Anything else failed later, in the kernel or the gate model.)
@@ -1239,9 +1254,9 @@ class TimeDomainFilterBank:
                                     candidate_ns=self._candidate_ns, n_sorted=n_sorted)
 
     def _single_sizes(self, tap_counts=None, analytic=None):
-        """The block sizes every batch of the bank can run at (keeping at least half the block
-        valid where possible, else above its longest data count), smallest first: the joint
-        trial's block-size arms besides the model's layout.
+        """The block sizes every batch of the bank can run at (keeping at least 3/8 of the
+        block valid where possible, else above its longest data count), smallest first: the
+        joint trial's block-size arms besides the model's layout.
 
         Parameters
         ----------
@@ -1269,7 +1284,7 @@ class TimeDomainFilterBank:
         groups, order = legacy
         counts = counts[order]
         longest = max((int(counts[j - 1]) for _, j, _, _ in groups), default=0)
-        good = sorted(int(n) for n in choice if int(n) - longest >= int(n) // 2)
+        good = sorted(int(n) for n in choice if int(n) - longest >= int(n) * 3 // 8)
         return good or sorted(int(n) for n in choice if int(n) > longest)
 
     #: Attributes holding arrays, or containers of them, a bank keeps: its tap counts and

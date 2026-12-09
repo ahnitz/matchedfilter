@@ -313,29 +313,70 @@ def test_multi_arity_k16_screeners_partition_variance_and_fdr(monkeypatch):
     assert pval >= 1e-3, f"k<=16 empirical FDR {miss}/{det} = {miss / det:.4f} > {fd} (p={pval:.2e})"
 
 
-def test_hier_bank_n1024_candidate_and_half_valid_single_sizes(monkeypatch):
-    """Verify hierarchical TimeDomainFilterBank with binsize includes 1024 when _small_blocks_fit
-    holds, while _single_sizes skips <50%-valid block sizes when >=50%-valid sizes exist."""
+def test_hier_bank_n512_candidate_and_single_sizes(monkeypatch):
+    """Verify CPU hierarchical TimeDomainFilterBank with binsize includes 512 and _single_sizes
+    uses the >=3/8 valid threshold (admitting 512 up to 320 taps, excluding BNS/long banks)."""
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     rng = np.random.default_rng(3131)
-    short_taps = rng.standard_normal((32, 200)).astype(np.float32)
-    short_counts = np.full(32, 200, dtype=np.int64)
-    bank_short = TimeDomainFilterBank(
-        short_taps, short_counts, tap_sample_rate=2048, data_sample_rate=2048,
-        engine="hier", binsize=512, threshold=6.0, false_dismissal=1e-3,
-    )
-    l1d = int(_core.l1d_bytes())
-    if l1d and 3 * 8 * 2048 >= l1d:
-        assert 1024 in bank_short._choice_ns
-        assert bank_short._single_sizes()[0] == 1024
 
-    long_taps = rng.standard_normal((32, 800)).astype(np.float32)
-    long_counts = np.full(32, 800, dtype=np.int64)
-    bank_long = TimeDomainFilterBank(
-        long_taps, long_counts, tap_sample_rate=2048, data_sample_rate=2048,
-        engine="hier", binsize=512, threshold=6.0, false_dismissal=1e-3,
+    for tap_len, expect_first in ((200, 512), (301, 512), (460, 1024), (800, 2048)):
+        taps = rng.standard_normal((32, tap_len)).astype(np.float32)
+        counts = np.full(32, tap_len, dtype=np.int64)
+        bank = TimeDomainFilterBank(
+            taps, counts, tap_sample_rate=2048, data_sample_rate=2048,
+            engine="hier", binsize=512, threshold=6.0, false_dismissal=1e-3,
+        )
+        assert 512 in bank._candidate_ns and 512 in bank._choice_ns
+        assert bank._single_sizes()[0] == expect_first
+        if expect_first == 512:
+            assert bank._single_sizes()[:2] == [512, 1024]
+
+    # Pinned coarse_band_hz excludes block sizes whose bins fall below the 64-bin minimum
+    taps_pinned = rng.standard_normal((16, 200)).astype(np.float32)
+    counts_pinned = np.full(16, 200, dtype=np.int64)
+    bank_pinned = TimeDomainFilterBank(
+        taps_pinned, counts_pinned, tap_sample_rate=2048, data_sample_rate=2048,
+        engine="hier", binsize=2048, threshold=5.5, coarse_band_hz=(128.0, 256.0),
     )
-    assert bank_long._single_sizes()[0] == 2048
+    assert 512 not in bank_pinned._candidate_ns and bank_pinned._candidate_ns[0] == 1024
+
+
+def test_hier_bank_n512_peak_parity(monkeypatch):
+    """Verify a CPU hierarchical bank running with n=512 reproduces injected signal peaks
+    and matches flat TimeDomainFilterBank correlation peaks."""
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    rng = np.random.default_rng(4242)
+    nt, tap_len, n_data = 24, 160, 16384
+    taps = rng.standard_normal((nt, tap_len)).astype(np.float32)
+    taps /= np.linalg.norm(taps, axis=1, keepdims=True)
+    counts = np.full(nt, tap_len, dtype=np.int64)
+
+    data = (rng.standard_normal(n_data) + 1j * rng.standard_normal(n_data)).astype(np.complex64)
+    inj_tid, inj_pos = 7, 5000
+    data[inj_pos - tap_len // 2:inj_pos - tap_len // 2 + tap_len] += 20.0 * taps[inj_tid]
+
+    ref_512 = np.full(512, 1.0 / 512, dtype=np.float64)
+    bank_512 = TimeDomainFilterBank(
+        taps, counts, tap_sample_rate=2048, data_sample_rate=2048,
+        engine="hier", binsize=51, threshold=5.5, false_dismissal=1e-3,
+        fft_lengths=(512,),
+    )
+    bank_512.set_reference({512: ref_512})
+    res_512 = bank_512.filter_series(data)
+
+    bank_flat = TimeDomainFilterBank(
+        taps, counts, tap_sample_rate=2048, data_sample_rate=2048,
+        engine="flat", binsize=51, threshold=5.5, fft_lengths=(1024,),
+    )
+    res_flat = bank_flat.filter_series(data)
+
+    mask_512 = (res_512.template_indices == inj_tid) & (np.abs(res_512.sample_indices - inj_pos) <= 2)
+    mask_flat = (res_flat.template_indices == inj_tid) & (np.abs(res_flat.sample_indices - inj_pos) <= 2)
+    assert np.any(mask_512) and np.any(mask_flat)
+    idx_512 = np.flatnonzero(mask_512)[int(np.argmax(np.abs(res_512.snr[mask_512])))]
+    idx_flat = np.flatnonzero(mask_flat)[int(np.argmax(np.abs(res_flat.snr[mask_flat])))]
+    assert res_512.sample_indices[idx_512] == res_flat.sample_indices[idx_flat] == inj_pos
+    assert abs(complex(res_512.snr[idx_512])) == pytest.approx(abs(complex(res_flat.snr[idx_flat])), rel=1e-4)
 
 
 def test_batch_target_large_l2_does_not_inflate_long_transforms(monkeypatch):
