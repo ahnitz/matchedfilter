@@ -240,25 +240,67 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     exp_ri = (exp_all_r, exp_all_i)
     # the valid templates are taken in order of mean in-band frequency (setup.order), so that
     # neighbours fall in one L1/L2 chunk
-    coarse_rho_floor = float(rho_min) * (0.90 if s_step > 1 else 1.0)
+    coarse_scale = 0.90 if s_step > 1 else 1.0
+    coarse_rho_floor = float(rho_min) * coarse_scale
     floor2 = coarse_rho_floor * coarse_rho_floor
+    stage1_floor2_p1 = (min(0.98, float(rho_min) + 0.05) * coarse_scale) ** 2
 
     l2_b = int(_core.l2_bytes()) or 262144
-    chunk_size = max(48, min(192, ((l2_b * 3 // 4) // (16 * max(length, 1)) // 16) * 16))
+    l2_chunk = max(48, min(96, ((l2_b * 3 // 4) // (16 * max(length, 1)) // 16) * 16))
+    stage1_chunk = min(64, l2_chunk)
+    stage2_chunk = l2_chunk
     match_lags = np.ascontiguousarray(dls_ord, dtype=np.int64)
+    nsh_total = int(Sr.shape[0])
+    stage1_nsh = min(3, nsh_total)
+    Sr_s1 = Sr[:stage1_nsh]
+    Si_s1 = Si[:stage1_nsh]
+    lags_s1 = match_lags[:stage1_nsh]
 
-    def _run_chunked_matching(order_idx, U_arr, v_arr, f2_floor, sizes=None, size_cap=2):
-        # The nodes' pairs (_core.tier0_match): a chunk of neighbours at a time scored,
-        # matched greedily and its left-overs placed by breaking a pair, then the chunks'
-        # left-overs matched once more. Returns (smaller index, larger, lag of the larger).
-        half = int(order_idx.size) // 2
-        out_a = np.empty(half, dtype=np.int32)
-        out_b = np.empty(half, dtype=np.int32)
-        out_dl = np.empty(half, dtype=np.int64)
-        count = _core.tier0_match(
-            np.ascontiguousarray(order_idx, dtype=np.int64), U_arr, v_arr, Sr, Si, match_lags,
-            float(f2_floor), sizes, int(size_cap), int(chunk_size), out_a, out_b, out_dl)
-        return out_a[:count], out_b[:count], out_dl[:count]
+    def _run_chunked_matching(order_idx, U_arr, v_arr, f2_floor, sizes=None, size_cap=2,
+                              stage1_floor2=None):
+        # The nodes' pairs (_core.tier0_match): for large sets, first match close high-coherence
+        # central-lag pairs in small chunks, then match any leftover nodes over wider chunks/lags.
+        ord64 = np.ascontiguousarray(order_idx, dtype=np.int64)
+        half = int(ord64.size) // 2
+        if stage1_floor2 is None or ord64.size <= stage1_chunk:
+            out_a = np.empty(half, dtype=np.int32)
+            out_b = np.empty(half, dtype=np.int32)
+            out_dl = np.empty(half, dtype=np.int64)
+            count = _core.tier0_match(
+                ord64, U_arr, v_arr, Sr, Si, match_lags,
+                float(f2_floor), sizes, int(size_cap), int(stage2_chunk), out_a, out_b, out_dl)
+            return out_a[:count], out_b[:count], out_dl[:count]
+
+        out_a1 = np.empty(half, dtype=np.int32)
+        out_b1 = np.empty(half, dtype=np.int32)
+        out_dl1 = np.empty(half, dtype=np.int64)
+        s1_floor2 = float(max(f2_floor, stage1_floor2))
+        c1 = _core.tier0_match(
+            ord64, U_arr, v_arr, Sr_s1, Si_s1, lags_s1,
+            s1_floor2, sizes, int(size_cap), int(stage1_chunk), out_a1, out_b1, out_dl1)
+        paired = np.zeros(U_arr.shape[0], dtype=bool)
+        if c1 > 0:
+            paired[out_a1[:c1]] = True
+            paired[out_b1[:c1]] = True
+        rem = ord64[~paired[ord64]]
+        if rem.size < 2:
+            return out_a1[:c1], out_b1[:c1], out_dl1[:c1]
+        half2 = int(rem.size) // 2
+        out_a2 = np.empty(half2, dtype=np.int32)
+        out_b2 = np.empty(half2, dtype=np.int32)
+        out_dl2 = np.empty(half2, dtype=np.int64)
+        c2 = _core.tier0_match(
+            rem, U_arr, v_arr, Sr, Si, match_lags,
+            float(f2_floor), sizes, int(size_cap), int(stage2_chunk), out_a2, out_b2, out_dl2)
+        if c1 == 0:
+            return out_a2[:c2], out_b2[:c2], out_dl2[:c2]
+        if c2 == 0:
+            return out_a1[:c1], out_b1[:c1], out_dl1[:c1]
+        return (
+            np.concatenate((out_a1[:c1], out_a2[:c2])),
+            np.concatenate((out_b1[:c1], out_b2[:c2])),
+            np.concatenate((out_dl1[:c1], out_dl2[:c2])),
+        )
 
     def _pack_cluster(bvecs_c64, offs_i32, mems_i32, alphas_arr, max_dl):
         # A level as a Tier0Cluster, its members' retentions measured as the engine meets
@@ -278,7 +320,7 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     # The first level (_core.tier0_pair_level): the templates' pairs, their lags refined in
     # complex128, made clusters of two where the two are coherent to rho_min, with the
     # pair's screener and its members' retentions; every other template a cluster of its own
-    pa, pb, pdl = _run_chunked_matching(perm, U64, v, floor2)
+    pa, pb, pdl = _run_chunked_matching(perm, U64, v, floor2, stage1_floor2=stage1_floor2_p1)
     level_128 = np.empty((nt, length), dtype=np.complex128)
     level_v = np.empty(nt, dtype=np.float64)
     level_dl = np.empty(nt, dtype=np.int64)
@@ -305,8 +347,9 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     # Passes 2..num_slots: iterative hierarchical matching + minimax weight synthesis up to cap_arity
     alpha_floor = max(0.88, min(0.93, float(rho_min) + 0.03))
     rho_min_hi = max(0.84, float(rho_min) - 0.05)
-    coarse_floor_hi = rho_min_hi * (0.90 if s_step > 1 else 1.0)
+    coarse_floor_hi = rho_min_hi * coarse_scale
     f2_hi = coarse_floor_hi * coarse_floor_hi
+    stage1_floor2_hi = (min(0.96, rho_min_hi + 0.07) * coarse_scale) ** 2
 
     pass_lags = np.ascontiguousarray(dls)
     for p_idx in range(2, num_slots + 1):
@@ -327,7 +370,8 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
                                          k_lo, inv_sqrt_vc, Uc_64, permc)]
 
         ca_arr, cb_arr, cdl_arr = _run_chunked_matching(
-            permc, Uc_64, cur_v, f2_hi, sizes=sz_cur, size_cap=pass_cap
+            permc, Uc_64, cur_v, f2_hi, sizes=sz_cur, size_cap=pass_cap,
+            stage1_floor2=stage1_floor2_hi,
         )
         if not ca_arr.size:
             break

@@ -1580,3 +1580,112 @@ def test_a_run_after_a_series_call_needs_its_data_set_again():
     fresh = plan()
     with pytest.raises(RuntimeError):                # rows never given data
         run(fresh)
+
+
+def test_two_stage_tier0_matching_large_bank_parity(monkeypatch):
+    """Two-stage high-coherence matching on nt > stage1_chunk gives strong disjoint clusters and matches flat peaks."""
+    monkeypatch.setenv("MF_GATE16", "0")
+    monkeypatch.setenv("MF_AUTOTUNE", "0")
+    n, nd, nt, b0 = 2048, 4, 128, 128
+    rng = np.random.default_rng(20261208)
+    power = _make_profile("inspiral_canonical", n)
+    freqs = np.linspace(0.0, 1.0, n, endpoint=False)
+    psd = 0.2 + 8.0 * (1.0 - np.sin(np.pi * np.minimum(freqs, 0.5))) ** 2 + 2.0 * freqs ** 2
+    base_amp = np.sqrt(power / psd)
+    k = np.arange(n, dtype=np.float64)
+    step_r = n // b0
+
+    # 16 families of 8 templates with mixed zero/small and wide coarse lags (stage 1 + stage 2).
+    templates = np.empty((nt, n), dtype=np.complex64)
+    for fam in range(16):
+        chirp = rng.uniform(0.0, 2.0 * np.pi) + 26.0 * fam * (k / (n / 2.0)) ** 2
+        for m in range(8):
+            idx = 8 * fam + m
+            dl = (0 if m < 4 else ((m % 3) + 2)) * (step_r // 2)
+            dl = max(-step_r, min(step_r, dl))
+            spec = base_amp * np.exp(1j * (chirp + rng.uniform(-np.pi, np.pi) + 0.05 * m * np.sin(2.0 * np.pi * k / b0))
+                                     + (2j * np.pi * dl / n) * k)
+            norm = math.sqrt(float(np.sum(psd * (spec.real ** 2 + spec.imag ** 2))))
+            templates[idx] = (spec / norm).astype(np.complex64)
+
+    cands = _screeners.cluster_tier0_candidates(templates, power, n, b0, k0=0, max_arity=16)
+    for idx_lv, cl in enumerate(cands):
+        if cl is not None:
+            sizes_lv = np.diff(cl.offsets)
+            assert int(cl.offsets[0]) == 0 and int(cl.offsets[-1]) == nt
+            assert np.all(sizes_lv >= 1) and int(np.max(sizes_lv)) <= min(16, 1 << (idx_lv + 1))
+            assert np.array_equal(np.sort(cl.members), np.arange(nt, dtype=np.int32))
+    cl_best = next(c for c in reversed(cands) if c is not None)
+    assert cl_best.ratio <= 0.35
+    assert cl_best.alpha >= 0.90
+
+    # Peak parity vs flat MatchedFilter on injected signal.
+    noise_scale = np.sqrt(psd)
+    data = ((rng.standard_normal((nd, n)) + 1j * rng.standard_normal((nd, n))) * noise_scale[None, :]).astype(np.complex64)
+    injections = [(0, 13, 520), (2, 101, 1480)]
+    for d_idx, t_idx, arrival_lag in injections:
+        data[d_idx] += (11.5 * psd * templates[t_idx] * np.exp((-2j * np.pi * arrival_lag / n) * k)).astype(np.complex64)
+
+    flat = mf.MatchedFilter(n, ndata=nd, ntemplates=nt)
+    flat.set_templates(templates)
+    flat.set_data(data)
+    ref = flat.run(binsize=n // 4, threshold=6.5)
+
+    monkeypatch.setenv("MF_CHAIN_FORCE", "128,512")
+    hf = mf.HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=5.5, fd=1e-3)
+    hf.set_reference(power)
+    hf.set_templates(templates)
+    hf.set_data(data)
+    res = hf.run(binsize=n // 4, threshold=6.5)
+    for d_idx, t_idx, _ in injections:
+        got_row = res[d_idx, t_idx]
+        ref_row = ref[d_idx, t_idx]
+        valid = ref_row["index"] >= 0
+        assert valid.any()
+        np.testing.assert_array_equal(got_row["index"][valid], ref_row["index"][valid])
+        np.testing.assert_allclose(got_row["value"][valid], ref_row["value"][valid], rtol=1e-5, atol=1e-5)
+
+
+def test_two_stage_tier0_matching_edge_branches():
+    """Two-stage matcher covers c1==0 wide-lag, c2==0 central-lag, small bank, and custom rho_min."""
+    n, b0 = 2048, 128
+    rng = np.random.default_rng(9876)
+    power = _make_profile("inspiral_canonical", n)
+    amp = np.sqrt(power)
+    k = np.arange(n, dtype=np.float64)
+    step_r = n // b0
+
+    def make_pairs(nt, lag_fn):
+        arr = np.empty((nt, n), dtype=np.complex64)
+        for fam in range(nt // 2):
+            # Shift spectral tilt slightly per family so mean in-band frequency keeps pairs adjacent.
+            tilt = np.sqrt(np.maximum(0.1, 1.0 + (fam - nt / 4.0) * (k - 64.0) / 256.0))
+            chirp = rng.uniform(0.0, 2.0 * np.pi) + 28.0 * fam * (k / (n / 2.0)) ** 2
+            a0 = amp * tilt * np.exp(1j * chirp)
+            a0 /= np.linalg.norm(a0)
+            dl = lag_fn(fam)
+            a1 = a0 * np.exp(1j * rng.uniform(-np.pi, np.pi) + (2j * np.pi * dl / n) * k)
+            arr[2 * fam] = a0.astype(np.complex64)
+            arr[2 * fam + 1] = a1.astype(np.complex64)
+        return arr
+
+    # 1. Wide-lag-only pairs (dl = +-8): Stage 1 finds c1 == 0, Stage 2 catches all pairs.
+    wide_bank = make_pairs(128, lambda f: (step_r // 2) if f % 2 == 0 else -(step_r // 2))
+    cl_wide = _screeners.cluster_tier0_candidates(wide_bank, power, n, b0, max_arity=4)
+    assert cl_wide[0] is not None and cl_wide[0].ratio == pytest.approx(0.5)
+    assert np.array_equal(np.sort(cl_wide[0].members), np.arange(128, dtype=np.int32))
+
+    # 2. Central-lag pairs (dl = 0) and high/low rho_min (Stage 1 matches all -> rem < 2 or c2 == 0).
+    central_bank = make_pairs(128, lambda f: 0)
+    for rmin in (0.85, 0.95, 0.99):
+        cl_c = _screeners.cluster_tier0_candidates(central_bank, power, n, b0, rho_min=rmin, max_arity=8)
+        assert cl_c[0] is not None and cl_c[0].ratio <= 0.5
+        for cl in cl_c:
+            if cl is not None:
+                assert np.array_equal(np.sort(cl.members), np.arange(128, dtype=np.int32))
+
+    # 3. Small bank (nt=48 <= stage1_chunk): takes clean single-stage fallback.
+    small_bank = make_pairs(48, lambda f: (step_r // 2) if f % 2 == 0 else 0)
+    cl_small = _screeners.cluster_tier0_candidates(small_bank, power, n, b0, max_arity=4)
+    assert cl_small[0] is not None and cl_small[0].ratio == pytest.approx(0.5)
+    assert np.array_equal(np.sort(cl_small[0].members), np.arange(48, dtype=np.int32))
