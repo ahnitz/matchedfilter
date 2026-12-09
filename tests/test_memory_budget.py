@@ -1381,3 +1381,49 @@ def test_tight_budget_streams_chunks_without_accumulating_root_outputs_or_kept_s
     assert not _signal_law._DRAWS
     assert not _gatedraws._SIGNAL_CACHE
     assert not _gatedraws._NOISE_CACHE
+
+
+def test_tls_survivor_scratch_does_not_grow_plan_held_bytes_and_matches_flat():
+    """Transient survivor/direct-refine buffers live in TLS, leaving plan bytes flat across
+    1-, 2-, and 3-tier chains and matching flat filtering."""
+    from matchedfilter import HierarchicalFilter, MatchedFilter, _core
+    from matchedfilter.time_domain import _tap_spectra
+
+    rng = np.random.default_rng(59)
+    n, nt, nd, bs = 1024, 32, 4, 256
+    taps = rng.standard_normal((nt, 96)).astype(np.float32)
+    counts = np.full(nt, 96, dtype=np.int64)
+    spectra = np.zeros((nt, n), dtype=np.complex64)
+    _tap_spectra(taps, counts, n, 1.0, False, spectra)
+    ref = rng.uniform(0.5, 1.5, size=n).astype(np.float32)
+    # Inject strong signals into every block so hundreds of survivors exercise all TLS buffers
+    x = rng.standard_normal(nd * n).astype(np.float32)
+    for d in range(nd):
+        x[d * n + 400 : d * n + 496] += 4.0 * taps[d % nt]
+    data = np.stack([np.fft.fft(x[d * n : (d + 1) * n]).astype(np.complex64) for d in range(nd)])
+    flat = MatchedFilter(n, ndata=nd, ntemplates=nt, device="cpu")
+    flat.set_templates(spectra)
+    flat.set_data(data)
+    want_i, want_v = flat.run(binsize=bs, threshold=4.5, window=(96, n - 96), raw=True)
+    want_i, want_v = want_i.copy(), want_v.copy()
+
+    for chain in ((128,), (64, 256), (64, 128, 256)):
+        hmf = HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=4.5, fd=1e-4, chain=chain, device="cpu")
+        hmf.set_reference(ref)
+        hmf.set_templates(spectra)
+        hmf.set_taps(taps, counts)
+        hmf.set_data(data)
+        got_i, got_v = hmf.run(binsize=bs, threshold=4.5, window=(96, n - 96), raw=True)
+        got_i, got_v = got_i.copy(), got_v.copy()
+        held0 = search_module._held_bytes([hmf])
+        # Repeat at low threshold so every pair fires into fire_d/fire_t/dfd/dft/dir_sub
+        hmf.run(binsize=bs, threshold=1.0, window=(96, n - 96), raw=True)
+        assert search_module._held_bytes([hmf]) == held0
+        # High-SNR peaks should match flat output across every chain depth
+        hi = np.abs(want_v) >= 6.0
+        assert np.any(hi)
+        assert np.array_equal(got_i[hi], want_i[hi])
+        assert np.allclose(got_v[hi], want_v[hi], atol=1e-4)
+        del hmf
+
+    _core.trim_caches()

@@ -55,8 +55,6 @@ typedef struct hmf_tier_s {
   ap_peak *cebuf;                 /* transient view into thread workspace during ap_hmf_run */
   unsigned char *pending;         /* [nd] owned series spectrum awaits ingestion */
   int npending;
-  int *fire_d,*fire_t;            /* this tier's survivors (grown on demand to fire_cap) */
-  size_t fire_cap;
   long passed;                    /* pairs that passed this tier when evaluated */
   long checked;                   /* actual inputs; independent of execution order */
   unsigned long long ticks;       /* time spent in this tier */
@@ -134,10 +132,6 @@ struct ap_hmf_plan {
   float *dx, *dout;               /* [2n] a zero-padded block copy; direct output */
   int dx_d;                       /* block row currently cached in dx, or -1 */
   size_t dx_lo, dx_hi;            /* unpacked sample span [dx_lo, dx_hi) in dx */
-  int *dfd, *dft;                 /* [df_cap] pairs the transform refines instead */
-  size_t df_cap;
-  ap_peak *dir_sub;               /* [ns*HMF_COARSE_SUBBINS] coarse sub-bin peaks of multi-bin survivors */
-  size_t dir_sub_cap;
   double dir_lagtap, dir_fftpair; /* priced: ticks per lag x tap, per whole-block refine */
   long dir_pairs, dir_lags, dir_fft, dir_edge;
   unsigned long long dir_ttd, dir_tfft;  /* ticks: direct, and the pairs it left to transform */
@@ -221,16 +215,33 @@ typedef struct {
   size_t q_cap;
   float *qstat;
   size_t qstat_cap;
+  /* Alternating per-tier survivor lists, direct-refine fallback pairs, and coarse sub-bin
+     peaks live in TLS instead of per-plan allocations so they do not bloat plan memory. */
+  int *fire_d[2], *fire_t[2];
+  size_t fire_cap[2];
+  int *dfd, *dft;
+  size_t df_cap;
+  ap_peak *dir_sub;
+  size_t dir_sub_cap;
+  const int *last_fire_d, *last_fire_t;
   int in_use;
 } hmf_ws;
 
-static void hmf_ws_destroy(void *v){
-  hmf_ws *ws=(hmf_ws *)v;
-  if(!ws) return;
+static void hmf_ws_free_buffers(hmf_ws *ws){
   ap_free(ws->spec[0]); ap_free(ws->spec[1]);
   ap_free(ws->cebuf);
   ap_free(ws->qpass); ap_free(ws->qd); ap_free(ws->qt);
   ap_free(ws->qidx); ap_free(ws->qstat);
+  ap_free(ws->fire_d[0]); ap_free(ws->fire_t[0]);
+  ap_free(ws->fire_d[1]); ap_free(ws->fire_t[1]);
+  ap_free(ws->dfd); ap_free(ws->dft);
+  ap_free(ws->dir_sub);
+}
+
+static void hmf_ws_destroy(void *v){
+  hmf_ws *ws=(hmf_ws *)v;
+  if(!ws) return;
+  hmf_ws_free_buffers(ws);
   free(ws);
 }
 
@@ -263,10 +274,7 @@ static hmf_ws *hmf_ws_get(void){ return &hmf_ws_static; }
 void ap_hmf_trim_caches(void){
   hmf_ws *ws=hmf_ws_peek();
   if(!ws || ws->in_use>0) return;
-  ap_free(ws->spec[0]); ap_free(ws->spec[1]);
-  ap_free(ws->cebuf);
-  ap_free(ws->qpass); ap_free(ws->qd); ap_free(ws->qt);
-  ap_free(ws->qidx); ap_free(ws->qstat);
+  hmf_ws_free_buffers(ws);
   memset(ws,0,sizeof(*ws));
 }
 
@@ -344,31 +352,38 @@ static inline int hmf_ensure_cebuf(ap_hmf_plan *p,hmf_tier *tr){
   return tr->cebuf ? 0 : -1;
 }
 
-static inline int hmf_ensure_fire(hmf_tier *tr,size_t need){
-  if(need<=tr->fire_cap) return 0;
-  size_t cap=tr->fire_cap ? tr->fire_cap*2u : 256u;
+static inline int hmf_ws_ensure_pair_buf(int **p_d,int **p_t,size_t *p_cap,size_t need){
+  if(need<=*p_cap) return 0;
+  size_t cap=*p_cap ? (*p_cap)*2u : 256u;
   if(cap<need) cap=need;
-  int *fd=realloc(tr->fire_d,cap*sizeof(int));
+  int *fd=realloc(*p_d,cap*sizeof(int));
   if(!fd) return -1;
-  tr->fire_d=fd;
-  int *ft=realloc(tr->fire_t,cap*sizeof(int));
+  *p_d=fd;
+  int *ft=realloc(*p_t,cap*sizeof(int));
   if(!ft) return -1;
-  tr->fire_t=ft;
-  tr->fire_cap=cap;
+  *p_t=ft;
+  *p_cap=cap;
   return 0;
 }
 
-static inline int hmf_ensure_df(ap_hmf_plan *p,size_t need){
-  if(need<=p->df_cap) return 0;
-  size_t cap=p->df_cap ? p->df_cap*2u : 256u;
-  if(cap<need) cap=need;
-  int *fd=realloc(p->dfd,cap*sizeof(int));
-  if(!fd) return -1;
-  p->dfd=fd;
-  int *ft=realloc(p->dft,cap*sizeof(int));
-  if(!ft) return -1;
-  p->dft=ft;
-  p->df_cap=cap;
+static inline int hmf_ws_ensure_fire(hmf_ws *ws,int slot,size_t need){
+  if(!ws) return -1;
+  return hmf_ws_ensure_pair_buf(&ws->fire_d[slot],&ws->fire_t[slot],&ws->fire_cap[slot],need);
+}
+
+static inline int hmf_ws_ensure_df(hmf_ws *ws,size_t need){
+  if(!ws) return -1;
+  return hmf_ws_ensure_pair_buf(&ws->dfd,&ws->dft,&ws->df_cap,need);
+}
+
+static inline int hmf_ws_ensure_dir_sub(hmf_ws *ws,size_t need){
+  if(!ws) return -1;
+  if(ws->dir_sub_cap>=need) return 0;
+  ap_peak *buf=ap_alloc64(need*sizeof(ap_peak));
+  if(!buf) return -1;
+  ap_free(ws->dir_sub);
+  ws->dir_sub=buf;
+  ws->dir_sub_cap=need;
   return 0;
 }
 
@@ -536,7 +551,6 @@ void ap_hmf_destroy(ap_hmf_plan *p){
     if(tr->mf) ap_mf_destroy(tr->mf);
     if(tr->g16) ap_gate16_destroy(tr->g16);
     ap_free(tr->scratch); ap_free(tr->fpow); ap_free(tr->pending);
-    ap_free(tr->fire_d); ap_free(tr->fire_t);
     ap_free(tr->qdm); ap_free(tr->qtm); ap_free(tr->qds); ap_free(tr->qts); ap_free(tr->qscr);
   }
   if(!p->shared_from){
@@ -555,8 +569,7 @@ void ap_hmf_destroy(ap_hmf_plan *p){
   if(p->prod_scratch) ap_free(p->prod_scratch);
   if(p->dump) fclose(p->dump);
   if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
-  ap_free(p->dtime); ap_free(p->dhave);  ap_free(p->dx); ap_free(p->dout); ap_free(p->dfd); ap_free(p->dft);
-  ap_free(p->dir_sub);
+  ap_free(p->dtime); ap_free(p->dhave); ap_free(p->dx); ap_free(p->dout);
   ap_free(p);
 }
 
@@ -568,7 +581,7 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
   const void *blocks[]={
     p,p->fwd,p->dspec,p->dcopy,p->dready,p->dmirrored,p->tready,p->twiddles,
     p->tw_scratch,p->prod_scratch,p->dtime,
-    p->dhave,p->dx,p->dout,p->dfd,p->dft,p->dir_sub,
+    p->dhave,p->dx,p->dout,
     p->tier0_off,p->tier0_members,p->tier0_uncl_pend,p->cluster_marks,
     p->tier1_qtm,p->tier1_qts,p->tier1_off,p->tier1_members,p->tier1_map,p->tier1_uncl_pend};
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
@@ -584,7 +597,7 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
   }
   for(int i=0;i<p->ntiers;i++){
     const hmf_tier *tr=&p->tier[i];
-    const void *tb[]={tr->scratch,tr->fpow,tr->pending,tr->fire_d,tr->fire_t,
+    const void *tb[]={tr->scratch,tr->fpow,tr->pending,
                       tr->qdm,tr->qtm,tr->qds,tr->qts,tr->qscr};
     for(size_t j=0;j<sizeof(tb)/sizeof(tb[0]);j++) total+=ap_block_bytes(tb[j]);
     total+=ap_mf_nbytes(tr->mf)+ap_gate16_nbytes(tr->g16);
@@ -666,9 +679,6 @@ fail:
   p->taps_slab=NULL; p->taps=NULL; p->tap_len=NULL; p->taps_shared=0;
   ap_free(p->dx); p->dx=NULL;
   ap_free(p->dout); p->dout=NULL;
-  ap_free(p->dfd); p->dfd=NULL;
-  ap_free(p->dft); p->dft=NULL;
-  p->df_cap=0;
   p->tap_cplx=0;
   return -1;
 }
@@ -1692,10 +1702,10 @@ int ap_hmf_set_tier1_clusters(ap_hmf_plan *p,int nc,const float *specs,
    quantisation once nfire exceeds one FP32 vector (ql/2). Below that the tier runs in FP32. */
 static inline long hmf_min_q15_pairs(int ql){ return ql > 1 ? ql / 2 + 1 : 1; }
 
-static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,size_t nb,
+static int hmf_run_tier0_clustered(ap_hmf_plan *p,hmf_ws *ws,int d0,int nd,int fast_sparse,size_t nb,
                                    ap_peak *peaks,int *counts,size_t start,size_t end,
                                    const int **out_fire_d,const int **out_fire_t,int *out_nfire);
-static int hmf_run_tier1_clustered(ap_hmf_plan *p,int d0,int fast_sparse,size_t nb,
+static int hmf_run_tier1_clustered(ap_hmf_plan *p,hmf_ws *ws,int d0,int fast_sparse,size_t nb,
                                    ap_peak *peaks,int *counts,size_t start,size_t end,
                                    const int *in_d,const int *in_t,int nin,
                                    const int **out_fire_d,const int **out_fire_t,int *out_nfire);
@@ -2061,7 +2071,7 @@ static int hmf_job_win_ok(const ap_hmf_sparse_job *jb,int b0,int g,size_t nb){
   return 1;
 }
 
-static int hmf_run_sparse_slab(ap_hmf_sparse_job *jb,size_t *cap,int b0,int g,size_t nb0,
+static int hmf_run_sparse_slab(ap_hmf_sparse_job *jb,hmf_ws *ws,size_t *cap,int b0,int g,size_t nb0,
                                ap_peak *slab_pk,int *slab_cnt){
   ap_hmf_plan *p=jb->p;
   int *cnt_ptr = jb->counts ? jb->counts+(size_t)b0*(size_t)jb->nt : slab_cnt;
@@ -2082,8 +2092,11 @@ static int hmf_run_sparse_slab(ap_hmf_sparse_job *jb,size_t *cap,int b0,int g,si
   jb->total += r;
   const int nfire=(int)(ltr->passed-prev_passed);
   if(r>0 && nfire>0){
+    const int *fire_d = ws->last_fire_d;
+    const int *fire_t = ws->last_fire_t;
+    if(!fire_d || !fire_t) return -1;
     for(int f=0;f<nfire;f++){
-      const int d=ltr->fire_d[f], t=ltr->fire_t[f];
+      const int d=fire_d[f], t=fire_t[f];
       const size_t lrow=(size_t)d*(size_t)jb->nt+(size_t)t;
       if(cnt_ptr[lrow]<=0) continue;
       const size_t grow=((size_t)b0+(size_t)d)*(size_t)jb->nt+(size_t)t;
@@ -2168,7 +2181,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
           goto fail;
         }
         p->c_series += ap_ticks()-t_fwd;
-        const int rc=hmf_run_sparse_slab(jb,&caps[c0],cur,g,nb0[c0],slab_pk,slab_cnt);
+        const int rc=hmf_run_sparse_slab(jb,ws,&caps[c0],cur,g,nb0[c0],slab_pk,slab_cnt);
         for(int j=0;j<g;j++) p->dtime[j]=NULL;
         if(rc<0){ p->spec=NULL; goto fail; }
         cur+=g;
@@ -2240,7 +2253,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
           const int cur_g   = pass_q==0 ? g : qg;
           ap_hmf_sparse_job *cjb=&jobs[cur_idx];
           ap_hmf_plan *cp=cjb->p;
-          if(hmf_run_sparse_slab(cjb,&caps[cur_idx],b0[cur_idx],cur_g,nb0[cur_idx],
+          if(hmf_run_sparse_slab(cjb,ws,&caps[cur_idx],b0[cur_idx],cur_g,nb0[cur_idx],
                                  slab_pk,slab_cnt)<0){
             for(int j=0;j<cur_g;j++) cp->dtime[j]=NULL;
             if(pass_q==0 && qpeer>=0) for(int j=0;j<qg;j++) jobs[qpeer].p->dtime[j]=NULL;
@@ -2275,7 +2288,7 @@ int ap_hmf_run_series_batch_sparse(ap_hmf_sparse_job *jobs,int njobs){
               }
               kp->c_series += ap_ticks()-t_sh;
             }
-            const int rc=hmf_run_sparse_slab(kjb,&caps[k],b0[k],cur_g,nb0[k],slab_pk,slab_cnt);
+            const int rc=hmf_run_sparse_slab(kjb,ws,&caps[k],b0[k],cur_g,nb0[k],slab_pk,slab_cnt);
             if(kp!=cp){
               for(int j=0;j<cur_g;j++){
                 cp->dmirrored[j] |= kp->dmirrored[j];
@@ -2598,7 +2611,7 @@ static int survivor_needs_sub(const ap_hmf_plan *p,const hmf_tier *tr,
   return b0>a0 && p->dir_lagtap*(double)(b0-a0)*p->tap_len[gt] < p->dir_fftpair;
 }
 
-static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
+static int hmf_refine(ap_hmf_plan *p, hmf_ws *ws, const int *fire_d, const int *fire_t,
                       int d0, int t0, int nt, int nfire,
                       size_t binsize, float threshold,
                       ap_peak *peaks, int *counts, size_t start, size_t end){
@@ -2629,30 +2642,26 @@ static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
   unsigned long long q1=ap_ticks();
 
   /* Batch coarse sub-window peaks across multi-bin direct survivors in one call. */
-  if(hmf_ensure_df(p,(size_t)nfire)) return -1;
+  if(hmf_ws_ensure_df(ws,(size_t)nfire)) return -1;
   int ns=0, have_sub=0;
   for(int j=0;j<nfire;j++){
     const int d=fire_d[j], t=fire_t[j];
     if(survivor_needs_sub(p,tr,d0+d,t0+t,(size_t)d*nt+t,start,hi,R,binsize)){
-      p->dfd[ns]=d; p->dft[ns]=t; ns++;
+      ws->dfd[ns]=d; ws->dft[ns]=t; ns++;
     }
   }
   if(ns>0 && ncb>1){
     for(int k=0;tr->npending && k<ns;k++){
-      const int gd=d0+p->dfd[k];
+      const int gd=d0+ws->dfd[k];
       if(tr->pending[gd] & HMF_PEND_MF){
         if(ingest_tier_data_target_exec(p,tr,t_exec,gd,p->dspec[gd],1,0)) return -1;
         hmf_set_pending(tr,gd,(unsigned char)(tr->pending[gd] & ~HMF_PEND_MF));
       }
     }
     const size_t need=(size_t)ns*(size_t)ncb;
-    if(p->dir_sub_cap<need){
-      ap_peak *buf=ap_alloc64(need*sizeof(ap_peak));
-      if(!buf) return -1;
-      ap_free(p->dir_sub); p->dir_sub=buf; p->dir_sub_cap=need;
-    }
-    const int rc=ap_mf_run_pairs_packed(t_exec->mf,d0,p->dfd,p->dft,ns,t0,
-                                        cbs,sthr,p->dir_sub,cstart,cend);
+    if(hmf_ws_ensure_dir_sub(ws,need)) return -1;
+    const int rc=ap_mf_run_pairs_packed(t_exec->mf,d0,ws->dfd,ws->dft,ns,t0,
+                                        cbs,sthr,ws->dir_sub,cstart,cend);
     if(rc<0) return -1;
     have_sub=(rc>0);
   }
@@ -2672,7 +2681,7 @@ static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
                            peaks+row*nb+jb0,1,start,hi);
     } else if(survivor_needs_sub(p,tr,d0+d,t0+t,row,start,hi,R,binsize)){
       const ap_peak ce=tr->cebuf[row];
-      const ap_peak *cp=have_sub ? p->dir_sub+(size_t)s*(size_t)ncb : NULL;
+      const ap_peak *cp=have_sub ? ws->dir_sub+(size_t)s*(size_t)ncb : NULL;
       s++;
       ap_peak loc[HMF_MAX_DIRECT_BINS];
       int need_corr=0, corr_ok=1;
@@ -2727,7 +2736,7 @@ static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
         c=refine_direct_pair(p,d0+d,t0+t,loc,ntouch,R,binsize,rem,threshold,
                              peaks+row*nb+jb0,ntouch,start,hi);
     }
-    if(c==-2){ p->dfd[nf]=d; p->dft[nf]=t; nf++; continue; }
+    if(c==-2){ ws->dfd[nf]=d; ws->dft[nf]=t; nf++; continue; }
     for(size_t b=0;b<jb0;b++) peaks[row*nb+b]=(ap_peak){-1,0.f,0.f,0.f};
     for(size_t b=jb1+1;b<nb;b++) peaks[row*nb+b]=(ap_peak){-1,0.f,0.f,0.f};
     if(counts) counts[row]=c;
@@ -2737,7 +2746,7 @@ static int hmf_refine(ap_hmf_plan *p, const int *fire_d, const int *fire_t,
   p->dir_ttd+=q2-q1;
   if(nf){
     p->dir_fft+=nf;
-    int r=hmf_refine_fft(p,p->dfd,p->dft,d0,t0,nt,nf,binsize,threshold,peaks,counts,start,end);
+    int r=hmf_refine_fft(p,ws->dfd,ws->dft,d0,t0,nt,nf,binsize,threshold,peaks,counts,start,end);
     if(r<0) return -1;
     total+=r;
     p->dir_tfft+=ap_ticks()-q2;
@@ -2810,7 +2819,7 @@ static int run_gate_pairs(ap_hmf_plan *p,hmf_tier *tr,hmf_tier *t_exec,int d0,in
                                 tr->cebuf,NULL,lo,hi,nt);
 }
 
-static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
+static int hmf_run_body(ap_hmf_plan *p,hmf_ws *ws,int d0,int nd,int t0,int nt,
                         size_t binsize,float threshold,
                         ap_peak *peaks,int *counts,size_t start,size_t end){
   const size_t n=p->n;
@@ -2818,10 +2827,13 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
   const int fast_sparse = p->sparse && counts;
   if(fast_sparse && p->sparse == 1) memset(counts, 0, (size_t)nd * (size_t)nt * sizeof(int));
 
+  ws->last_fire_d=NULL;
+  ws->last_fire_t=NULL;
   const int *fire_d=NULL,*fire_t=NULL;
   int nfire=0;
   for(int i=0;i<p->ntiers;i++){
     hmf_tier *tr=&p->tier[i];
+    const int fslot = i & 1;
     /* Coarse sample j maps to full lag j*R. Widen by one coarse sample at each end, so a
        signal near either end of the caller's window has coarse samples on both sides: without
        the far one, one up to R lags past the last coarse sample kept 0.47 of its SNR. */
@@ -2832,7 +2844,7 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
     const size_t cspan = cend>cstart ? cend-cstart : 1;
     if(i==0 && p->tier0_clustered){
       if(t0==0 && nt==p->nt && !p->dump){
-        int rc=hmf_run_tier0_clustered(p,d0,nd,fast_sparse,nb,peaks,counts,start,end,
+        int rc=hmf_run_tier0_clustered(p,ws,d0,nd,fast_sparse,nb,peaks,counts,start,end,
                                        &fire_d,&fire_t,&nfire);
         if(rc<=0) return rc;
         /* For a 1-tier clustered chain with direct time-domain refine active, elect each
@@ -2871,7 +2883,7 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
     if(i==1 && p->tier1_clustered){
       const int elect_last1 = (i==p->ntiers-1 && p->direct && p->taps) ? 1 : 0;
       if(t0==0 && nt==p->nt && !p->dump && !elect_last1){
-        int rc=hmf_run_tier1_clustered(p,d0,fast_sparse,nb,peaks,counts,start,end,
+        int rc=hmf_run_tier1_clustered(p,ws,d0,fast_sparse,nb,peaks,counts,start,end,
                                        fire_d,fire_t,nfire,&fire_d,&fire_t,&nfire);
         if(rc<=0) return rc;
         continue;
@@ -2918,9 +2930,9 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
       int k=0;
       if(fast_sparse && !p->dump && !p->trace){
         if(ns>0){
-          if(hmf_ensure_fire(tr,(size_t)ns)) return -1;
-          int * restrict dst_d = tr->fire_d;
-          int * restrict dst_t = tr->fire_t;
+          if(hmf_ws_ensure_fire(ws,fslot,(size_t)ns)) return -1;
+          int * restrict dst_d = ws->fire_d[fslot];
+          int * restrict dst_t = ws->fire_t[fslot];
           for(int d=0;d<nd;d++){
             const unsigned char *qp = p->qpass + (size_t)d*nt;
             int t=0;
@@ -2990,14 +3002,14 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
           }
         }
         if(fast_sparse && checked_d && checked_t){
-          if(hmf_ensure_fire(tr,(size_t)nfire)) return -1;
+          if(hmf_ws_ensure_fire(ws,fslot,(size_t)nfire)) return -1;
           nnext = ap_q15_pairs_batch_on(p->full_fft,tr->m,t_exec->qdm,t_exec->qds,t_exec->qtm,t_exec->qts,
                                         d0,t0,checked_d,checked_t,nfire,thr,1,cstart,cend,
-                                        tr->fire_d,tr->fire_t,NULL,qlag,t_exec->qscr);
+                                        ws->fire_d[fslot],ws->fire_t[fslot],NULL,qlag,t_exec->qscr);
           if(nnext < 0) return -1;
           if(qlag){
             for(int k=0;k<nnext;k++)
-              tr->cebuf[(size_t)tr->fire_d[k]*nt + tr->fire_t[k]].index = qlag[k];
+              tr->cebuf[(size_t)ws->fire_d[fslot][k]*nt + ws->fire_t[fslot][k]].index = qlag[k];
           }
           q15_direct_fire = 2;
         } else {
@@ -3008,9 +3020,9 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         }
       } else if(!use_q15 && t_exec->g16 && fast_sparse && checked_d && checked_t
                 && !p->dump && !p->trace){
-        if(hmf_ensure_fire(tr,(size_t)nfire)) return -1;
+        if(hmf_ws_ensure_fire(ws,fslot,(size_t)nfire)) return -1;
         nnext = run_gate_pairs(p,tr,t_exec,d0,t0,nt,checked_d,checked_t,nfire,start,end,
-                               thr,use_q15,elect_last,qlag,tr->fire_d,tr->fire_t);
+                               thr,use_q15,elect_last,qlag,ws->fire_d[fslot],ws->fire_t[fslot]);
         if(nnext < 0) return -1;
         q15_direct_fire = 2;
       } else if(run_gate_pairs(p,tr,t_exec,d0,t0,nt,checked_d,checked_t,nfire,start,end,
@@ -3030,13 +3042,13 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
     if(q15_direct_fire == 1){
       nnext = nchecked;
     } else if(q15_direct_fire == 2){
-      /* Survivors already compacted directly into tr->fire_d, tr->fire_t. */
+      /* Survivors already compacted directly into ws->fire_d[fslot], ws->fire_t[fslot]. */
     } else if(i>0 && use_q15 && fast_sparse && checked_d && checked_t){
       /* Fast 8-byte SWAR scan of p->qpass in incoming (d, t) order without touching cebuf. */
-      if(nchecked>0 && hmf_ensure_fire(tr,(size_t)nchecked)) return -1;
+      if(nchecked>0 && hmf_ws_ensure_fire(ws,fslot,(size_t)nchecked)) return -1;
       const unsigned char * restrict qp = p->qpass;
-      int * restrict dst_d = tr->fire_d;
-      int * restrict dst_t = tr->fire_t;
+      int * restrict dst_d = ws->fire_d[fslot];
+      int * restrict dst_t = ws->fire_t[fslot];
       int j=0;
       for(;j+8<=nchecked;j+=8){
         uint64_t w;
@@ -3059,7 +3071,7 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         dst_d[nnext]=d; dst_t[nnext]=t; nnext++;
       }
     } else {
-      if(nchecked>0 && hmf_ensure_fire(tr,(size_t)nchecked)) return -1;
+      if(nchecked>0 && hmf_ws_ensure_fire(ws,fslot,(size_t)nchecked)) return -1;
       for(int j=0;j<nchecked;j++){
         const int d = checked_d ? checked_d[j] : j/nt;
         const int t = checked_t ? checked_t[j] : j%nt;
@@ -3079,7 +3091,7 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
         }
         if(fire){
           if(qlag) tr->cebuf[row].index = qlag[j];
-          tr->fire_d[nnext]=d; tr->fire_t[nnext]=t; nnext++;
+          ws->fire_d[fslot][nnext]=d; ws->fire_t[fslot][nnext]=t; nnext++;
         } else if(!fast_sparse){
           reject_row(p,peaks,counts,row,nb);
         }
@@ -3087,12 +3099,14 @@ static int hmf_run_body(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
     }
     tr->checked += i==0 ? (long)nd*nt : nchecked;
     tr->passed += nnext;
-    fire_d=tr->fire_d; fire_t=tr->fire_t; nfire=nnext;
+    fire_d=ws->fire_d[fslot]; fire_t=ws->fire_t[fslot]; nfire=nnext;
     if(!nfire) return 0;
   }
+  ws->last_fire_d=fire_d;
+  ws->last_fire_t=fire_t;
   p->trig += nfire;
   unsigned long long r0=ap_ticks();
-  int r = hmf_refine(p, fire_d, fire_t, d0, t0, nt, nfire, binsize, threshold,
+  int r = hmf_refine(p, ws, fire_d, fire_t, d0, t0, nt, nfire, binsize, threshold,
                      peaks, counts, start, end);
   p->c_ref += ap_ticks()-r0;
   return r;
@@ -3110,15 +3124,16 @@ int ap_hmf_run(ap_hmf_plan *p,int d0,int nd,int t0,int nt,
   for(int i=0;i<p->ntiers;i++)
     if(!isfinite(p->tier[i].thr) || p->tier[i].thr < 0) return -1;
   hmf_ws *ws=hmf_ws_get();
-  if(ws) ws->in_use++;
+  if(!ws) return -1;
+  ws->in_use++;
   if((p->q15 || p->tier1_clustered) && hmf_ws_bind_q(ws,p,(p->dump||p->trace))){
-    if(ws) ws->in_use--;
+    ws->in_use--;
     return -1;
   }
-  int rc=hmf_run_body(p,d0,nd,t0,nt,binsize,threshold,peaks,counts,start,end);
+  int rc=hmf_run_body(p,ws,d0,nd,t0,nt,binsize,threshold,peaks,counts,start,end);
   p->qpass=NULL; p->qd=NULL; p->qt=NULL; p->qidx=NULL; p->qstat=NULL;
   for(int i=0;i<p->ntiers;i++) p->tier[i].cebuf=NULL;
-  if(ws) ws->in_use--;
+  ws->in_use--;
   return rc;
 }
 
@@ -3153,7 +3168,7 @@ static inline int hmf_take_marked(uint64_t * restrict marks,int nwords,int d,
   return k;
 }
 
-static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,size_t nb,
+static int hmf_run_tier0_clustered(ap_hmf_plan *p,hmf_ws *ws,int d0,int nd,int fast_sparse,size_t nb,
                                    ap_peak *peaks,int *counts,size_t start,size_t end,
                                    const int **out_fire_d,const int **out_fire_t,int *out_nfire){
   hmf_tier *tr=&p->tier[0];
@@ -3230,8 +3245,8 @@ static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,
             }
           }
           if(!nrow) continue;
-          if(hmf_ensure_fire(tr,(size_t)(nnext+nrow))) return -1;
-          nnext=hmf_take_marked(marks,nwords,d,tr->fire_d,tr->fire_t,nnext);
+          if(hmf_ws_ensure_fire(ws,0,(size_t)(nnext+nrow))) return -1;
+          nnext=hmf_take_marked(marks,nwords,d,ws->fire_d[0],ws->fire_t[0],nnext);
         }
       }
     } else {
@@ -3262,8 +3277,8 @@ static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,
           }
         }
         if(!nrow) continue;
-        if(hmf_ensure_fire(tr,(size_t)(nnext+nrow))) return -1;
-        nnext=hmf_take_marked(marks,nwords,d,tr->fire_d,tr->fire_t,nnext);
+        if(hmf_ws_ensure_fire(ws,0,(size_t)(nnext+nrow))) return -1;
+        nnext=hmf_take_marked(marks,nwords,d,ws->fire_d[0],ws->fire_t[0],nnext);
       }
     }
     p->qpassed+=nnext;
@@ -3288,8 +3303,8 @@ static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,
           }
         }
         if(!nrow) continue;
-        if(hmf_ensure_fire(tr,(size_t)(nnext+nrow))) return -1;
-        nnext=hmf_take_marked(marks,nwords,d,tr->fire_d,tr->fire_t,nnext);
+        if(hmf_ws_ensure_fire(ws,0,(size_t)(nnext+nrow))) return -1;
+        nnext=hmf_take_marked(marks,nwords,d,ws->fire_d[0],ws->fire_t[0],nnext);
       }
     } else {
       for(int d=0;d<nd;d++){
@@ -3320,8 +3335,8 @@ static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,
           }
         }
         if(!nrow) continue;
-        if(hmf_ensure_fire(tr,(size_t)(nnext+nrow))) return -1;
-        nnext=hmf_take_marked(marks,nwords,d,tr->fire_d,tr->fire_t,nnext);
+        if(hmf_ws_ensure_fire(ws,0,(size_t)(nnext+nrow))) return -1;
+        nnext=hmf_take_marked(marks,nwords,d,ws->fire_d[0],ws->fire_t[0],nnext);
       }
     }
   }
@@ -3329,13 +3344,13 @@ static int hmf_run_tier0_clustered(ap_hmf_plan *p,int d0,int nd,int fast_sparse,
   p->pairs+=(long)nd*nt;
   tr->checked+=(long)nd*nc;
   tr->passed+=nnext;
-  *out_fire_d=tr->fire_d;
-  *out_fire_t=tr->fire_t;
+  *out_fire_d=ws->fire_d[0];
+  *out_fire_t=ws->fire_t[0];
   *out_nfire=nnext;
   return nnext>0 ? 1 : 0;
 }
 
-static int hmf_run_tier1_clustered(ap_hmf_plan *p,int d0,int fast_sparse,size_t nb,
+static int hmf_run_tier1_clustered(ap_hmf_plan *p,hmf_ws *ws,int d0,int fast_sparse,size_t nb,
                                    ap_peak *peaks,int *counts,size_t start,size_t end,
                                    const int *in_d,const int *in_t,int nin,
                                    const int **out_fire_d,const int **out_fire_t,int *out_nfire){
@@ -3459,16 +3474,16 @@ static int hmf_run_tier1_clustered(ap_hmf_plan *p,int d0,int fast_sparse,size_t 
       j1++;
     }
     if(nrow){
-      if(hmf_ensure_fire(tr,(size_t)(nnext+nrow))) return -1;
-      nnext=hmf_take_marked(marks,nwords,d,tr->fire_d,tr->fire_t,nnext);
+      if(hmf_ws_ensure_fire(ws,1,(size_t)(nnext+nrow))) return -1;
+      nnext=hmf_take_marked(marks,nwords,d,ws->fire_d[1],ws->fire_t[1],nnext);
     }
     j0=j1;
   }
 
   tr->checked+=ncand;
   tr->passed+=nnext;
-  *out_fire_d=tr->fire_d;
-  *out_fire_t=tr->fire_t;
+  *out_fire_d=ws->fire_d[1];
+  *out_fire_t=ws->fire_t[1];
   *out_nfire=nnext;
   return nnext>0 ? 1 : 0;
 }

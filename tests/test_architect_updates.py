@@ -108,13 +108,29 @@ def test_timedomainfilterbank_2d_raw_taps_and_memory():
     assert bank_list._raw_taps is None
     assert bank_list._taps_list is None
 
+    # Hierarchical banks with 2D ndarray taps skip building _taps_list even before build
+    hier_2d = TimeDomainFilterBank(taps_2d, tap_counts=counts, engine='hier', threshold=5.0, binsize=256)
+    hier_list = TimeDomainFilterBank(taps_list, tap_counts=counts, engine='hier', threshold=5.0, binsize=256)
+    assert hier_2d._taps_list is None
+    assert hier_2d._raw_taps is not None
+
+    ref = np.ones(1024, dtype=np.float32)
+    hier_2d.set_reference(ref, delta_f=1.0)
+    hier_list.set_reference(ref, delta_f=1.0)
+    assert hier_2d._raw_taps is None
+    assert hier_2d._taps_list is None
+
     # Filter outputs should match
     data = (rng.standard_normal(32768) + 1j * rng.standard_normal(32768)).astype(np.complex64)
     res_2d = bank_2d.filter_series(data)
     res_list = bank_list.filter_series(data)
+    res_h2d = hier_2d.filter_series(data)
+    res_hlist = hier_list.filter_series(data)
 
     assert np.array_equal(res_2d.sample_indices, res_list.sample_indices)
     assert np.allclose(res_2d.snr, res_list.snr, atol=1e-5)
+    assert np.array_equal(res_h2d.sample_indices, res_hlist.sample_indices)
+    assert np.allclose(res_h2d.snr, res_hlist.snr, atol=1e-5)
 
 
 def test_public_taps_to_spectra_api():

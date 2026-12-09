@@ -919,6 +919,7 @@ class TimeDomainFilterBank:
             else:
                 tap_counts = np.asarray(tap_counts, dtype=np.int64)
             taps_list = [np.asarray(t, dtype=tdt) for t in taps]
+            held = np.array([len(t) for t in taps], dtype=np.int64)
         elif isinstance(taps, np.ndarray):
             if taps.ndim == 1:
                 taps = taps[None, :]
@@ -927,7 +928,9 @@ class TimeDomainFilterBank:
                 tap_counts = np.full(n_templates, taps.shape[1], dtype=np.int64)
             else:
                 tap_counts = np.asarray(tap_counts, dtype=np.int64)
-            taps_list = [taps[i, :tap_counts[i]].astype(tdt) for i in range(n_templates)]
+            # _build reads directly from _raw_taps, avoiding millions of per-row slice arrays
+            taps_list = None
+            held = np.full(n_templates, taps.shape[1], dtype=np.int64)
             self._raw_taps = np.ascontiguousarray(taps, dtype=tdt)
         else:
             self._raw_taps = None
@@ -935,7 +938,6 @@ class TimeDomainFilterBank:
 
         if len(tap_counts) != n_templates:
             raise ValueError(f"tap_counts length ({len(tap_counts)}) does not match n_templates ({n_templates})")
-        held = np.array([len(t) for t in taps], dtype=np.int64)
         if np.any(tap_counts < 0) or np.any(tap_counts > held):
             bad = int(np.flatnonzero((tap_counts < 0) | (tap_counts > held))[0])
             raise ValueError("tap_counts[%d] = %d is outside its template's %d taps"
