@@ -1422,16 +1422,24 @@ class HierarchicalFilter(MatchedFilter):
             limit = best_upper * (tie_slack if b0 < best_b0 else 1.0)
             if lb_by_b0[b0] >= limit or not math.isfinite(lb_by_b0[b0]):
                 continue
-            def bound(ratio, b0=b0):
+            bound_memo = {round(float(opt_map[b0]), 4): lb_by_b0[b0]} if is_cpu else {}
+
+            def bound(ratio, b0=b0, memo=bound_memo):
                 # the cheapest chain from b0 with tier 0 at this screener ratio
                 # and no loss of signal (alpha 1, no lag padding): a lower bound
+                rk = round(float(ratio), 4)
+                hit = memo.get(rk)
+                if hit is not None:
+                    return hit
                 _, plans_r = _gatechain.choose_chain(
                     self._profile_class, self.n, snr, self.fd,
                     ntemplates=self.ntemplates,
                     cost=base_cm.with_tier0_cluster({b0: ratio}, single_tier=is_cpu),
                     max_tiers=tiers,
                     window=self.search_window, first=b0)
-                return min((q["cost"] for q in plans_r), default=float("inf"))
+                ans = min((q["cost"] for q in plans_r), default=float("inf"))
+                memo[rk] = ans
+                return ans
 
             def next_can_win(prev_cl, cur_cap=2, limit=limit, bound=bound, opt_b=opt_map[b0]):
                 nt = int(prev_cl.members.size)

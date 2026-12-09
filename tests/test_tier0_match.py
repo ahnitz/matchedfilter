@@ -414,3 +414,61 @@ def test_tier0_pair_scores_edge_and_size_cap(target, length):
         assert cnt == 1 and (int(out_a[0]), int(out_b[0])) == (16, 17)
     finally:
         mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("length", [29, 64])
+def test_tier0_pair_scores_prefilter_and_all_pruned(target, length):
+    """Sqrt-free stretch pruning matches floor=0 on pairs >= floor and exits cleanly when all pruned."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        mc = 34
+        rng = np.random.default_rng(7100 + length)
+        k = np.arange(length, dtype=np.float64)
+        U = np.empty((mc, length), dtype=np.complex64)
+        # Mix band-separated (magnitude-pruned) pairs and shifted coherent pairs.
+        half = length // 2
+        for b in range(mc):
+            vec = np.zeros(length, dtype=np.complex128)
+            if b % 3 == 0:
+                vec[:half] = rng.standard_normal(half) + 1j * rng.standard_normal(half)
+            elif b % 3 == 1:
+                vec[half:] = rng.standard_normal(length - half) + 1j * rng.standard_normal(length - half)
+            else:
+                vec[:half] = (U[b - 2, :half] if b >= 2 else 1.0) + 0.08 * (
+                    rng.standard_normal(half) + 1j * rng.standard_normal(half)
+                )
+            vec /= np.linalg.norm(vec)
+            U[b] = vec.astype(np.complex64)
+        lags = np.arange(-3, 4, dtype=np.float64)
+        S = np.exp((-2j * np.pi / 256.0) * (lags[:, None] * k[None, :])).astype(np.complex64)
+        Ur = np.ascontiguousarray(U.real, dtype=np.float32)
+        Ui = np.ascontiguousarray(U.imag, dtype=np.float32)
+        Sr = np.ascontiguousarray(S.real, dtype=np.float32)
+        Si = np.ascontiguousarray(S.imag, dtype=np.float32)
+        v = np.ones(mc, dtype=np.float64)
+
+        r2_0 = np.empty((mc, mc), dtype=np.float32)
+        bs_0 = np.empty((mc, mc), dtype=np.int32)
+        _core.tier0_pair_scores(Ur, Ui, Sr, Si, v, 0.0, r2_0, bs_0)
+
+        floor = 0.81
+        r2_f = np.empty((mc, mc), dtype=np.float32)
+        bs_f = np.empty((mc, mc), dtype=np.int32)
+        _core.tier0_pair_scores(Ur, Ui, Sr, Si, v, floor, r2_f, bs_f)
+        above = r2_0 >= floor
+        assert np.any(above)
+        np.testing.assert_array_equal(r2_f[above], r2_0[above])
+        np.testing.assert_array_equal(bs_f[above], bs_0[above])
+        assert np.all(r2_f[~above] < floor)
+
+        # High floor that prunes every live pair satisfies < floor everywhere (and exits all-zero on Highway targets).
+        _core.tier0_pair_scores(Ur, Ui, Sr, Si, v, 1.01, r2_f, bs_f)
+        assert np.all(r2_f < 1.01)
+        if target != "AVX":
+            assert not np.any(r2_f)
+            assert not np.any(bs_f)
+    finally:
+        mf.set_target(None)

@@ -504,3 +504,92 @@ def test_tier0_retention_lag_unroll_exactness(target, reach, length):
                 assert np.all(np.isnan(got_bad[1:]))
     finally:
         mf.set_target(None)
+
+
+@pytest.mark.parametrize("target", _core.targets())
+@pytest.mark.parametrize("length", [13, 32])
+def test_tier0_pass_and_retention_cached_tuple_inputs(target, length):
+    """Cached float32/split-tuple inputs match legacy complex128/complex64 paths bit-for-bit."""
+    import matchedfilter as mf
+
+    mf.set_target(target)
+    try:
+        # 1. tier0_pass with exp_all64 + pre-transposed (shifts_tr, shifts_ti) tuple
+        args, extra = _setting(3, 2, K=length)
+        alphas = np.ones(args[0].shape[0])
+        c_ref, r_ref, out_ref = _run(args, extra, 4, 0.90, alphas)
+
+        exp_all = args[4]
+        exp_all64 = np.ascontiguousarray(exp_all.astype(np.complex64))
+        shifts64 = np.ascontiguousarray(args[5].astype(np.complex64))
+        nsh = shifts64.shape[0]
+        nshp = ((nsh + 15) // 16) * 16
+        shifts_tr = np.zeros((length, nshp), dtype=np.float32)
+        shifts_ti = np.zeros((length, nshp), dtype=np.float32)
+        shifts_tr[:, :nsh] = shifts64.real.T
+        shifts_ti[:, :nsh] = shifts64.imag.T
+        cached_args = list(args)
+        cached_args[4] = exp_all64
+        cached_args[5] = (shifts_tr, shifts_ti)
+        c_new, r_new, out_new = _run(cached_args, extra, 4, 0.90, alphas)
+        assert c_new == c_ref and r_new == r_ref
+        nc_pass = args[8].shape[0] - c_ref
+        for key in ("vecs", "v", "dl"):
+            np.testing.assert_array_equal(out_new[key][:nc_pass], out_ref[key][:nc_pass])
+        np.testing.assert_array_equal(out_new["offsets"][:nc_pass + 1], out_ref["offsets"][:nc_pass + 1])
+        np.testing.assert_array_equal(out_new["members"], out_ref["members"])
+        np.testing.assert_array_equal(out_new["alphas"], out_ref["alphas"])
+
+        # 2. tier0_pair_level with optional exp_all64 argument
+        C, inv_sqrt_v, v, W, exp_all_p = args[:5]
+        pa = np.array([0, 2, 4], dtype=np.int32)
+        pb = np.array([1, 3, 5], dtype=np.int32)
+        pdl = np.zeros(pa.size, dtype=np.int64)
+        nc0, reach0, out_p0 = _run_pairs(C, inv_sqrt_v, v, W, exp_all_p, 2, 0.85, C.shape[0], pa, pb, pdl)
+        out_p1 = {k: np.empty_like(val) for k, val in out_p0.items()}
+        nc1, reach1 = _core.tier0_pair_level(
+            C, inv_sqrt_v, v, W, exp_all_p, 1, 0.85, C.shape[0], pa, pb, pdl,
+            out_p1["vecs"], out_p1["v"], out_p1["dl"], out_p1["offsets"], out_p1["members"],
+            out_p1["alphas"], exp_all64,
+        )
+        assert nc1 == nc0 and reach1 == reach0
+        for key in ("vecs", "v", "dl"):
+            np.testing.assert_array_equal(out_p1[key][:nc0], out_p0[key][:nc0])
+        np.testing.assert_array_equal(out_p1["offsets"][:nc0 + 1], out_p0["offsets"][:nc0 + 1])
+        np.testing.assert_array_equal(out_p1["members"], out_p0["members"])
+        np.testing.assert_array_equal(out_p1["alphas"], out_p0["alphas"])
+
+        # 3. tier0_retention with pre-split (exp_r, exp_i) tuple vs complex64 exp_all
+        R, reach = 8, 5
+        nc, nt = 3, 7
+        rng = np.random.default_rng(7700 + length)
+        bvecs = (rng.standard_normal((nc, length)) + 1j * rng.standard_normal((nc, length))).astype(np.complex64)
+        wc = (rng.standard_normal((nt, length)) + 1j * rng.standard_normal((nt, length))).astype(np.complex64)
+        ex = (rng.standard_normal((2 * R + 1, length)) + 1j * rng.standard_normal((2 * R + 1, length))).astype(np.complex64)
+        ex_r = np.ascontiguousarray(ex.real, dtype=np.float32)
+        ex_i = np.ascontiguousarray(ex.imag, dtype=np.float32)
+        offs = np.array([0, 3, 4, 7], dtype=np.int32)
+        mems = np.array([4, 1, 6, 0, 2, 5, 3], dtype=np.int32)
+        got_c = np.empty(nt, dtype=np.float64)
+        got_ri = np.empty(nt, dtype=np.float64)
+        _core.tier0_retention(bvecs, wc, ex, offs, mems, R, reach, got_c)
+        _core.tier0_retention(bvecs, wc, (ex_r, ex_i), offs, mems, R, reach, got_ri)
+        np.testing.assert_array_equal(got_ri, got_c)
+
+        # 4. Malformed cached tuple / optional array shapes raise ValueError without leaking buffers
+        for bad_shifts in ((shifts_tr,), (shifts_tr.astype(np.float64), shifts_ti), (shifts_tr[:, :-1], shifts_ti[:, :-1])):
+            bad_pass = list(cached_args)
+            bad_pass[5] = bad_shifts
+            with pytest.raises(ValueError):
+                _run(bad_pass, extra, 4, 0.90, alphas)
+        with pytest.raises(ValueError):
+            _core.tier0_pair_level(
+                C, inv_sqrt_v, v, W, exp_all_p, 1, 0.85, C.shape[0], pa, pb, pdl,
+                out_p1["vecs"], out_p1["v"], out_p1["dl"], out_p1["offsets"], out_p1["members"],
+                out_p1["alphas"], exp_all64[:-1],
+            )
+        for bad_ex in ((ex_r,), (ex_r.astype(np.float64), ex_i), (ex_r[:-1], ex_i)):
+            with pytest.raises(ValueError):
+                _core.tier0_retention(bvecs, wc, bad_ex, offs, mems, R, reach, got_ri)
+    finally:
+        mf.set_target(None)

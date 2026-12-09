@@ -23,11 +23,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "alloc.h"
+
+#ifndef AP_TIER0_MWU_SCRATCH_DEFINED
+#define AP_TIER0_MWU_SCRATCH_DEFINED
+namespace ap_t0mwu {
+struct MwuScratch {
+  float *buf = nullptr;
+  size_t cap = 0;
+
+  void reset() {
+    ap_free(buf);
+    buf = nullptr;
+    cap = 0;
+  }
+
+  ~MwuScratch() { reset(); }
+
+  float *ensure(size_t need) {
+    if (need <= cap && buf) return buf;
+    float *next = (float *)ap_alloc64(need * sizeof(float));
+    if (!next) return nullptr;
+    ap_free(buf);
+    buf = next;
+    cap = need;
+    return buf;
+  }
+};
+static thread_local MwuScratch tl_mwu_scratch;
+}  // namespace ap_t0mwu
+#endif
+
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "tier0_mwu.cc"
 #include "hwy/foreach_target.h"  // must come before highway.h
 #include "hwy/highway.h"
-#include "alloc.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace ap_t0mwu {
@@ -43,7 +73,7 @@ int MwuImpl(Tag d, const float *u, const int64_t *counts, const float *ref, cons
   using V = hn::Vec<Tag>;
   const long long N = (long long)hn::Lanes(d);
   const size_t vecs = (size_t)(4 * M * K + 4 * K + 3 * M);
-  float *buf = (float *)ap_scratch64(vecs * (size_t)N * sizeof(float));
+  float *buf = tl_mwu_scratch.ensure(vecs * (size_t)N);
   if (!buf) return -1;
   float *ur = buf, *ui = ur + M * K * N, *tr = ui + M * K * N, *ti = tr + M * K * N;
   float *cr = ti + M * K * N, *ci = cr + K * N, *mr = ci + K * N, *mi = mr + K * N;
@@ -73,10 +103,10 @@ int MwuImpl(Tag d, const float *u, const int64_t *counts, const float *ref, cons
     *gi = si;
   };
   auto normalise = [&](float *xr, float *xi, V nrm) {
-    nrm = hn::Sqrt(hn::IfThenElse(hn::Gt(nrm, floor_), nrm, floor_));
+    const V inv = hn::Div(one, hn::Sqrt(hn::IfThenElse(hn::Gt(nrm, floor_), nrm, floor_)));
     for (long long k = 0; k < K; k++) {
-      hn::Store(hn::Div(hn::Load(d, xr + k * N), nrm), d, xr + k * N);
-      hn::Store(hn::Div(hn::Load(d, xi + k * N), nrm), d, xi + k * N);
+      hn::Store(hn::Mul(hn::Load(d, xr + k * N), inv), d, xr + k * N);
+      hn::Store(hn::Mul(hn::Load(d, xi + k * N), inv), d, xi + k * N);
     }
   };
 
@@ -118,14 +148,13 @@ int MwuImpl(Tag d, const float *u, const int64_t *counts, const float *ref, cons
       }
     }
 
-    // Mean candidate and its member overlaps
+    // Mean candidate and its member overlaps (inactive j >= mg have tr = ti = 0)
     V nrm = zero;
     for (long long k = 0; k < K; k++) {
       V sr = zero, si = zero;
       for (long long j = 0; j < m; j++) {
-        const auto in = has(j);
-        sr = hn::IfThenElse(in, hn::Add(sr, hn::Load(d, tr + (j * K + k) * N)), sr);
-        si = hn::IfThenElse(in, hn::Add(si, hn::Load(d, ti + (j * K + k) * N)), si);
+        sr = hn::Add(sr, hn::Load(d, tr + (j * K + k) * N));
+        si = hn::Add(si, hn::Load(d, ti + (j * K + k) * N));
       }
       sr = hn::Div(sr, count);
       si = hn::Div(si, count);
@@ -163,10 +192,9 @@ int MwuImpl(Tag d, const float *u, const int64_t *counts, const float *ref, cons
       for (long long k = 0; k < K; k++) {
         V sr = zero, si = zero;
         for (long long j = 0; j < m; j++) {
-          const auto in = has(j);
           const V wj = hn::Load(d, wt + j * N);
-          sr = hn::IfThenElse(in, hn::MulAdd(wj, hn::Load(d, tr + (j * K + k) * N), sr), sr);
-          si = hn::IfThenElse(in, hn::MulAdd(wj, hn::Load(d, ti + (j * K + k) * N), si), si);
+          sr = hn::MulAdd(wj, hn::Load(d, tr + (j * K + k) * N), sr);
+          si = hn::MulAdd(wj, hn::Load(d, ti + (j * K + k) * N), si);
         }
         hn::Store(sr, d, cr + k * N);
         hn::Store(si, d, ci + k * N);
@@ -227,7 +255,6 @@ int MwuImpl(Tag d, const float *u, const int64_t *counts, const float *ref, cons
       for (long long j = 0; j < counts[g]; j++) ov_out[g * M + j] = xo[j * N + l];
     }
   }
-  ap_free(buf);
   return 0;
 }
 
@@ -279,6 +306,10 @@ HWY_EXPORT(MwuBatchF32);
 HWY_EXPORT(MwuPlainF32);
 HWY_EXPORT(CoarseSums);
 }  // namespace ap_t0mwu
+
+extern "C" void ap_tier0_mwu_trim_scratch(void) {
+  ap_t0mwu::tl_mwu_scratch.reset();
+}
 
 static int RunMwuDouble(bool plain, const double *u, const int64_t *counts, const double *ref,
                         const double *w, long long nb, long long M, long long K, int steps,

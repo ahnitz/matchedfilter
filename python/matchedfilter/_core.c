@@ -4614,6 +4614,8 @@ static void t2s_trim_caches(void){
 
 void ap_tier0_trim_scratch(void);
 void ap_tier0_pass_trim_scratch(void);
+void ap_tier0_match_trim_scratch(void);
+void ap_tier0_mwu_trim_scratch(void);
 
 static PyObject *M_trim_caches(PyObject *self, PyObject *args){
   (void)self; (void)args;
@@ -4623,6 +4625,8 @@ static PyObject *M_trim_caches(PyObject *self, PyObject *args){
   t2s_trim_caches();
   ap_tier0_trim_scratch();
   ap_tier0_pass_trim_scratch();
+  ap_tier0_match_trim_scratch();
+  ap_tier0_mwu_trim_scratch();
   ap_heap_trim();
   Py_RETURN_NONE;
 }
@@ -5325,13 +5329,42 @@ static PyObject *M_tier0_pairs_within(PyObject *self,PyObject *args){
   return PyLong_FromLongLong(n);
 }
 
+static int get_2d_fbuf(PyObject *obj, const char *fmt1, const char *fmt2, Py_buffer *out,
+                       int *which){
+  if(PyObject_GetBuffer(obj, out, PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0) return 0;
+  const char *f=out->format ? out->format : "B";
+  int m = 0;
+  if(fmt1 && !strcmp(f, fmt1)) m = 1;
+  else if(fmt2 && !strcmp(f, fmt2)) m = 2;
+  if(!m || out->ndim!=2){
+    PyBuffer_Release(out);
+    memset(out, 0, sizeof(*out));
+    return 0;
+  }
+  if(which) *which = m;
+  return 1;
+}
+
+static int get_2d_pair(PyObject *obj, Py_buffer *b0, Py_buffer *b1){
+  if(!PyTuple_Check(obj) || PyTuple_GET_SIZE(obj)!=2) return 0;
+  if(!get_2d_fbuf(PyTuple_GET_ITEM(obj,0), "f", NULL, b0, NULL)) return 0;
+  if(!get_2d_fbuf(PyTuple_GET_ITEM(obj,1), "f", NULL, b1, NULL)){
+    PyBuffer_Release(b0);
+    memset(b0, 0, sizeof(*b0));
+    return 0;
+  }
+  return 1;
+}
+
 /* The buffers of a tier0_pass / tier0_pair_level call: n objects, formats fmt ("Zd"
-   complex128, "d" float64, "q" int64, "i" int32) and dimensions ndim; those from index
-   first_out on are written. Returns 1 with every buffer held, or 0 with none (an error is
-   set unless the fault is a format or dimension: the caller then sets its own). */
+   complex128, "d" float64, "q" int64, "i" int32; NULL skips an externally acquired slot)
+   and dimensions ndim; those from index first_out on are written. Returns 1 with every buffer
+   held, or 0 with none (an error is set unless the fault is a format or dimension: the caller
+   then sets its own). */
 static int tier0_buffers(PyObject **o, Py_buffer *b, int n, const char *const *fmt,
                          const int *ndim, int first_out){
   for(int i=0;i<n;i++){
+    if(!fmt[i]){ memset(&b[i],0,sizeof(b[i])); continue; }
     const int flags = PyBUF_C_CONTIGUOUS|PyBUF_FORMAT|(i>=first_out ? PyBUF_WRITABLE : 0);
     int ok = PyObject_GetBuffer(o[i],&b[i],flags)==0;
     if(ok){
@@ -5344,7 +5377,7 @@ static int tier0_buffers(PyObject **o, Py_buffer *b, int n, const char *const *f
       if(!ok) PyBuffer_Release(&b[i]);
     }
     if(!ok){
-      for(int j=0;j<i;j++) PyBuffer_Release(&b[j]);
+      for(int j=0;j<i;j++) if(fmt[j]) PyBuffer_Release(&b[j]);
       return 0;
     }
   }
@@ -5353,7 +5386,8 @@ static int tier0_buffers(PyObject **o, Py_buffer *b, int n, const char *const *f
 
 long long ap_tier0_pass(
     const double *C, const double *inv_sqrt_v, const double *v, const double *w,
-    const double *exp_all, const float *shifts, const int64_t *shift_lags, long long K,
+    const double *exp_all, const float *exp_all64, const float *shifts,
+    const float *shifts_tr, const float *shifts_ti, const int64_t *shift_lags, long long K,
     long long R, long long nsh, long long half_span, const double *cur,
     const double *inv_sqrt_vc, const double *cur_v, const int64_t *cur_dl,
     const int32_t *cur_offsets, const int32_t *cur_members, long long nc, const int64_t *ca,
@@ -5365,23 +5399,19 @@ long long ap_tier0_pass(
               next, next_v, next_dl, next_offsets, next_members, alphas) -> (count, reach)
    One pass of the shared-screener merging (src/tier0_pass.cc): the level's clusters and the
    candidate merges of two of them (ca, cb, the second lagged cdl) in, the next level out.
-   Inputs: C (nt, K) complex128; inv_sqrt_v, v (nt) float64; w (K) float64; exp_all
-   (2 R + 1, K) complex128; shifts (nsh, K) complex64 and shift_lags (nsh) int64; cur (nc, K)
-   complex128; inv_sqrt_vc, cur_v (nc) float64; cur_dl (nc) int64; cur_offsets (nc + 1) and
-   cur_members (nt) int32; ca, cb, cdl (ncand) int64. Written when count > 0: next (nc, K)
-   complex128, next_v (nc) float64, next_dl (nc) int64, next_offsets (nc + 1) and
-   next_members (nt) int32, the next level's nc - count clusters first; alphas (nt) float64,
-   the templates' retentions, in and out. Returns the number of merges accepted and the
-   next level's largest member lag. */
+   exp_all may be (2 R + 1, K) complex128 or complex64; shifts may be (nsh, K) complex64 or a
+   2-tuple (shifts_tr, shifts_ti) of (K, nshp) float32. */
 static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
   (void)self;
   enum { iC,iIV,iV,iW,iEX,iSH,iSL,iCUR,iIVC,iCV,iCD,iCO,iCM,iCA,iCB,iCDL,
          oN,oNV,oND,oNO,oNM,oAL, NUSED };
-  static const char *const fmt[NUSED]={"Zd","d","d","d","Zd","Zf","q","Zd","d","d","q","i","i",
+  static const char *const fmt[NUSED]={"Zd","d","d","d",NULL,NULL,"q","Zd","d","d","q","i","i",
                                        "q","q","q", "Zd","d","q","i","i","d"};
   static const int ndim[NUSED]={2,1,1,1,2,2,1,2,1,1,1,1,1,1,1,1, 2,1,1,1,1,1};
   PyObject *o[NUSED];
   Py_buffer b[NUSED];
+  Py_buffer b_ex={0}, b_sh={0}, b_sr={0}, b_si={0};
+  int ex_kind=0, sh_tuple=0;
   long long half_span=0;
   int steps=0;
   double alpha_floor=0.0;
@@ -5389,15 +5419,37 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
        &o[iSH],&o[iSL],&half_span,&o[iCUR],&o[iIVC],&o[iCV],&o[iCD],&o[iCO],&o[iCM],&o[iCA],
        &o[iCB],&o[iCDL],&steps,&alpha_floor,&o[oN],&o[oNV],&o[oND],&o[oNO],&o[oNM],&o[oAL]))
     return NULL;
+  if(!get_2d_fbuf(o[iEX],"Zd","Zf",&b_ex,&ex_kind)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pass: invalid exp_all dtype or dimensions");
+    return NULL;
+  }
+  if(PyTuple_Check(o[iSH])){
+    if(!get_2d_pair(o[iSH],&b_sr,&b_si)){
+      PyBuffer_Release(&b_ex);
+      if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pass: invalid shifts tuple dtypes or dimensions");
+      return NULL;
+    }
+    sh_tuple=1;
+  } else if(!get_2d_fbuf(o[iSH],"Zf",NULL,&b_sh,NULL)){
+    PyBuffer_Release(&b_ex);
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pass: invalid shifts dtype or dimensions");
+    return NULL;
+  }
   if(!tier0_buffers(o,b,NUSED,fmt,ndim,oN)){
+    PyBuffer_Release(&b_ex);
+    if(sh_tuple){ PyBuffer_Release(&b_sr); PyBuffer_Release(&b_si); } else PyBuffer_Release(&b_sh);
     if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pass: invalid buffer dtypes or dimensions");
     return NULL;
   }
-  const Py_ssize_t nt=b[iC].shape[0], K=b[iC].shape[1], nlag=b[iEX].shape[0];
-  const Py_ssize_t nsh=b[iSH].shape[0], nc=b[iCUR].shape[0], ncand=b[iCA].shape[0];
-  int ok = K>=1 && nsh>=1 && (nlag&1) && half_span>=0 && steps>=0
+  const Py_ssize_t nt=b[iC].shape[0], K=b[iC].shape[1], nlag=b_ex.shape[0];
+  const Py_ssize_t nsh=b[iSL].shape[0], nc=b[iCUR].shape[0], ncand=b[iCA].shape[0];
+  const Py_ssize_t nshp=(nsh+15)/16*16;
+  const int sh_ok = sh_tuple
+      ? (b_sr.shape[0]==K && b_si.shape[0]==K && b_sr.shape[1]==nshp && b_si.shape[1]==nshp)
+      : (b_sh.shape[0]==nsh && b_sh.shape[1]==K);
+  int ok = K>=1 && nsh>=1 && (nlag&1) && half_span>=0 && steps>=0 && sh_ok
        && b[iIV].shape[0]==nt && b[iV].shape[0]==nt && b[iW].shape[0]==K
-       && b[iEX].shape[1]==K && b[iSH].shape[1]==K && b[iSL].shape[0]==nsh
+       && b_ex.shape[1]==K
        && b[iCUR].shape[1]==K && b[iIVC].shape[0]==nc && b[iCV].shape[0]==nc
        && b[iCD].shape[0]==nc && b[iCO].shape[0]==nc+1 && b[iCM].shape[0]==nt
        && b[iCB].shape[0]==ncand && b[iCDL].shape[0]==ncand
@@ -5412,7 +5464,12 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
     const int64_t *sl=(const int64_t*)b[iSL].buf;
     const long long R=(nlag-1)/2;
     char *seen=(char*)calloc((size_t)nc+1,1);
-    if(!seen){ for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]); return PyErr_NoMemory(); }
+    if(!seen){
+      PyBuffer_Release(&b_ex);
+      if(sh_tuple){ PyBuffer_Release(&b_sr); PyBuffer_Release(&b_si); } else PyBuffer_Release(&b_sh);
+      for(int i=0;i<NUSED;i++) if(fmt[i]) PyBuffer_Release(&b[i]);
+      return PyErr_NoMemory();
+    }
     ok = nc==0 || co[0]==0;
     for(Py_ssize_t c=0;c<nc && ok;c++) ok = co[c]<=co[c+1];
     if(ok && nc>0) ok = co[nc]<=nt;
@@ -5430,8 +5487,13 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
   if(ok){
     Py_BEGIN_ALLOW_THREADS
     count=ap_tier0_pass((const double*)b[iC].buf,(const double*)b[iIV].buf,
-        (const double*)b[iV].buf,(const double*)b[iW].buf,(const double*)b[iEX].buf,
-        (const float*)b[iSH].buf,(const int64_t*)b[iSL].buf,(long long)K,(long long)(nlag-1)/2,
+        (const double*)b[iV].buf,(const double*)b[iW].buf,
+        ex_kind==1 ? (const double*)b_ex.buf : NULL,
+        ex_kind==2 ? (const float*)b_ex.buf : NULL,
+        sh_tuple ? NULL : (const float*)b_sh.buf,
+        sh_tuple ? (const float*)b_sr.buf : NULL,
+        sh_tuple ? (const float*)b_si.buf : NULL,
+        (const int64_t*)b[iSL].buf,(long long)K,(long long)(nlag-1)/2,
         (long long)nsh,half_span,(const double*)b[iCUR].buf,(const double*)b[iIVC].buf,
         (const double*)b[iCV].buf,(const int64_t*)b[iCD].buf,
         (const int32_t*)b[iCO].buf,(const int32_t*)b[iCM].buf,(long long)nc,
@@ -5441,7 +5503,9 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
         &reach);
     Py_END_ALLOW_THREADS
   }
-  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  PyBuffer_Release(&b_ex);
+  if(sh_tuple){ PyBuffer_Release(&b_sr); PyBuffer_Release(&b_si); } else PyBuffer_Release(&b_sh);
+  for(int i=0;i<NUSED;i++) if(fmt[i]) PyBuffer_Release(&b[i]);
   if(!ok){
     PyErr_SetString(PyExc_ValueError,"tier0_pass: invalid buffer shapes or indices");
     return NULL;
@@ -5452,32 +5516,35 @@ static PyObject *M_tier0_pass(PyObject *self,PyObject *args){
 
 long long ap_tier0_pair_level(
     const double *C, const double *inv_sqrt_v, const double *v, const double *w,
-    const double *exp_all, long long nt, long long K, long long R, long long half_span,
-    double rho_min, long long max_nc, const int32_t *pa, const int32_t *pb, const int64_t *pdl,
-    long long npairs, double *level, double *level_v, int64_t *level_dl, int32_t *offsets,
-    int32_t *members, double *alphas, int64_t *reach);                   /* src/tier0_pass.cc */
+    const double *exp_all, const float *exp_all64, long long nt, long long K, long long R,
+    long long half_span, double rho_min, long long max_nc, const int32_t *pa, const int32_t *pb,
+    const int64_t *pdl, long long npairs, double *level, double *level_v, int64_t *level_dl,
+    int32_t *offsets, int32_t *members, double *alphas, int64_t *reach); /* src/tier0_pass.cc */
 /* tier0_pair_level(C, inv_sqrt_v, v, w, exp_all, half_span, rho_min, max_nc, pa, pb, pdl,
-                    level, level_v, level_dl, offsets, members, alphas) -> (nc, reach)
-   The first level of the shared-screener merging (src/tier0_pass.cc): the templates' pairs
-   (pa < pb int32, pdl int64: the second's lag against the first) made clusters of two where
-   they are coherent enough, every other template a cluster of its own. Inputs as
-   tier0_pass. Written when nc > 0: level (nt, K) complex128, level_v (nt) float64, level_dl
-   (nt) int64, offsets (nt + 1) and members (nt) int32, the nc clusters first; alphas (nt)
-   float64. Returns the number of clusters (0: no pair is kept, or more than max_nc clusters
-   are left) and the largest pair lag. */
+                    level, level_v, level_dl, offsets, members, alphas[, exp_all64]) -> (nc, reach) */
 static PyObject *M_tier0_pair_level(PyObject *self,PyObject *args){
   (void)self;
   enum { iC,iIV,iV,iW,iEX,iPA,iPB,iPD, oL,oLV,oLD,oOF,oME,oAL, NUSED };
   static const char *const fmt[NUSED]={"Zd","d","d","d","Zd","i","i","q", "Zd","d","q","i","i","d"};
   static const int ndim[NUSED]={2,1,1,1,2,1,1,1, 2,1,1,1,1,1};
-  PyObject *o[NUSED];
-  Py_buffer b[NUSED];
+  PyObject *o[NUSED], *o_ex64=Py_None;
+  Py_buffer b[NUSED], b_ex64={0};
+  int have_ex64=0;
   long long half_span=0, max_nc=0;
   double rho_min=0.0;
-  if(!PyArg_ParseTuple(args,"OOOOOLdLOOOOOOOOO",&o[iC],&o[iIV],&o[iV],&o[iW],&o[iEX],&half_span,
-       &rho_min,&max_nc,&o[iPA],&o[iPB],&o[iPD],&o[oL],&o[oLV],&o[oLD],&o[oOF],&o[oME],&o[oAL]))
+  if(!PyArg_ParseTuple(args,"OOOOOLdLOOOOOOOOO|O",&o[iC],&o[iIV],&o[iV],&o[iW],&o[iEX],&half_span,
+       &rho_min,&max_nc,&o[iPA],&o[iPB],&o[iPD],&o[oL],&o[oLV],&o[oLD],&o[oOF],&o[oME],&o[oAL],
+       &o_ex64))
     return NULL;
+  if(o_ex64!=Py_None){
+    if(!get_2d_fbuf(o_ex64,"Zf",NULL,&b_ex64,NULL)){
+      if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pair_level: invalid exp_all64 dtype or dimensions");
+      return NULL;
+    }
+    have_ex64=1;
+  }
   if(!tier0_buffers(o,b,NUSED,fmt,ndim,oL)){
+    if(have_ex64) PyBuffer_Release(&b_ex64);
     if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_pair_level: invalid buffer dtypes or dimensions");
     return NULL;
   }
@@ -5486,6 +5553,7 @@ static PyObject *M_tier0_pair_level(PyObject *self,PyObject *args){
   const long long R=(nlag-1)/2;
   int ok = K>=1 && (nlag&1) && half_span>=0
        && b[iIV].shape[0]==nt && b[iV].shape[0]==nt && b[iW].shape[0]==K && b[iEX].shape[1]==K
+       && (!have_ex64 || (b_ex64.shape[0]==nlag && b_ex64.shape[1]==K))
        && b[iPB].shape[0]==npairs && b[iPD].shape[0]==npairs
        && b[oL].shape[0]==nt && b[oL].shape[1]==K && b[oLV].shape[0]==nt && b[oLD].shape[0]==nt
        && b[oOF].shape[0]==nt+1 && b[oME].shape[0]==nt && b[oAL].shape[0]==nt;
@@ -5495,7 +5563,11 @@ static PyObject *M_tier0_pair_level(PyObject *self,PyObject *args){
     const int32_t *pa=(const int32_t*)b[iPA].buf, *pb=(const int32_t*)b[iPB].buf;
     const int64_t *pd=(const int64_t*)b[iPD].buf;
     char *seen=(char*)calloc((size_t)nt+1,1);
-    if(!seen){ for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]); return PyErr_NoMemory(); }
+    if(!seen){
+      if(have_ex64) PyBuffer_Release(&b_ex64);
+      for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+      return PyErr_NoMemory();
+    }
     for(Py_ssize_t i=0;i<npairs && ok;i++){
       ok = pa[i]>=0 && pa[i]<pb[i] && pb[i]<nt && !seen[pa[i]] && !seen[pb[i]]
            && pd[i]>=-R && pd[i]<=R;
@@ -5509,12 +5581,14 @@ static PyObject *M_tier0_pair_level(PyObject *self,PyObject *args){
     Py_BEGIN_ALLOW_THREADS
     nc=ap_tier0_pair_level((const double*)b[iC].buf,(const double*)b[iIV].buf,
         (const double*)b[iV].buf,(const double*)b[iW].buf,(const double*)b[iEX].buf,
+        have_ex64 ? (const float*)b_ex64.buf : NULL,
         (long long)nt,(long long)K,R,half_span,rho_min,max_nc,(const int32_t*)b[iPA].buf,
         (const int32_t*)b[iPB].buf,(const int64_t*)b[iPD].buf,(long long)npairs,
         (double*)b[oL].buf,(double*)b[oLV].buf,(int64_t*)b[oLD].buf,(int32_t*)b[oOF].buf,
         (int32_t*)b[oME].buf,(double*)b[oAL].buf,&reach);
     Py_END_ALLOW_THREADS
   }
+  if(have_ex64) PyBuffer_Release(&b_ex64);
   for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
   if(!ok){
     PyErr_SetString(PyExc_ValueError,"tier0_pair_level: invalid buffer shapes or indices");
@@ -5675,30 +5749,47 @@ static PyObject *M_tier0_units(PyObject *self,PyObject *args){
 }
 
 int ap_tier0_retention_f32(const float *bvecs, const float *wc, const float *exp_all,
-                           const int32_t *offsets, const int32_t *members, long long nc,
-                           long long len, long long R, long long reach,
-                           double *out_max2);                           /* src/tier0.cc */
+                           const float *exp_r, const float *exp_i, const int32_t *offsets,
+                           const int32_t *members, long long nc, long long len, long long R,
+                           long long reach, double *out_max2);               /* src/tier0.cc */
 /* tier0_retention(bvecs, wc, exp_all, offsets, members, R, reach, out_max2): measure peak
-   squared inner product over lags [-reach, reach] for every multi-member cluster template. */
+   squared inner product over lags [-reach, reach] for every multi-member cluster template.
+   exp_all may be (2 R + 1, len) complex64 or a 2-tuple (exp_r, exp_i) of (2 R + 1, len) float32. */
 static PyObject *M_tier0_retention(PyObject *self,PyObject *args){
   (void)self;
   enum { iBV,iWC,iEX,iOF,iME, oM2, NUSED };
-  static const char *const fmt[NUSED]={"Zf","Zf","Zf","i","i","d"};
+  static const char *const fmt[NUSED]={"Zf","Zf",NULL,"i","i","d"};
   static const int ndim[NUSED]={2,2,2,1,1,1};
   PyObject *o[NUSED];
   Py_buffer b[NUSED];
+  Py_buffer b_ex={0}, b_er={0}, b_ei={0};
+  int ex_tuple=0;
   long long R=0, reach=0;
   if(!PyArg_ParseTuple(args,"OOOOOLLO",&o[iBV],&o[iWC],&o[iEX],&o[iOF],&o[iME],&R,&reach,&o[oM2]))
     return NULL;
+  if(PyTuple_Check(o[iEX])){
+    if(!get_2d_pair(o[iEX],&b_er,&b_ei)){
+      if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid exp_all tuple dtypes or dimensions");
+      return NULL;
+    }
+    ex_tuple=1;
+  } else if(!get_2d_fbuf(o[iEX],"Zf",NULL,&b_ex,NULL)){
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid exp_all dtype or dimensions");
+    return NULL;
+  }
   if(!tier0_buffers(o,b,NUSED,fmt,ndim,oM2)){
+    if(ex_tuple){ PyBuffer_Release(&b_er); PyBuffer_Release(&b_ei); } else PyBuffer_Release(&b_ex);
     if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer dtypes or dimensions");
     return NULL;
   }
   const Py_ssize_t nc=b[iBV].shape[0], len=b[iBV].shape[1];
-  const Py_ssize_t nt=b[iWC].shape[0], nlag=b[iEX].shape[0];
-  int ok = len>=1 && nc>=0 && nt>=0 && R>=0 && reach>=0 && reach<=R && nlag==2*R+1
-       && b[iWC].shape[1]==len && b[iEX].shape[1]==len
-       && b[iOF].shape[0]==nc+1 && b[iME].shape[0]==nt && b[oM2].shape[0]==nt;
+  const Py_ssize_t nt=b[iWC].shape[0];
+  const Py_ssize_t nlag = ex_tuple ? b_er.shape[0] : b_ex.shape[0];
+  const int ex_ok = ex_tuple
+      ? (b_er.shape[1]==len && b_ei.shape[0]==nlag && b_ei.shape[1]==len)
+      : (b_ex.shape[1]==len);
+  int ok = len>=1 && nc>=0 && nt>=0 && R>=0 && reach>=0 && reach<=R && nlag==2*R+1 && ex_ok
+       && b[iWC].shape[1]==len && b[iOF].shape[0]==nc+1 && b[iME].shape[0]==nt && b[oM2].shape[0]==nt;
   if(ok){
     const int32_t *off=(const int32_t*)b[iOF].buf;
     const int32_t *mem=(const int32_t*)b[iME].buf;
@@ -5711,11 +5802,15 @@ static PyObject *M_tier0_retention(PyObject *self,PyObject *args){
   if(ok){
     Py_BEGIN_ALLOW_THREADS
     rc=ap_tier0_retention_f32((const float*)b[iBV].buf,(const float*)b[iWC].buf,
-        (const float*)b[iEX].buf,(const int32_t*)b[iOF].buf,(const int32_t*)b[iME].buf,
+        ex_tuple ? NULL : (const float*)b_ex.buf,
+        ex_tuple ? (const float*)b_er.buf : NULL,
+        ex_tuple ? (const float*)b_ei.buf : NULL,
+        (const int32_t*)b[iOF].buf,(const int32_t*)b[iME].buf,
         (long long)nc,(long long)len,R,reach,(double*)b[oM2].buf);
     Py_END_ALLOW_THREADS
   }
-  for(int i=0;i<NUSED;i++) PyBuffer_Release(&b[i]);
+  if(ex_tuple){ PyBuffer_Release(&b_er); PyBuffer_Release(&b_ei); } else PyBuffer_Release(&b_ex);
+  for(int i=0;i<NUSED;i++) if(fmt[i]) PyBuffer_Release(&b[i]);
   if(!ok){
     PyErr_SetString(PyExc_ValueError,"tier0_retention: invalid buffer shapes or indices");
     return NULL;

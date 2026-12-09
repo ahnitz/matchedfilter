@@ -72,20 +72,30 @@ inline float modulusf(float re, float im) {
 
 namespace {
 
-/* Reusable per-thread buffers for Groups() so repeated passes avoid heap churn. */
+/* Reusable per-thread buffers for tier0_pass, Groups, and tier0_pair_level. */
 struct PassScratch {
-  std::vector<long long> kept, first, order;
-  std::vector<int64_t> lag, fine, sizes;
+  std::vector<long long> kept, first, order, group, partner, slot, pl_partner;
+  std::vector<int64_t> lag, fine, sizes, far, pl_lag;
   std::vector<float> w_f, sr, si, xr, xi, re, im, overlap;
-  std::vector<Cx32> ex_f, frame, unit, prod, ua, ub, turned, refs, made;
+  std::vector<double> screener, v_bar, alpha, rho;
+  std::vector<Cx> pl_g;
+  std::vector<Cx32> ex_f, frame, unit, prod, ua, ub, turned, refs, made, prod_f, g_f;
+  std::vector<uint8_t> accepted;
+  std::vector<int32_t> members, offsets;
 
   void reset() {
     std::vector<long long>().swap(kept);
     std::vector<long long>().swap(first);
     std::vector<long long>().swap(order);
+    std::vector<long long>().swap(group);
+    std::vector<long long>().swap(partner);
+    std::vector<long long>().swap(slot);
+    std::vector<long long>().swap(pl_partner);
     std::vector<int64_t>().swap(lag);
     std::vector<int64_t>().swap(fine);
     std::vector<int64_t>().swap(sizes);
+    std::vector<int64_t>().swap(far);
+    std::vector<int64_t>().swap(pl_lag);
     std::vector<float>().swap(w_f);
     std::vector<float>().swap(sr);
     std::vector<float>().swap(si);
@@ -94,6 +104,11 @@ struct PassScratch {
     std::vector<float>().swap(re);
     std::vector<float>().swap(im);
     std::vector<float>().swap(overlap);
+    std::vector<double>().swap(screener);
+    std::vector<double>().swap(v_bar);
+    std::vector<double>().swap(alpha);
+    std::vector<double>().swap(rho);
+    std::vector<Cx>().swap(pl_g);
     std::vector<Cx32>().swap(ex_f);
     std::vector<Cx32>().swap(frame);
     std::vector<Cx32>().swap(unit);
@@ -103,6 +118,11 @@ struct PassScratch {
     std::vector<Cx32>().swap(turned);
     std::vector<Cx32>().swap(refs);
     std::vector<Cx32>().swap(made);
+    std::vector<Cx32>().swap(prod_f);
+    std::vector<Cx32>().swap(g_f);
+    std::vector<uint8_t>().swap(accepted);
+    std::vector<int32_t>().swap(members);
+    std::vector<int32_t>().swap(offsets);
   }
 };
 static thread_local PassScratch tl_pass_scratch;
@@ -111,11 +131,13 @@ static thread_local PassScratch tl_pass_scratch;
    accepted. members, alpha (the candidates' member counts summed) and offsets (ncand + 1):
    every candidate's sorted members and, for an accepted one, their retentions. screener
    (ncand, K) complex128, v_bar and reach (ncand), written for the accepted: the group's
-   screener, its mean variance and its largest member lag in absolute value. shifts (nsh, K)
-   complex64 are the coarse shifts and shift_lags their lags. Returns the number accepted. */
+   screener, its mean variance and its largest member lag in absolute value. Either
+   shifts_tr/shifts_ti (K, nshp) float32 or shifts (nsh, K) complex64 supplies the coarse shifts;
+   either exp_all64 (2R+1, K) complex64 or exp_all (2R+1, K) complex128 supplies phases. */
 long long Groups(
     const double *C, const double *inv_sqrt_v, const double *v, const double *w,
-    const double *exp_all, const float *shifts, const int64_t *shift_lags, long long K,
+    const double *exp_all, const float *exp_all64, const float *shifts,
+    const float *shifts_tr, const float *shifts_ti, const int64_t *shift_lags, long long K,
     long long R, long long nsh, long long half_span, const double *cur,
     const double *inv_sqrt_vc, const int32_t *cur_offsets, const int32_t *cur_members,
     const int64_t *ca, const int64_t *cb, const int64_t *cdl, long long ncand, int steps,
@@ -150,9 +172,13 @@ long long Groups(
   const long long nk = (long long)kept.size();
   const long long n_ex = (2 * R + 1) * K;
   std::vector<float> &w_f = ws.w_f; w_f.resize((size_t)K);
-  std::vector<Cx32> &ex_f = ws.ex_f; ex_f.resize((size_t)n_ex);
   for (long long k = 0; k < K; k++) w_f[k] = (float)w[k];
-  for (long long i = 0; i < n_ex; i++) ex_f[i] = Cx32{(float)ex[i].r, (float)ex[i].i};
+  const Cx32 *ex_f_ptr = (const Cx32 *)exp_all64;
+  if (!ex_f_ptr) {
+    std::vector<Cx32> &ex_f = ws.ex_f; ex_f.resize((size_t)n_ex);
+    for (long long i = 0; i < n_ex; i++) ex_f[i] = Cx32{(float)ex[i].r, (float)ex[i].i};
+    ex_f_ptr = ex_f.data();
+  }
   std::vector<Cx32> &frame = ws.frame; frame.resize((size_t)(nk * K));
   std::vector<Cx32> &unit = ws.unit; unit.resize((size_t)(kept_members * K));
   std::vector<Cx32> &prod = ws.prod; prod.resize((size_t)(kept_members * K));
@@ -162,15 +188,20 @@ long long Groups(
   std::vector<Cx32> &ub = ws.ub; ub.resize((size_t)K);
   // the coarse shifts a lane each (src/tier0_mwu.cc): transposed, padded to 16
   const long long nshp = (nsh + 15) / 16 * 16;
-  std::vector<float> &sr = ws.sr; sr.resize((size_t)(K * nshp));
-  std::vector<float> &si = ws.si; si.resize((size_t)(K * nshp));
-  std::fill(sr.begin(), sr.begin() + (size_t)(K * nshp), 0.0f);
-  std::fill(si.begin(), si.begin() + (size_t)(K * nshp), 0.0f);
-  for (long long s = 0; s < nsh; s++)
-    for (long long k = 0; k < K; k++) {
-      sr[k * nshp + s] = shifts[2 * (s * K + k)];
-      si[k * nshp + s] = shifts[2 * (s * K + k) + 1];
-    }
+  const float *sr_ptr = shifts_tr, *si_ptr = shifts_ti;
+  if (!sr_ptr || !si_ptr) {
+    std::vector<float> &sr = ws.sr; sr.resize((size_t)(K * nshp));
+    std::vector<float> &si = ws.si; si.resize((size_t)(K * nshp));
+    std::fill(sr.begin(), sr.begin() + (size_t)(K * nshp), 0.0f);
+    std::fill(si.begin(), si.begin() + (size_t)(K * nshp), 0.0f);
+    for (long long s = 0; s < nsh; s++)
+      for (long long k = 0; k < K; k++) {
+        sr[k * nshp + s] = shifts[2 * (s * K + k)];
+        si[k * nshp + s] = shifts[2 * (s * K + k) + 1];
+      }
+    sr_ptr = sr.data();
+    si_ptr = si.data();
+  }
   std::vector<float> &xr = ws.xr; xr.resize((size_t)K);
   std::vector<float> &xi = ws.xi; xi.resize((size_t)K);
   std::vector<float> &re = ws.re; re.resize((size_t)nshp);
@@ -182,7 +213,7 @@ long long Groups(
     const Cx *a = cz + ca[g] * K, *b = cz + cb[g] * K;
     const float sa = (float)inv_sqrt_vc[ca[g]], sb = (float)inv_sqrt_vc[cb[g]];
     const int64_t d = cdl[g] < -R ? -R : (cdl[g] > R ? R : cdl[g]);
-    const Cx32 *turn = ex_f.data() + (d + R) * K;
+    const Cx32 *turn = ex_f_ptr + (d + R) * K;
     float ipr = 0.0f, ipi = 0.0f;
     for (long long k = 0; k < K; k++) {
       const Cx32 uak{(float)a[k].r * sa, (float)a[k].i * sa};
@@ -224,8 +255,7 @@ long long Groups(
         xr[k] = prr;
         xi[k] = pri;
       }
-      ap_tier0_coarse_sums(xr.data(), xi.data(), sr.data(), si.data(), K, nshp, re.data(),
-                           im.data());
+      ap_tier0_coarse_sums(xr.data(), xi.data(), sr_ptr, si_ptr, K, nshp, re.data(), im.data());
       float best = -1.0f;
       long long at = 0;
       for (long long s = 0; s < nsh; s++) {
@@ -237,7 +267,7 @@ long long Groups(
   }
   // the best lag within half_span of each coarse one (float32 SIMD)
   if (half_span > 0) {
-    ap_tier0_refine_lags_f32((const float *)prod.data(), (const float *)ex_f.data(), lag.data(),
+    ap_tier0_refine_lags_f32((const float *)prod.data(), (const float *)ex_f_ptr, lag.data(),
                              kept_members, K, R, half_span, fine.data(), nullptr);
     lag.swap(fine);
   }
@@ -265,7 +295,7 @@ long long Groups(
     memcpy(refs.data() + x * K, frame.data() + q * K, (size_t)K * sizeof(Cx32));
     for (long long j = 0; j < m; j++) {
       const Cx32 *un = unit.data() + (first[q] + j) * K;
-      const Cx32 *turn = ex_f.data() + (lag[first[q] + j] + R) * K;
+      const Cx32 *turn = ex_f_ptr + (lag[first[q] + j] + R) * K;
       Cx32 *out = turned.data() + (x * largest + j) * K;
       for (long long k = 0; k < K; k++) out[k] = mul32(un[k], turn[k]);
     }
@@ -322,7 +352,8 @@ long long Groups(
    of memory. */
 extern "C" long long ap_tier0_pass(
     const double *C, const double *inv_sqrt_v, const double *v, const double *w,
-    const double *exp_all, const float *shifts, const int64_t *shift_lags, long long K,
+    const double *exp_all, const float *exp_all64, const float *shifts,
+    const float *shifts_tr, const float *shifts_ti, const int64_t *shift_lags, long long K,
     long long R, long long nsh, long long half_span, const double *cur,
     const double *inv_sqrt_vc, const double *cur_v, const int64_t *cur_dl,
     const int32_t *cur_offsets, const int32_t *cur_members, long long nc, const int64_t *ca,
@@ -333,17 +364,23 @@ extern "C" long long ap_tier0_pass(
   for (long long g = 0; g < ncand; g++)
     total += (cur_offsets[ca[g] + 1] - cur_offsets[ca[g]])
              + (cur_offsets[cb[g] + 1] - cur_offsets[cb[g]]);
-  std::vector<uint8_t> accepted((size_t)ncand);
-  std::vector<double> screener((size_t)(2 * ncand * K)), v_bar((size_t)ncand), alpha((size_t)total);
-  std::vector<int64_t> far((size_t)ncand);
-  std::vector<int32_t> members((size_t)total), offsets((size_t)ncand + 1);
+  PassScratch &ws = tl_pass_scratch;
+  auto &accepted = ws.accepted; accepted.resize((size_t)ncand);
+  auto &screener = ws.screener; screener.resize((size_t)(2 * ncand * K));
+  auto &v_bar = ws.v_bar; v_bar.resize((size_t)ncand);
+  auto &alpha = ws.alpha; alpha.resize((size_t)total);
+  auto &far = ws.far; far.resize((size_t)ncand);
+  auto &members = ws.members; members.resize((size_t)total);
+  auto &offsets = ws.offsets; offsets.resize((size_t)ncand + 1);
   const long long count = Groups(
-      C, inv_sqrt_v, v, w, exp_all, shifts, shift_lags, K, R, nsh, half_span, cur, inv_sqrt_vc,
-      cur_offsets, cur_members, ca, cb, cdl, ncand, steps, alpha_floor, accepted.data(),
-      screener.data(), v_bar.data(), far.data(), members.data(), offsets.data(), alpha.data());
+      C, inv_sqrt_v, v, w, exp_all, exp_all64, shifts, shifts_tr, shifts_ti, shift_lags, K, R,
+      nsh, half_span, cur, inv_sqrt_vc, cur_offsets, cur_members, ca, cb, cdl, ncand, steps,
+      alpha_floor, accepted.data(), screener.data(), v_bar.data(), far.data(), members.data(),
+      offsets.data(), alpha.data());
   if (count == 0) return 0;
   // the group a cluster went into, and the cluster it went there with
-  std::vector<long long> group((size_t)nc, -1), partner((size_t)nc, -1);
+  auto &group = ws.group; group.assign((size_t)nc, -1);
+  auto &partner = ws.partner; partner.assign((size_t)nc, -1);
   for (long long g = 0; g < ncand; g++) {
     if (!accepted[g]) continue;
     const long long lo = ca[g] < cb[g] ? ca[g] : cb[g], hi = ca[g] < cb[g] ? cb[g] : ca[g];
@@ -394,14 +431,15 @@ extern "C" long long ap_tier0_pass(
    clusters (nothing is to be used); -1 when out of memory. */
 extern "C" long long ap_tier0_pair_level(
     const double *C, const double *inv_sqrt_v, const double *v, const double *w,
-    const double *exp_all, long long nt, long long K, long long R, long long half_span,
-    double rho_min, long long max_nc, const int32_t *pa, const int32_t *pb, const int64_t *pdl,
-    long long npairs, double *level, double *level_v, int64_t *level_dl, int32_t *offsets,
-    int32_t *members, double *alphas, int64_t *reach) try {
+    const double *exp_all, const float *exp_all64, long long nt, long long K, long long R,
+    long long half_span, double rho_min, long long max_nc, const int32_t *pa, const int32_t *pb,
+    const int64_t *pdl, long long npairs, double *level, double *level_v, int64_t *level_dl,
+    int32_t *offsets, int32_t *members, double *alphas, int64_t *reach) try {
   if (npairs == 0 || nt - npairs > max_nc) return 0;
   const Cx *Cz = (const Cx *)C, *ex = (const Cx *)exp_all;
-  std::vector<int64_t> lag((size_t)npairs);
-  std::vector<Cx> g((size_t)npairs, Cx{0.0, 0.0});
+  PassScratch &ws = tl_pass_scratch;
+  auto &lag = ws.pl_lag; lag.resize((size_t)npairs);
+  auto &g = ws.pl_g; g.assign((size_t)npairs, Cx{0.0, 0.0});
   auto eval_exact_lag = [&](long long i, long long dl) -> Cx {
     const Cx *a = Cz + (long long)pa[i] * K, *b = Cz + (long long)pb[i] * K;
     const Cx *turn = ex + (dl + R) * K;
@@ -427,12 +465,17 @@ extern "C" long long ap_tier0_pair_level(
     }
   } else {
     const long long nlag = 2 * R + 1;
-    std::vector<Cx32> ex_f((size_t)(nlag * K));
-    for (long long j = 0; j < nlag * K; j++) ex_f[j] = Cx32{(float)ex[j].r, (float)ex[j].i};
+    const float *exf_ptr = exp_all64;
+    if (!exf_ptr) {
+      auto &ex_f = ws.ex_f; ex_f.resize((size_t)(nlag * K));
+      for (long long j = 0; j < nlag * K; j++) ex_f[j] = Cx32{(float)ex[j].r, (float)ex[j].i};
+      exf_ptr = (const float *)ex_f.data();
+    }
     // Tiled L2-resident float32+FMA lag refinement, then exact double dot product on candidates.
     constexpr long long kTile = 64;
     const long long tile = npairs < kTile ? npairs : kTile;
-    std::vector<Cx32> prod_f((size_t)(tile * K)), g_f((size_t)tile);
+    auto &prod_f = ws.prod_f; prod_f.resize((size_t)(tile * K));
+    auto &g_f = ws.g_f; g_f.resize((size_t)tile);
     const double pre_floor = rho_min > 1e-3 ? rho_min - 1e-3 : 0.0;
     for (long long i0 = 0; i0 < npairs; i0 += kTile) {
       const long long cnt = npairs - i0 < kTile ? npairs - i0 : kTile;
@@ -447,7 +490,7 @@ extern "C" long long ap_tier0_pair_level(
           pf[k] = Cx32{(float)pr.r, (float)pr.i};
         }
       }
-      ap_tier0_refine_lags_f32((const float *)prod_f.data(), (const float *)ex_f.data(), pdl + i0,
+      ap_tier0_refine_lags_f32((const float *)prod_f.data(), exf_ptr, pdl + i0,
                                cnt, K, R, half_span, lag.data() + i0, (float *)g_f.data());
       for (long long j = 0; j < cnt; j++) {
         const double r_est = hypot((double)g_f[j].r, (double)g_f[j].i);
@@ -456,8 +499,9 @@ extern "C" long long ap_tier0_pair_level(
     }
   }
   // the pairs coherent enough, and the template each is paired with
-  std::vector<long long> slot((size_t)nt, -1), partner((size_t)nt, -1);
-  std::vector<double> rho((size_t)npairs);
+  auto &slot = ws.slot; slot.assign((size_t)nt, -1);
+  auto &partner = ws.pl_partner; partner.assign((size_t)nt, -1);
+  auto &rho = ws.rho; rho.resize((size_t)npairs);
   long long kept = 0;
   for (long long i = 0; i < npairs; i++) {
     rho[i] = modulus(g[i]);

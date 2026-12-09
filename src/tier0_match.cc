@@ -42,6 +42,39 @@ namespace {
 struct Cand { float r; int32_t a, b; };
 struct Pair { int32_t a, b; };
 
+/* Per-thread scratch for ap_tier0_match and ap_tier0_pairs_within to avoid repeated vector allocs. */
+struct MatchScratch {
+  std::vector<float> ur, ui, r2, sym, row;
+  std::vector<double> vc;
+  std::vector<int32_t> bs, sc, grp;
+  std::vector<Cand> cand;
+  std::vector<Pair> pairs;
+  std::vector<uint8_t> used, open, paired;
+  std::vector<int32_t> left;
+  std::vector<int64_t> rest;
+
+  void reset() {
+    std::vector<float>().swap(ur);
+    std::vector<float>().swap(ui);
+    std::vector<float>().swap(r2);
+    std::vector<float>().swap(sym);
+    std::vector<float>().swap(row);
+    std::vector<double>().swap(vc);
+    std::vector<int32_t>().swap(bs);
+    std::vector<int32_t>().swap(sc);
+    std::vector<int32_t>().swap(grp);
+    std::vector<Cand>().swap(cand);
+    std::vector<Pair>().swap(pairs);
+    std::vector<uint8_t>().swap(used);
+    std::vector<uint8_t>().swap(open);
+    std::vector<uint8_t>().swap(paired);
+    std::vector<int32_t>().swap(left);
+    std::vector<int64_t>().swap(rest);
+  }
+};
+
+static thread_local MatchScratch tl_match_scratch;
+
 struct Matcher {
   const float *U;            // (nodes, K) complex64
   const double *v;
@@ -50,16 +83,15 @@ struct Matcher {
   const int32_t *sizes;      // or null
   long long K, nsh, size_cap;
   float floor;
-  std::vector<float> ur, ui, r2, sym, row;
-  std::vector<double> vc;
-  std::vector<int32_t> bs, sc;
-  std::vector<Cand> cand;
-  std::vector<Pair> pairs;
-  std::vector<uint8_t> used, open;
-  std::vector<int32_t> left;
+  MatchScratch &ws;
 
   // 2. the greedy matching of the chunk's scored pairs
   void Greedy(long long mc) {
+    auto &cand = ws.cand;
+    auto &r2 = ws.r2;
+    auto &row = ws.row;
+    auto &used = ws.used;
+    auto &pairs = ws.pairs;
     cand.clear();
     for (long long a = 0; a < mc; a++) {
       const float *ra = r2.data() + a * mc;
@@ -95,6 +127,12 @@ struct Matcher {
 
   // 3. left-over nodes placed by breaking a kept pair
   void Swaps(long long mc) {
+    auto &sym = ws.sym;
+    auto &r2 = ws.r2;
+    auto &left = ws.left;
+    auto &used = ws.used;
+    auto &pairs = ws.pairs;
+    auto &open = ws.open;
     sym.resize((size_t)(mc * mc));
     for (long long a = 0; a < mc; a++)
       for (long long b = 0; b < mc; b++) sym[a * mc + b] = r2[a * mc + b] + r2[b * mc + a];
@@ -159,6 +197,15 @@ struct Matcher {
   long long Chunk(const int64_t *idx, long long mc, int32_t *a, int32_t *b, int64_t *dl,
                   long long n) {
     if (mc < 2) return n;
+    auto &ur = ws.ur;
+    auto &ui = ws.ui;
+    auto &vc = ws.vc;
+    auto &r2 = ws.r2;
+    auto &bs = ws.bs;
+    auto &row = ws.row;
+    auto &sc = ws.sc;
+    auto &used = ws.used;
+    auto &pairs = ws.pairs;
     ur.resize((size_t)(mc * K));
     ui.resize((size_t)(mc * K));
     vc.resize((size_t)mc);
@@ -210,14 +257,16 @@ extern "C" long long ap_tier0_match(
     const float *sr, const float *si, const int64_t *shift_lags, long long K, long long nsh,
     double floor, const int32_t *sizes, long long size_cap, long long chunk, int32_t *a,
     int32_t *b, int64_t *dl) try {
-  Matcher m{U, v, sr, si, shift_lags, sizes, K, nsh, size_cap, (float)floor};
-  std::vector<uint8_t> paired((size_t)nodes, 0);
+  Matcher m{U, v, sr, si, shift_lags, sizes, K, nsh, size_cap, (float)floor, tl_match_scratch};
+  auto &paired = tl_match_scratch.paired;
+  paired.assign((size_t)nodes, 0);
   long long n = 0;
   for (long long c = 0; c < count; c += chunk)
     n = m.Chunk(order + c, std::min(chunk, count - c), a, b, dl, n);
   for (long long i = 0; i < n; i++) paired[a[i]] = paired[b[i]] = 1;
   // what the chunks left unpaired, matched once more
-  std::vector<int64_t> rest;
+  auto &rest = tl_match_scratch.rest;
+  rest.clear();
   for (long long i = 0; i < count; i++)
     if (!paired[order[i]]) rest.push_back(order[i]);
   const long long nr = (long long)rest.size();
@@ -246,11 +295,14 @@ extern "C" long long ap_tier0_pairs_within(
   // the float floor at or below floor: every score that reaches floor is exact
   float floor32 = (float)floor;
   if ((double)floor32 > floor) floor32 = nextafterf(floor32, -HUGE_VALF);
-  std::vector<int32_t> grp, bs;
-  std::vector<float> ur, ui, r2;
-  std::vector<double> vg;
-  std::vector<Cand> cand;
-  std::vector<uint8_t> used;
+  auto &grp = tl_match_scratch.grp;
+  auto &bs = tl_match_scratch.bs;
+  auto &ur = tl_match_scratch.ur;
+  auto &ui = tl_match_scratch.ui;
+  auto &r2 = tl_match_scratch.r2;
+  auto &vg = tl_match_scratch.vc;
+  auto &cand = tl_match_scratch.cand;
+  auto &used = tl_match_scratch.used;
   long long n = 0;
   for (long long c = 0; c < nclusters; c++) {
     grp.clear();
@@ -295,4 +347,8 @@ extern "C" long long ap_tier0_pairs_within(
   return n;
 } catch (const std::bad_alloc &) {
   return -1;
+}
+
+extern "C" void ap_tier0_match_trim_scratch(void) {
+  tl_match_scratch.reset();
 }

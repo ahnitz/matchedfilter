@@ -66,7 +66,8 @@ _LAG_TABLES_MAX = 64
 
 def _lag_tables(n, k_lo, k_hi, band):
     """The lag tables of the band of bins k_lo .. k_hi - 1 of n, coarse sample n / band:
-    (R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64), read-only and shared."""
+    (R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64, shifts_tr, shifts_ti,
+    exp_all_r, exp_all_i), read-only and shared."""
     key = (int(n), int(k_lo), int(k_hi), int(band))
     hit = _LAG_TABLES.get(key)
     if hit is not None:
@@ -83,10 +84,20 @@ def _lag_tables(n, k_lo, k_hi, band):
     dls = all_dls[::s_step]
     order = np.argsort(np.abs(dls), kind="stable")
     shifts_ord = exp_all64[::s_step][order]
+    shifts64 = np.ascontiguousarray(exp_all64[::s_step])
+    nsh = shifts64.shape[0]
+    nshp = ((nsh + 15) // 16) * 16
+    length = int(k_hi - k_lo)
+    shifts_tr = np.zeros((length, nshp), dtype=np.float32)
+    shifts_ti = np.zeros((length, nshp), dtype=np.float32)
+    shifts_tr[:, :nsh] = shifts64.real.T
+    shifts_ti[:, :nsh] = shifts64.imag.T
+    exp_all_r = np.ascontiguousarray(exp_all64.real, dtype=np.float32)
+    exp_all_i = np.ascontiguousarray(exp_all64.imag, dtype=np.float32)
     hit = (R, s_step, exp_all, exp_all64, dls, dls[order],
            np.ascontiguousarray(shifts_ord.real, dtype=np.float32),
            np.ascontiguousarray(shifts_ord.imag, dtype=np.float32),
-           np.ascontiguousarray(exp_all64[::s_step]))
+           shifts64, shifts_tr, shifts_ti, exp_all_r, exp_all_i)
     for a in hit[2:]:
         a.flags.writeable = False
     _LAG_TABLES[key] = hit
@@ -145,7 +156,7 @@ def _band_setup(spectra, power, n, band, k0):
     U64 = np.empty((nt, length), dtype=np.complex64)
     order = np.empty(nt, dtype=np.int64)
     count = _core.tier0_units(C, v, valid.view(np.uint8), sqrt_W, k_lo, inv_sqrt_v, U64, order)
-    R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64 = _lag_tables(n, k_lo, k_hi, band)
+    R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, shifts64 = _lag_tables(n, k_lo, k_hi, band)[:9]
     return _BandSetup(nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W.astype(np.float32),
                       R, s_step, exp_all, exp_all64, dls, dls_ord, Sr, Si, sqrt_W, order[:count],
                       shifts64)
@@ -223,8 +234,10 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     setup = _band_setup(spectra, power, n, b0, k0)
     if setup is None or np.count_nonzero(setup.valid) < 2:
         return empty_ret
-    (nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W32, R, s_step, exp_all, exp_all64,
-     dls, dls_ord, Sr, Si, sqrt_W, perm, shifts64) = setup
+    (nt, k_lo, length, C, W, v, _, inv_sqrt_v, U64, WC64, W32, R, s_step, exp_all, exp_all64,
+     dls, dls_ord, Sr, Si, sqrt_W, perm, _) = setup
+    shifts_tr, shifts_ti, exp_all_r, exp_all_i = _lag_tables(n, k_lo, k_lo + length, b0)[9:]
+    exp_ri = (exp_all_r, exp_all_i)
     # the valid templates are taken in order of mean in-band frequency (setup.order), so that
     # neighbours fall in one L1/L2 chunk
     coarse_rho_floor = float(rho_min) * (0.90 if s_step > 1 else 1.0)
@@ -254,7 +267,7 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
         specs_out = _band_slots(bvecs_c64, b0, k0, k_lo)
         lpad = int((max_dl + R - 1) // R) if max_dl > 0 else 0
         alphas_arr = _screener_retention(bvecs_c64, offs_i32, mems_i32, alphas_arr, lpad,
-                                         W32, WC64, exp_all64, R, v)
+                                         W32, WC64, exp_all64, R, v, exp_ri=exp_ri)
         rat = round((nc_out / float(nt)) * 20.0) / 20.0
         raw_a = float(np.mean(alphas_arr) - 0.5 * np.std(alphas_arr))
         eff_a = max(0.5, min(1.0, math.floor(raw_a * 200.0 + 1e-9) / 200.0))
@@ -274,7 +287,7 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
     alphas = np.empty(nt, dtype=np.float64)
     nc, max_abs_dl = _core.tier0_pair_level(
         C, inv_sqrt_v, v, W, exp_all, int(s_step - 1), float(rho_min), int(0.85 * nt),
-        pa, pb, pdl, level_128, level_v, level_dl, level_offsets, members, alphas)
+        pa, pb, pdl, level_128, level_v, level_dl, level_offsets, members, alphas, exp_all64)
     if nc == 0:
         return empty_ret
     # The current level: its clusters' vectors, variances, lags and CSR partition
@@ -330,9 +343,9 @@ def cluster_tier0_candidates(spectra, power, n, band, k0=0, rho_min=0.90, max_ar
         members_hi = np.empty(nt, dtype=np.int32)
         alphas_hi = cur_alphas.copy()
         merged, max_dl_hi = _core.tier0_pass(
-            C, inv_sqrt_v, v, W, exp_all, shifts64, pass_lags, int(s_step - 1), cur_vecs_128,
-            inv_sqrt_vc, cur_v, cur_dl, cur_offsets, cur_members, ca_arr, cb_arr, cdl_arr,
-            2 * p_idx, alpha_floor,
+            C, inv_sqrt_v, v, W, exp_all64, (shifts_tr, shifts_ti), pass_lags, int(s_step - 1),
+            cur_vecs_128, inv_sqrt_vc, cur_v, cur_dl, cur_offsets, cur_members, ca_arr, cb_arr,
+            cdl_arr, 2 * p_idx, alpha_floor,
             next_128, next_v, next_dl, next_offsets, members_hi, alphas_hi)
         if not merged:
             break
@@ -388,15 +401,15 @@ def cluster_tier0_templates(spectra, power, n, band, k0=0, rho_min=0.90, max_ari
     return best
 
 
-def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp_all64, R, v):
+def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp_all64, R, v,
+                        exp_ri=None):
     """Each clustered member's retention as the engine meets it.
 
     The retention is the peak, over the lags the screener's padded window reaches
     (``|lag| <= lag_pad * R`` fine samples), of the screener's overlap with the member, in the
-    member's variance units: ``alpha = sqrt(v_c / v_t) |<c, u_t>|`` for unit ``c`` and ``u_t``.
-    The overlap at the one lag a member was aligned at when the screener was built is only a
-    lower bound: the screener blends members, and its cross-correlation with a member can peak
-    elsewhere.
+    member's variance units: ``alpha = sqrt(max_l |<b_c, C_t * exp_l>|^2 / v_t^2)``.
+    Since ``WC64 = W * C_t / sqrt(v_t)``, the per-template peak squared inner product is
+    ``max_mag2[t]``, giving ``sqrt(max_mag2[t] / v_t)`` directly with no ``v_c`` round-trip.
 
     Parameters
     ----------
@@ -409,7 +422,7 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     lag_pad : int
         Coarse lags of padding the engine searches around each screener's window.
     W32 : numpy.ndarray
-        ``(length,)`` float32 inverse-PSD weights.
+        ``(length,)`` float32 inverse-PSD weights (retained for signature compatibility).
     WC64 : numpy.ndarray
         ``(nt, length)`` complex64 ``W * C_t / sqrt(v_t)``.
     exp_all64 : numpy.ndarray
@@ -418,33 +431,33 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
         Fine samples per coarse sample.
     v : numpy.ndarray
         ``(nt,)`` weighted member variances.
+    exp_ri : tuple of numpy.ndarray, optional
+        Pre-split read-only ``(exp_all_r, exp_all_i)`` float32 arrays from ``_lag_tables``.
 
     Returns
     -------
     numpy.ndarray
         ``(nt,)`` float64 retentions, at most 1.
     """
+    del W32
     sizes = np.diff(offsets)
     out = np.asarray(alphas, dtype=np.float64).copy()
     if not np.any(sizes > 1):
         return out
-    multi_cids = np.flatnonzero(sizes > 1)
-    m_sizes = sizes[multi_cids]
     t_m = members[np.repeat(sizes > 1, sizes)]
-    b_multi = bvecs[multi_cids]
-    w64 = np.asarray(W32, dtype=np.float64)
-    v_c = np.repeat(
-        np.dot(b_multi.real.astype(np.float64) ** 2 + b_multi.imag.astype(np.float64) ** 2, w64),
-        m_sizes,
-    )
     reach = min(R, int(lag_pad) * R)
     max_mag2 = np.empty(out.size, dtype=np.float64)
     bvecs_c = (bvecs if (isinstance(bvecs, np.ndarray) and bvecs.dtype == np.complex64
                          and bvecs.flags.c_contiguous) else np.ascontiguousarray(bvecs, dtype=np.complex64))
     wc_c = (WC64 if (isinstance(WC64, np.ndarray) and WC64.dtype == np.complex64
                      and WC64.flags.c_contiguous) else np.ascontiguousarray(WC64, dtype=np.complex64))
-    exp_c = (exp_all64 if (isinstance(exp_all64, np.ndarray) and exp_all64.dtype == np.complex64
-                           and exp_all64.flags.c_contiguous) else np.ascontiguousarray(exp_all64, dtype=np.complex64))
+    if exp_ri is not None:
+        exp_arg = exp_ri
+    elif (isinstance(exp_all64, np.ndarray) and exp_all64.dtype == np.complex64
+          and exp_all64.flags.c_contiguous):
+        exp_arg = exp_all64
+    else:
+        exp_arg = np.ascontiguousarray(exp_all64, dtype=np.complex64)
     off_c = (offsets if (isinstance(offsets, np.ndarray) and offsets.dtype == np.int32
                          and offsets.flags.c_contiguous) else np.ascontiguousarray(offsets, dtype=np.int32))
     mem_c = (members if (isinstance(members, np.ndarray) and members.dtype == np.int32
@@ -452,15 +465,14 @@ def _screener_retention(bvecs, offsets, members, alphas, lag_pad, W32, WC64, exp
     _core.tier0_retention(
         bvecs_c,
         wc_c,
-        exp_c,
+        exp_arg,
         off_c,
         mem_c,
         int(R),
         int(reach),
         max_mag2,
     )
-    ov = np.sqrt(max_mag2[t_m]) / np.sqrt(np.maximum(v_c, 1e-300))
-    out[t_m] = np.minimum(1.0, np.sqrt(v_c / v[t_m]) * ov)
+    out[t_m] = np.minimum(1.0, np.sqrt(max_mag2[t_m] / v[t_m]))
     return out
 
 
@@ -542,7 +554,7 @@ def reprice_tier0_cluster(donor, spectra, power, n, band, k0=0, min_alpha=0.85,
     if int(np.count_nonzero(valid)) < 2:
         return None
     W32 = W.astype(np.float32)
-    R, _, _, exp_all64, _, _, _, _, _ = _lag_tables(n, k_lo, k_hi, b0)
+    R, _, _, exp_all64, _, _, _, _, _, _, _, exp_all_r, exp_all_i = _lag_tables(n, k_lo, k_hi, b0)
 
     bvecs = _unwrap_band_slots(donor.specs, b0, k0, k_lo, length)
     new_bvecs = np.empty_like(bvecs)
@@ -560,10 +572,9 @@ def reprice_tier0_cluster(donor, spectra, power, n, band, k0=0, min_alpha=0.85,
         if not np.all(valid[members[in_multi]]):
             return None
         bvecs_m = bvecs[multi_idx]
-        v_c = np.sum(
-            (bvecs_m.real * bvecs_m.real + bvecs_m.imag * bvecs_m.imag) * W32[None, :],
-            axis=1,
-            dtype=np.float64,
+        v_c = np.dot(
+            bvecs_m.real.astype(np.float64) ** 2 + bvecs_m.imag.astype(np.float64) ** 2,
+            np.asarray(W32, dtype=np.float64),
         )
         if not np.all(np.isfinite(v_c) & (v_c > 0.0)):
             return None
@@ -576,7 +587,7 @@ def reprice_tier0_cluster(donor, spectra, power, n, band, k0=0, min_alpha=0.85,
     specs_out = _band_slots(new_bvecs, b0, k0, k_lo)
     alphas = _screener_retention(
         new_bvecs, offsets, members, np.ones(nt, dtype=np.float64), int(donor.lag_pad),
-        W32, WC64, exp_all64, int(R), v,
+        W32, WC64, exp_all64, int(R), v, exp_ri=(exp_all_r, exp_all_i),
     )
     if not np.all(np.isfinite(alphas)):
         return None
@@ -648,6 +659,7 @@ def cluster_tier1_from_tier0(spectra, power, n, tier0_cluster, band1, k0=0, rho_
         return None
     (nt, k_lo, length, C, W, v, valid, inv_sqrt_v, U64, WC64, W32, R1, s_step, exp_all, exp_all64,
      dls, dls_ord, Sr, Si, _, _, _) = setup
+    exp_ri1 = _lag_tables(n, k_lo, k_lo + length, b1)[11:]
     off0 = np.asarray(tier0_cluster.offsets, dtype=np.int32)
     mem0 = np.asarray(tier0_cluster.members, dtype=np.int32)
     if off0.size < 2 or int(mem0.size) != nt or not np.any(np.diff(off0) >= 2):
@@ -717,7 +729,7 @@ def cluster_tier1_from_tier0(spectra, power, n, tier0_cluster, band1, k0=0, rho_
         max_dl = int(np.max(np.abs(pdl[idx]))) if idx.size else 0
         lpad = int((max_dl + R1 - 1) // R1) if max_dl > 0 else 0
         alphas = _screener_retention(bvecs, offs_i32, mems_i32, np.ones(nt), lpad,
-                                     W32, WC64, exp_all64, R1, v)
+                                     W32, WC64, exp_all64, R1, v, exp_ri=exp_ri1)
         return bvecs, offs_i32, mems_i32, lpad, alphas
 
     # Measure retentions; split pairs with a member below alpha_min until all remaining keep it

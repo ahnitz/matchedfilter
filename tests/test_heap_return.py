@@ -465,3 +465,31 @@ def test_ap_mf_destroy_frees_corr_fwd_cache_and_trim_caches():
         assert _core.map_stats()[:2] == (base_cnt, base_bytes)
     finally:
         _core.map_keep(prev_keep)
+
+
+def test_tier0_scratch_trimmed_to_baseline():
+    """trim_caches frees thread-local Tier-0 workspaces while preserving repeated-call exactness."""
+    from matchedfilter import _screeners
+
+    _core.trim_caches()
+    base = _core.map_stats()[:2]
+    rng = np.random.default_rng(2026)
+    n, k0, band, nt = 4096, 16, 512, 64
+    power = np.ones(n, dtype=np.float64)
+    spectra = (rng.standard_normal((nt, n)) + 1j * rng.standard_normal((nt, n))).astype(np.complex128)
+    for t in range(1, nt):
+        if t % 4 != 0:
+            spectra[t] = spectra[t - 1] + 0.03 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+
+    cands1 = _screeners.cluster_tier0_candidates(spectra, power, n, band, k0=k0, max_arity=16)
+    _core.trim_caches()
+    assert _core.map_stats()[:2] == base
+
+    cands2 = _screeners.cluster_tier0_candidates(spectra, power, n, band, k0=k0, max_arity=16)
+    _core.trim_caches()
+    assert _core.map_stats()[:2] == base
+    for a, b in zip(cands1, cands2):
+        assert (a is None) == (b is None)
+        if a is not None:
+            np.testing.assert_array_equal(a.specs, b.specs)
+            np.testing.assert_array_equal(a.offsets, b.offsets)
