@@ -2,7 +2,7 @@
 
 Alpha releases may change the API. Pin a version for reproducible work.
 
-## Unreleased
+## 0.1.0a11
 
 ### Added
 
@@ -12,50 +12,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
 - `TimeDomainFilterBank.release_series(keep_templates=..., series=...)` releases kept
   spectra from finished groups or a single kept series. Under `memory_budget`,
   `HierarchicalSearch` bounds cross-block kept spectra and root outputs within remaining
-  budget headroom (streaming chunks through a single buffer when headroom is exhausted),
-  trims unused kept mappings before running leaf peak callbacks on chunk 0, and bounds
-  and releases transient calibration draw caches when runs finish.
-
-### Changed
-
-- What a search frees goes back to the system. The compiled plans' blocks of 128 KiB or
-  more, and a search's root outputs, row slots and lane buffers (`_core.Block`), are
-  anonymous mappings of their own, unmapped when freed. From glibc's heap they were kept:
-  glibc raises its mapping threshold to the size of any mapped block freed (up to 32 MiB),
-  after which each leaf bank a budgeted search released, and each top template's per-run
-  buffers, stayed resident as free heap, fragmented among the caller's allocations (a
-  PyCBC job on a 1.8M-filter bank with `--memory-budget 1` kept 2.3 GiB so at its peak).
-  Under a memory budget a root's run keeps the freed mappings, up to the budget's bytes,
-  for its next blocks (`_core.map_keep`), and unmaps them when it ends. A function's own
-  scratch stays on the heap (`ap_scratch64`). A plan's `nbytes` counts its mappings at their
-  mapped size; `_core.map_stats()` gives the mappings live and kept, and their bytes.
-- Tier-0 setup time cut across leaf banks and multi-detector profiles: float32 SIMD kernels
-  for MWU and lag refinement (`RefineLagsF32` / 4-lag-unrolled `RetentionF32` with
-  thread-local scratch and explicit `AVX1` paths), zero-energy-trimmed and
-  cumulative-energy-adaptive (`50%, 75%, 90%, 98%, 100%`) early-pruning `PairScores` with
-  pre-Stretch-0 dead-row elimination and `size_cap` filtering, reusable thread-local
-  `Groups()` scratch (`PassScratch`), separated single-band retention noise records
-  (`_SINGLE_NOISE_RECORDS`) and larger draw caches avoiding `gatechain._choose_chain`
-  re-simulation thrashing, and cross-profile donor cluster reuse preserving
-  `donor_min_ratio` and losing-band donors without rebuilding pairs.
-- Reduced steady-state memory and allocator fragmentation: cross-profile shared coarse tier
-  stores and shared Q15 tiers, `ap_scratch64`-pooled HMF thread workspaces, slimmed sparse
-  pairbatch plans, contiguous C taps slab, eager tier release, mapped `group_taps`, DIF
-  plans deferring `tmpls_half` allocation until `set_hermitian(1)` is enabled, `_LazyPlan`
-  unpinning of noise draws after materialization, `corr_fwd_tab` invalidation in
-  `ap_mf_destroy`, and `_core.trim_caches()` / `_core.trim_heap()` releasing idle C
-  forward, follow-up, `t2s_tab`, HMF thread workspace, and Tier-0 scratch caches plus
-  glibc arenas after budgeted blocks/runs (keeping `ap_map_keep(0)` strictly
-  mapping-only).
-- Hardened Tier-1 Q15 pending bits and sharing guards, sparse continuous correlation
-  guards when `tre`/`tmre` are absent, `_ep_real` cleanup on profile recalibration,
-  NaN-safe `PairScores`/`RetentionF32` lag reductions, and exception-safe
-  `_LazyPlan._materialize()` / `release_draws()`.
-
-## 0.1.0a11
-
-### Added
-
+  budget headroom (`root_cache`), streaming chunks through a single buffer when headroom
+  is exhausted, trims unused kept mappings and idle caches/heap before running leaf peak
+  callbacks on chunk 0, and bounds and releases transient calibration draw caches when runs
+  finish.
 - `HierarchicalSearch(memory_budget=bytes)` runs a CPU search within a memory budget: each
   root's direct children run in consecutive blocks (packed pairs of middles kept whole),
   each block's leaf banks built just before it runs over every chunk and released after,
@@ -140,6 +100,41 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Changed
 
+- What a search frees goes back to the system. The compiled plans' blocks of 128 KiB or
+  more, and a search's root outputs, row slots and lane buffers (`_core.Block`), are
+  anonymous mappings of their own, unmapped when freed. From glibc's heap they were kept:
+  glibc raises its mapping threshold to the size of any mapped block freed (up to 32 MiB),
+  after which each leaf bank a budgeted search released, and each top template's per-run
+  buffers, stayed resident as free heap, fragmented among the caller's allocations (a
+  PyCBC job on a 1.8M-filter bank with `--memory-budget 1` kept 2.3 GiB so at its peak).
+  Under a memory budget a root's run keeps the freed mappings, up to the budget's bytes,
+  for its next blocks (`_core.map_keep`), and unmaps them when it ends. A function's own
+  scratch stays on the heap (`ap_scratch64`). A plan's `nbytes` counts its mappings at their
+  mapped size; `_core.map_stats()` gives the mappings live and kept, and their bytes.
+- Tier-0 setup time cut across leaf banks and multi-detector profiles: float32 SIMD kernels
+  for MWU and lag refinement (`RefineLagsF32` / 4-lag-unrolled `RetentionF32` with
+  thread-local scratch and explicit `AVX1` paths), zero-energy-trimmed and
+  cumulative-energy-adaptive (`50%, 75%, 90%, 98%, 100%`) early-pruning `PairScores` with
+  pre-Stretch-0 dead-row elimination and `size_cap` filtering, reusable thread-local
+  `Groups()` and `PairScratch`/`PassScratch` buffers, two-stage high-coherence Tier-0
+  clustering, `_screener_retention` computed only for multi-member clusters, a 24 MiB
+  byte-budgeted LRU unifying single-band and full-band noise records in `_gatedraws`, and
+  cross-profile donor cluster reuse preserving `donor_min_ratio` and losing-band donors.
+- Reduced steady-state memory and allocator fragmentation: cross-profile shared coarse tier
+  stores and shared Q15 tiers, `ap_scratch64`-pooled HMF thread workspaces (`hmf_ws`)
+  holding transient coarse buffers and per-tier survivor / direct-refine scratch, slimmed
+  sparse pairbatch plans, contiguous C taps slab, eager tier release, mapped `group_taps`,
+  DIF plans deferring `tmpls_half` allocation until `set_hermitian(1)`, eager `gatechain`
+  plan fitting (removing `_LazyPlan`), skipping `_taps_list` copies on 2D `ndarray` inputs
+  in `TimeDomainFilterBank`, `corr_fwd_tab` invalidation in `ap_mf_destroy`, and
+  `_core.trim_caches()` / `_core.trim_heap()` releasing idle C forward, follow-up,
+  `t2s_tab`, HMF thread workspace, and Tier-0 scratch caches plus glibc arenas after
+  budgeted blocks/runs (keeping `ap_map_keep(0)` strictly mapping-only).
+- Added `n=512` as a candidate block size for CPU hierarchical banks with relaxed
+  single-size eligibility (`n - longest >= n * 3 // 8`).
+- Hardened Tier-1 Q15 pending bits and sharing guards, sparse continuous correlation
+  guards when `tre`/`tmre` are absent, `_ep_real` cleanup on profile recalibration, and
+  NaN-safe `PairScores`/`RetentionF32` lag reductions.
 - These now raise where they returned wrong or stale results:
   `PeaksContext.refilter` with windows whose templates would read beyond the parent series'
   computed support (`ValueError`; a template reads `count // 2` samples before a sample

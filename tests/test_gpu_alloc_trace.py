@@ -78,7 +78,8 @@ def test_a_traced_gpu_call_shows_its_workspace_slots(tmp_path):
         "TimeDomainFilterBank.filter_series_many([(bank, x, {}), (bank, x[::-1].copy(), {})])\n"
         % device)
     out = tmp_path / "trace.json"
-    env = dict(os.environ, PYTHONPATH=str(ROOT / "python"), OMP_NUM_THREADS="1")
+    pkg_parent = Path(__import__("matchedfilter").__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(pkg_parent), OMP_NUM_THREADS="1")
     run = subprocess.run([sys.executable, str(ROOT / "tools" / "gpu_alloc_trace.py"), str(out),
                           str(script)], env=env, capture_output=True, text=True, timeout=600)
     assert run.returncode == 0, run.stdout + run.stderr

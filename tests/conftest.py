@@ -99,16 +99,20 @@ def kernel_dir(name):
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _metal_sources_off_macos():
-    """Metal's static checks read _mtlcompute._METAL_DIR and the Metal manifest
-    (_kernels); off macOS an install carries no Metal, so they read the checkout's."""
+def _unshipped_kernel_sources():
+    """Static kernel-table checks read each backend's manifest (_kernels) and Metal sources
+    (_mtlcompute._METAL_DIR); where a platform wheel omits a backend's directory (metal off
+    macOS, ptx on macOS), point those static lookups at the checkout's copy."""
+    from pathlib import Path
     from matchedfilter import _kernels, _mtlcompute
-    if not _mtlcompute._METAL_DIR.is_dir():
-        from pathlib import Path
-        repo = Path(__file__).resolve().parents[1] / "python" / "matchedfilter" / "metal"
-        if repo.is_dir():
-            _mtlcompute._METAL_DIR = repo
-            _kernels.set_folder("metal", repo)
+    pkg_root = Path(__file__).resolve().parents[1] / "python" / "matchedfilter"
+    for backend, (subdir, *_) in _kernels.BACKENDS.items():
+        if not (_kernels.folder(backend) / "manifest.json").is_file():
+            repo = pkg_root / subdir
+            if repo.is_dir():
+                _kernels.set_folder(backend, repo)
+                if backend == "metal" and not _mtlcompute._METAL_DIR.is_dir():
+                    _mtlcompute._METAL_DIR = repo
     yield
 
 

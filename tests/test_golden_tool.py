@@ -73,13 +73,15 @@ def _record_synthetic(tmp_path, name, seed, device):
     import os
     import subprocess
     import sys
+    import matchedfilter
     env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     env.pop("MF_COST_FILE", None)
     root = Path(__file__).resolve().parents[1]
+    pkg_parent = Path(matchedfilter.__file__).resolve().parents[1]
     out = tmp_path / name
     run = subprocess.run([sys.executable, str(root / "tools" / "golden.py"), "record", str(out),
                           "--costs", str(seed), "--no-captures", "--device", device,
-                          "--tree", str(root / "python")],
+                          "--tree", str(pkg_parent)],
                          env=env, capture_output=True, text=True, timeout=900)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "device %s" % device in run.stdout
