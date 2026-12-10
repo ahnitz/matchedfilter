@@ -301,7 +301,7 @@ def run_bank_case(job):
     os.environ["MF_CHAIN_FORCE"] = "%d:%s" % (n, ",".join(map(str, chain)))
     os.environ["MF_AUTOTUNE"] = "0"
     flat = mf.MatchedFilter(n, ndata=_B, ntemplates=nt)
-    flat.set_templates(np.conj(H))
+    flat.set_templates(H)
     filters, plans = {}, {}
     devices = [("cpu", None)] + ([("device", a["device"])] if (a.get("device") and len(chain) >= 2) else [])
     for t0, on in (("t0c", True), ("flat0", False)):
@@ -313,7 +313,7 @@ def run_bank_case(job):
                                                **({} if dev is None else dict(device=dev)))
                     try:
                         hf.set_reference(power.astype(np.float32))
-                        hf.set_templates(np.conj(H))
+                        hf.set_templates(H)
                         r = hf._resolve()
                     except ValueError as e:            # no coarse pass for this profile
                         return dict(row, error=str(e).split(":")[0])
