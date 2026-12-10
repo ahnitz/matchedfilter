@@ -37,11 +37,14 @@ def _direct_lagtap(real_series=False, complex_taps=False):
     depends on it)."""
     rs, ct = bool(real_series), bool(complex_taps)
     mode = "|%d%d" % (rs, ct) if (rs or ct) else ""
-    key = "direct-lagtap|%s|%s%s" % (_core.backend(),
-                                     _costmodel.cpu_gate_kind(), mode)
+    key = "direct-lagtap|%s|%s|clk%s" % (_core.backend(),
+                                         _costmodel.cpu_gate_kind(), mode)
 
     def measure():
-        v = float(_core.price_direct(rs, ct) if (rs or ct) else _core.price_direct())
+        # stated at the clock the cost models are (_costmodel.clock_scale), which it is
+        # compared with
+        scale = _costmodel.clock_scale()
+        v = float(_core.price_direct(rs, ct) if (rs or ct) else _core.price_direct()) * scale
         return v, ({"value": v} if v > 0 else None)     # a failed price is not stored
     return price_once(_DIRECT_LAGTAP, key, "choice|" + key, measure,
                       lambda r: float(r["value"]) if isinstance(r, dict)

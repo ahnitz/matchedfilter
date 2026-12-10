@@ -401,6 +401,40 @@ def cpu_gate_kind():
     return "f16" if getattr(_core, "gate16", lambda: False)() else "f32"
 
 
+#: The fixed call CPU prices are scaled by (clock_scale), and the seconds it is taken to
+#: last at the clock the prices are stated at.
+_CLOCK_REF = None
+_CLOCK_REF_SECONDS = 6e-5
+
+
+def clock_scale():
+    """The factor that states CPU ticks timed now at one fixed clock: the seconds a fixed call
+    takes at that clock over the fastest of five timings of it now.
+
+    The CPU prices are counted in time-stamp ticks, which run at a constant rate while the core
+    clock does not: under a power cap or a frequency governor it moves by 2x within tens of
+    milliseconds (2.3-4.1 GHz on dev2's Ryzen AI Max+ 395, 2026-12-10), and a price timed at a
+    low clock read up to 1.7x the one timed at a high one. Prices timed at different moments
+    (one block size's model against another's, a model against the direct refine's price) then
+    ranked by the clock, not the work: one block size won in one process and another in the
+    next. Scaling each timing by this factor, taken just before it, states every price at the
+    same clock in every process. The call (16 transforms of 512 points, in cache, a heap
+    allocation) is compute bound, as the priced tiers are; the GPU's prices are scaled the same
+    way by their own reference call (_calibration._ClockRef)."""
+    global _CLOCK_REF
+    import time
+    import numpy as np
+    if _CLOCK_REF is None:
+        _CLOCK_REF = np.ones((16, 512), np.complex64)
+    best = None
+    for _ in range(5):
+        t = time.perf_counter_ns()
+        np.fft.fft(_CLOCK_REF, axis=1)
+        dt = time.perf_counter_ns() - t
+        best = dt if best is None else min(best, dt)
+    return _CLOCK_REF_SECONDS / max(best * 1e-9, 1e-9)
+
+
 def _cost_sig(cost):
     return None if cost is None else cost.signature()
 #: Survivor densities the calibration places the tiers at (bracketing production's 0.1-10%).

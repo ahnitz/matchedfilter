@@ -93,8 +93,9 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     # A model made without the Q15 screen's prices (an older build, or a back end without
     # it) must not be reused by one that has it, or the screen is never priced. The default
     # calls' key is the one their models have always been stored under.
+    # ",clk": stated at one clock (clock_scale), so records made before that are not read.
     skey = ("%d,%d,%d" % key[:3] + (",g16s" if g16 else "") + (",q15s" if not g16 and _costmodel._q15_band(64) else "")
-            + ("" if how == (_CAL_BLOCKS, _CAL_REPS, _CAL_SEED) else ",b%d,r%d,s%d" % how))
+            + ",clk" + ("" if how == (_CAL_BLOCKS, _CAL_REPS, _CAL_SEED) else ",b%d,r%d,s%d" % how))
     if path is not None:
         cm = _costmodel._stored_cost_model(path, skey)
         if cm is not None:
@@ -220,15 +221,20 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     order = list(byplan)
     got = {nm: [] for nm in jobs}
     rounds = max(3, (reps + 1) // 2)
+    # Each plan's timings are stated at one clock (_costmodel.clock_scale, taken before the
+    # plan is settled so that the reference call does not evict what settling cached): the
+    # minima then compare work, not the clock each round happened to run at.
     for r in range(rounds):
         k = r % len(order)
         for ch in order[k:] + order[:k]:
             plan(*jobs[byplan[ch][0]])
+            scale = _costmodel.clock_scale()
             settle(ch[0])
             for nm in byplan[ch]:
-                got[nm].append(sample(jobs[nm]))
+                got[nm].append((sample(jobs[nm]), scale))
+
     def least(nm, value):
-        return min(value(x) for x in got[nm])
+        return min(value(x) * scale for x, scale in got[nm])
 
     dense = dict(shared["dense"]) if shared else {}
     dense.update({b: least(("dense", b), lambda x: x[0][0][1]) / pairs for b in need})
@@ -238,13 +244,13 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     sparse = {b: list(v) for b, v in (shared["sparse"].items() if shared else ()) if b in bands}
     refine = []
     for f in dens:
-        tt = got[("refine", f)][0][0]
+        tt = got[("refine", f)][0][0][0]
         if tt[-1][0]:
             refine.append((tt[0][0] / pairs, least(("refine", f), lambda x: x[0][-1][1]) / tt[-1][0]))
         for b in bands[1:]:
             if b not in need:
                 continue
-            tt = got[("sparse", b, f)][0][0]
+            tt = got[("sparse", b, f)][0][0][0]
             if tt[0][0]:
                 sparse.setdefault(b, []).append((tt[0][0] / pairs, least(("sparse", b, f), lambda x: x[0][1][1]) / tt[0][0]))
     # the first band can only be a first tier; give it the next band's sparse curve for completeness
@@ -253,7 +259,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
     qsparse = {}
     for f in dens:
         for b in qsparse_bands:
-            tt = got[("qsparse", b, f)][0][0]
+            tt = got[("qsparse", b, f)][0][0][0]
             if tt[0][0]:
                 qsparse.setdefault(b, []).append(
                     (tt[0][0] / pairs, least(("qsparse", b, f), lambda x: x[0][1][1]) / tt[0][0])
@@ -271,7 +277,7 @@ def calibrate_costs(n, ntemplates, blocks=_CAL_BLOCKS, reps=_CAL_REPS, seed=_CAL
         # screen's; how many pairs it passes at each density (counted: the screen is the tier's
         # gate, so they are the tier's passes); what each costs beyond the screen
         # the screen is the tier's gate: it passes the pairs the tier passes (excess 1)
-        tt, q, _ = got[("recheck",)][0]
+        tt, q, _ = got[("recheck",)][0][0]
         if not q[0]:
             continue
         ent = {"dense": least(("screen", b), lambda x: x[0][0][1]) / pairs,
