@@ -32,6 +32,15 @@ static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
 static map_slot *map_tab = NULL;      /* capacity map_cap (a power of two), addr 0 = empty */
 static size_t map_cap = 0, map_live = 0, map_bytes = 0;
 
+/* A fork copies the lock as it is: taken by another thread at that moment, the child's first
+   allocation would wait on it forever. The lock is held across the fork, so the tables are
+   copied whole, and released on both sides. */
+static void map_lock_prepare(void) { pthread_mutex_lock(&map_lock); }
+static void map_lock_release(void) { pthread_mutex_unlock(&map_lock); }
+__attribute__((constructor)) static void map_lock_atfork(void) {
+  pthread_atfork(map_lock_prepare, map_lock_release, map_lock_release);
+}
+
 static size_t map_hash(uintptr_t a, size_t cap) {
   /* mapped addresses are page aligned: hash the page number */
   uint64_t h = (uint64_t)(a >> 12) * 0x9E3779B97F4A7C15ull;

@@ -22,11 +22,13 @@
  * ap_alloc64, ap_zalloc64 or ap_scratch64 is freed with ap_free, which frees a malloc'd
  * block too.
  *
- * A function's own scratch, freed before it returns, comes from ap_scratch64: always the C
- * library's heap. Freed at once, it leaves nothing resident that the next call does not
- * take straight back, and a mapping would cost that next call an mmap, an munmap and a
- * page fault per page (the tier-0 screeners' pair scores make thousands such blocks while
- * a leaf bank is built: as mappings they cost a budgeted job 8% of its time). */
+ * Scratch a function frees before it returns comes from ap_scratch64, always the C library's
+ * heap, where it is made often enough that a mapping would cost each call an mmap, an munmap
+ * and a page fault per page (the tier-0 screeners' pair scores once made thousands such blocks
+ * while a leaf bank was built: as mappings they cost a budgeted job 8% of its time). Larger
+ * scratch made once per block or per run (the simulation's draws, a correlation group's rows,
+ * the peak queues) comes from ap_alloc64, so that it is a mapping freed back to the system;
+ * while a budgeted search keeps freed mappings (ap_map_keep), the next call reuses one. */
 #define AP_MAP_MIN ((size_t)128 << 10)
 #if defined(__unix__) || defined(__APPLE__)
 #define AP_HAVE_MAP 1
