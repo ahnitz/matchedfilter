@@ -278,6 +278,16 @@ int          ap_hmf_release_unused(ap_hmf_plan *p);
 /* The tiers whose copies ap_hmf_release_unused freed and no call has made again: bit i for
    tier i. */
 unsigned     ap_hmf_released(const ap_hmf_plan *p);
+/* Allocate now the buffers a run over all of the plan's templates allocates on first use, as
+   the plan is configured (its chain, screen, shared screeners, direct refine and what
+   ap_hmf_release_unused freed): each gate tier's quantised and template-major copies and the
+   Q15 tiers' data rows, by the functions the run calls, which fill them on first use as
+   before. A run then allocates only what its call sizes (peak tables, the transforms' bin
+   accumulators) and the calling thread's workspace, so the plan's bytes (ap_hmf_nbytes) are
+   what it holds while running. A path the run takes only for some data (the float fallback
+   of a Q15 tier when few pairs reach it) is allocated too. A later change of configuration
+   may allocate on first use again. 0, or -1 when an allocation fails. */
+int          ap_hmf_reserve(ap_hmf_plan *p);
 
 size_t ap_hmf_nbins(const ap_hmf_plan *p, size_t binsize, size_t start, size_t end);
 /* Reference SNR distribution: expected power per bin of the filter OUTPUT,

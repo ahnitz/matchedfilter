@@ -12,6 +12,21 @@ Alpha releases may change the API. Pin a version for reproducible work.
   drawing them again for every root made the PyCBC BNS job (64 roots, 1 GiB budget) spend
   38 s instead of 19 s in setup: search time 250 to 230 s against 206 s without a budget,
   peak memory 2.93 to 3.05 GiB.
+- Under `memory_budget`, `HierarchicalSearch` no longer runs the first unit of each kind
+  as a block alone to measure how much its banks grow while running. Compiled plans now
+  allocate, when configured, the buffers their runs would otherwise make on first use
+  (`_core.HMF.reserve`, and `_core.MF.reserve_series` for the middles' correlation
+  banks), so a unit's bytes at build are what it holds while running. Only buffers sized
+  by the calls (peak tables, step tables and window layouts, follow-up spectra) still grow;
+  the growth factor that covers them starts at 1 and is learned from the run's blocks. A
+  unit of a kind not yet built in the run is built, measured, and given back to start the
+  next block if it does not fit. On the PyCBC BNS job (64 roots, 1 GiB budget) search time
+  went from 228-230 s to 222 s, against 215-219 s without a budget, and peak memory from
+  3.05 to 2.24-2.26 GiB, below the 2.35-2.41 GiB without a budget. Without a budget,
+  speed and peak memory are unchanged. On a subsolar job (4 roots, 1.8M templates) a
+  budgeted run is 1.7% slower than before and, while the joint trial of a cold process
+  is open, peaks about 0.29 GiB higher (3.45 against 3.17 GiB): the trial builds candidate
+  layouts for every bank of the larger first block.
 
 ## 0.1.0a11
 

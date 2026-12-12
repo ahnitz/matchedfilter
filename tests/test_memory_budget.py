@@ -327,7 +327,7 @@ def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree
     root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
     calls = []
-    search = _search(root, (28 if tree else 13) << 20)
+    search = _search(root, (24 if tree else 16) << 20)
     root_plan = search._root_plan
     search._root_plan = lambda n: _CountingRoot(root_plan(n), calls)
     rows = {}
@@ -354,7 +354,7 @@ def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles
     rng = np.random.default_rng(17)
     root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
-    search = _search(root, (28 if tree else 13) << 20)
+    search = _search(root, (24 if tree else 16) << 20)
     kept = []
 
     def on_peaks(ctx):
@@ -400,19 +400,19 @@ def _per_template_stand_in(scale=1e6):
     return lambda owners: int(scale) * sum(getattr(o, "n_templates", 0) for o in owners)
 
 
-def test_after_the_first_block_the_measured_bytes_size_the_next(monkeypatch):
-    """At 1 MB a template (a stand-in measurement): with a budget that holds everything, the
-    first unit of each kind (the leaf below the root, the first pair of middles) is a block
-    alone, to measure its growth, and the third block holds every other unit; with a budget
-    that holds two middles' leaf banks with the root batch's rows for them, every later
-    block holds exactly two middles."""
+def test_the_measured_bytes_size_the_blocks(monkeypatch):
+    """At 1 MB a template (a stand-in measurement): with a budget that holds everything, one
+    block holds every unit; with a budget that holds two middles' leaf banks with the root
+    batch's rows for them, the first pair of middles, measured after the leaf below the
+    root, does not fit beside it and starts the next block, and every later block holds
+    exactly two middles."""
     monkeypatch.setattr(search_module, "_held_bytes", _per_template_stand_in())
     rng = np.random.default_rng(12)
     root = _two_levels(rng, ("A",))
     inputs = _inputs(rng, ("A",), nblocks=1)
     search = _search(root, 1 << 50)
     search.run(inputs)
-    assert [len(b) for b in search._blocks[id(root)]] == [1, 2, 3]
+    assert [len(b) for b in search._blocks[id(root)]] == [6]
     # the root batch's correlation bank measures 0 here (no templates), so two middles'
     # leaf banks (6 templates) and their row fill the budget
     search = _search(root, 6e6 + N * 8 + 1)
@@ -431,8 +431,8 @@ def _identical_middles(npairs=12):
 
 def _pair_bytes(root, inputs):
     """What one block of one pair holds at its end, and the fixed overhead (the root batch's
-    correlation bank), as a run at the floor measures them (at its third block: the bank
-    grows at its first correlations)."""
+    correlation bank), as a run at the floor measures them (at its third block, after the
+    bank's first correlations sized its transforms' call buffers)."""
     probe = _search(root, FLOOR)
     probe.run(inputs)
     bank = probe._inner[id(root)].bank
@@ -442,11 +442,14 @@ def _pair_bytes(root, inputs):
 
 def _identical_blocks(pairs_that_fit=3):
     """The block sizes of identical middles under a budget that fits pairs_that_fit pairs
-    and a half, run twice on one search and once on another."""
+    and a quarter at the bytes a pair holds at a block's end, run twice on one search and
+    once on another. (A pair holds about a fifth less when built, so the run's first block,
+    sized before any block measured its calls' growth, also holds pairs_that_fit: half a
+    pair spare would put that block on the edge of a fourth.)"""
     root = _identical_middles()
     inputs = _inputs(np.random.default_rng(44), ("A",), nblocks=1)
     pair, fixed = _pair_bytes(root, inputs)
-    budget = fixed + (pairs_that_fit + 0.5) * pair
+    budget = fixed + (pairs_that_fit + 0.25) * pair
     out = []
     for search in (_search(root, budget), _search(root, budget)):
         for _ in range(2 if not out else 1):
@@ -456,15 +459,14 @@ def _identical_blocks(pairs_that_fit=3):
 
 
 def test_identical_middles_take_identical_blocks_run_after_run_and_in_a_fresh_process():
-    """Identical units give the same blocks every time: after the first (one pair, to
-    measure growth), every block holds the pairs that fit -- here three -- in repeated runs,
-    in another search, and in a fresh process."""
+    """Identical units give the same blocks every time: every block holds the pairs that
+    fit -- here three -- in repeated runs, in another search, and in a fresh process."""
     import json
     import os
     import subprocess
     import sys
     sizes = _identical_blocks()
-    assert sizes[0][0] == 2 and all(s == 6 for s in sizes[0][1:-1]) and sizes[0][-1] <= 6, sizes
+    assert all(s == 6 for s in sizes[0][:-1]) and sizes[0][-1] <= 6, sizes
     assert all(s == sizes[0] for s in sizes), sizes
     here = os.path.dirname(os.path.abspath(__file__))
     # the fresh process runs as the suite does: the fixed cost models (conftest's
@@ -482,7 +484,7 @@ def test_identical_middles_take_identical_blocks_run_after_run_and_in_a_fresh_pr
 
 def test_slowly_rising_tap_lengths_pack_into_few_blocks():
     """Middles whose leaves' tap lengths rise a little from one to the next, under a budget
-    that holds them all: one block to measure growth, then one for the rest."""
+    that holds them all: one block."""
     rng = np.random.default_rng(45)
     middles = [Inner(_real_taps(rng, 101 + 2 * i),
                      children=[Leaf(_complex_taps(rng, (61 + i, 91 + i, 121 + i)),
@@ -491,7 +493,7 @@ def test_slowly_rising_tap_lengths_pack_into_few_blocks():
     root = Root(_spec(rng), BAND, children=middles, profile=_profile(("A",)), node_id="r")
     search = _search(root, 1 << 50)
     search.run(_inputs(rng, ("A",), nblocks=1))
-    assert [len(b) for b in search._blocks[id(root)]] == [2, 14]
+    assert [len(b) for b in search._blocks[id(root)]] == [16]
 
 
 def test_one_odd_unit_does_not_price_the_rest():
@@ -510,15 +512,14 @@ def test_one_odd_unit_does_not_price_the_rest():
     search = _search(root, fixed + 3.5 * pair)
     search.run(inputs)
     sizes = [len(b) for b in search._blocks[id(root)]]
-    assert sizes[0] == 1 and len(sizes) <= 2 + 12 // 3, sizes
+    assert all(s == 6 for s in sizes[1:-1]) and len(sizes) <= 2 + 12 // 3, sizes
 
 
-def test_a_block_exceeds_the_budget_only_by_its_last_unit(monkeypatch):
+def test_the_first_unit_of_a_kind_is_measured_not_priced_at_another_kinds_bytes():
     """The review's shape: a cheap leaf below the root first, then middles whose leaf banks
-    hold far more per template, so the first middles are predicted far too small. A block
-    can then exceed the budget only by its last unit (the units before it were measured
-    before it was admitted): never by more than one middle pair, and once the middles have
-    been measured, not at all."""
+    hold far more per template. The first pair of middles is built and measured rather than
+    predicted at the leaf's bytes a template (far too small), so no block exceeds the
+    budget."""
     rng = np.random.default_rng(1)
 
     def leaf(name, counts):
@@ -534,9 +535,7 @@ def test_a_block_exceeds_the_budget_only_by_its_last_unit(monkeypatch):
     search = _search(root, budget)
     search.run(inputs)
     held = [total for total, _ in search._block_held[id(root)]]
-    assert len(held) > 2
-    assert held[1] <= budget + pair, (held, budget, pair)
-    assert all(total <= budget for total in held[2:]), (held, budget)
+    assert len(held) > 1 and all(total <= budget for total in held), (held, budget)
 
 
 def test_blocks_are_sized_for_the_growth_measured_from_build_to_end(monkeypatch):
@@ -563,9 +562,9 @@ def test_blocks_are_sized_for_the_growth_measured_from_build_to_end(monkeypatch)
 
 def test_each_kind_of_unit_is_sized_for_its_own_growth(monkeypatch):
     """A leaf below the root whose bytes do not grow, then middles whose bytes triple from a
-    unit's build to any later look (a stand-in measurement): the first pair of middles runs
-    alone and measures the middles' growth, rather than being priced at the leaf's, and every
-    later block stays within the budget."""
+    unit's build to any later look (a stand-in measurement): the first block measures the
+    middles' growth, and every later block stays within the budget at it, while the leaf's
+    growth stays its own."""
     seen = set()
 
     def growing(owners):
@@ -584,9 +583,8 @@ def test_each_kind_of_unit_is_sized_for_its_own_growth(monkeypatch):
     budget = 3 * 6e6 * 2.5 + 3 * N * 8         # about two and a half pairs at their end size
     search = _search(root, budget)
     search.run(_inputs(rng, ("A",), nblocks=1))
-    assert [len(b) for b in search._blocks[id(root)]][:2] == [1, 2]
     held = [total for total, _ in search._block_held[id(root)]]
-    assert len(held) > 3 and all(total <= budget for total in held[2:]), (held, budget)
+    assert len(held) > 2 and all(total <= budget for total in held[1:]), (held, budget)
 
 
 def test_a_taps_loader_is_called_once_a_build_and_gives_the_array_form():
@@ -1026,7 +1024,8 @@ def _held_at_block_ends(search, root, inputs):
 
 def test_what_a_block_holds_at_its_end_is_measured_there_and_within_its_bound():
     """A leaf below the root first, then long middles with small leaves: the middles'
-    correlation bank grows at its first correlations, inside the first middle block. Each
+    correlation bank grows within the first middle block (its transforms' call-sized
+    buffers). Each
     block's recorded bytes equal an independent measurement at its end (the bank as it is
     then, not as it was when the block started), and stay within the recorded bound."""
     rng = np.random.default_rng(51)
@@ -1424,3 +1423,40 @@ def test_tls_survivor_scratch_does_not_grow_plan_held_bytes_and_matches_flat():
         del hmf
 
     _core.trim_caches()
+
+
+@pytest.mark.parametrize("q15", [False, True], ids=["float-gates", "q15-screen"])
+@pytest.mark.parametrize("chain", [(128,), (64, 256), (64, 128, 256)], ids=["1", "2", "3"])
+def test_a_configured_plan_holds_what_its_runs_read(chain, q15):
+    """A hierarchical plan, configured, holds what its runs read (_core.HMF.reserve): a run
+    with every pair firing (every gate path and the direct refine) adds to its compiled plan
+    only its call's peak table (rows times bins) and the few kilobytes of buffers sized by
+    the call (the transforms' bin accumulators, the gate kernels' peak buffers) -- not the
+    gate tiers' copies, 100 to 230 kB here with the Q15 screen when made on first use."""
+    import ctypes
+    from matchedfilter import HierarchicalFilter
+    from matchedfilter.time_domain import _tap_spectra
+
+    class Peak(ctypes.Structure):               # ap_peak
+        _fields_ = [("index", ctypes.c_long), ("re", ctypes.c_float),
+                    ("im", ctypes.c_float), ("magnitude", ctypes.c_float)]
+    rng = np.random.default_rng(60)
+    n, nt, nd, bs = 1024, 32, 4, 256
+    taps = rng.standard_normal((nt, 96)).astype(np.float32)
+    counts = np.full(nt, 96, dtype=np.int64)
+    spectra = np.zeros((nt, n), dtype=np.complex64)
+    _tap_spectra(taps, counts, n, 1.0, False, spectra)
+    data = np.fft.fft(rng.standard_normal((nd, n))).astype(np.complex64)
+    hmf = HierarchicalFilter(n, ndata=nd, ntemplates=nt, snr=4.5, fd=1e-4, chain=chain,
+                             device="cpu")
+    hmf.set_reference(rng.uniform(0.5, 1.5, size=n).astype(np.float32))
+    hmf.set_templates(spectra)
+    hmf.set_taps(taps, counts)
+    hmf.set_data(data)
+    hmf.use_arm("q15=%d" % q15)
+    window = (96, n - 96)
+    plan = hmf._execution_plan()
+    held = plan.nbytes
+    hmf.run(binsize=bs, threshold=0.0, window=window, raw=True)
+    table = nd * nt * hmf.nbins(bs, window) * ctypes.sizeof(Peak)
+    assert 0 <= plan.nbytes - held - table <= 8 << 10, (plan.nbytes - held, table)

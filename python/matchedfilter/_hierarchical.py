@@ -560,6 +560,8 @@ class HierarchicalFilter(MatchedFilter):
                 self._q15 = bool(on) and bool(self._mf.set_q15(True))
                 if not on:
                     self._mf.set_q15(False)
+                elif self._q15 and self.__dict__.get("_applied_plan") is self._mf:
+                    self._mf.reserve()          # what the screen reads, as _execution_plan
         else:
             self._q15 = bool(on)
 
@@ -1052,8 +1054,11 @@ class HierarchicalFilter(MatchedFilter):
                         plan.set_direct_prices(*prices)
                 plan.set_direct(r.direct_hw is not None, r.direct_hw or 1)
             self._applied_plan, self._applied_res, self._applied_real = plan, r, want_real
-            # configured: what this configuration does not read can go
+            # configured: what this configuration does not read can go, and what its runs
+            # read is allocated now (_core.HMF.reserve), so the plan's bytes are what it
+            # holds while running (a search under a memory budget measures them at build)
             self._release_unused(plan)
+            plan.reserve()
         return plan
 
     def _resolve(self):

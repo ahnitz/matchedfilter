@@ -39,6 +39,16 @@ void ap_mf_drop_templates(ap_mf_plan *p);
 int  ap_mf_hold_templates(ap_mf_plan *p);
 int  ap_mf_get_template(const ap_mf_plan *p, int t, float *spec);
 
+/* The buffers a matched-filter plan's runs of these kinds allocate on first use, allocated
+   now (ap_mf_reserve; matchfilt.c): the Q15 screen's quantised copies of both sides
+   (ap_mf_q15_screen), the Q15 pair screen's (ap_mf_q15_pairs, ap_mf_q15_pairs_lag), and the
+   template-major copy of the templates that the pair kernels read (ap_mf_run_pairs_pooled,
+   ap_mf_run_pairs_packed), and the transforms and buffers that correlating a complex or a
+   real series reads (ap_mf_correlate_series_continuous, ..._real). */
+enum { AP_MF_RESERVE_Q15 = 1u, AP_MF_RESERVE_Q15_PAIRS = 2u, AP_MF_RESERVE_PAIRS = 4u,
+       AP_MF_RESERVE_SERIES = 8u, AP_MF_RESERVE_SERIES_REAL = 16u };
+int  ap_mf_reserve(ap_mf_plan *p, unsigned kinds);
+
 /* The SIMD targets this build holds that this CPU can run, widest first (only MF_ISA's
    when it is set), and a way to narrow the choice to one of them for a comparison.
    NULL restores the baseline: MF_ISA's target, else the hardware's choice.  A target

@@ -559,6 +559,18 @@ static PyObject *MF_keep_series(MFObject *self,PyObject *arg){
   Py_RETURN_NONE;
 }
 /* release_series([series]): forget kept series and free their spectra (one series, or all). */
+/* reserve_series(real): allocate now what correlating a real (True) or complex (False)
+   series allocates on first use (ap_mf_reserve). */
+static PyObject *MF_reserve_series(MFObject *self,PyObject *args){
+  int real;
+  if(!PyArg_ParseTuple(args,"p",&real)) return NULL;
+  int r;
+  Py_BEGIN_ALLOW_THREADS
+  r=ap_mf_reserve(self->p,real ? AP_MF_RESERVE_SERIES_REAL : AP_MF_RESERVE_SERIES);
+  Py_END_ALLOW_THREADS
+  if(r) return PyErr_NoMemory();
+  Py_RETURN_NONE;
+}
 static PyObject *MF_release_series(MFObject *self,PyObject *args){
   PyObject *ser=Py_None;
   if(!PyArg_ParseTuple(args,"|O",&ser)) return NULL;
@@ -648,6 +660,7 @@ static PyObject *MF_keep_series_g(MFObject *self,PyObject *arg){
   return MF_keep_series(self,arg);
 }
 GUARDED(MFObject,MF_release_series)
+GUARDED(MFObject,MF_reserve_series)
 GUARDED(MFObject,MF_kept_bytes)
 GUARDED(MFObject,MF_set_template)
 GUARDED(MFObject,MF_set_data_batch)
@@ -678,6 +691,7 @@ static PyMethodDef MF_methods[]={
   {"q15_screen",(PyCFunction)MF_q15_screen_g,METH_VARARGS,"q15_screen(d0,nd,t0,nt,thr,start,end,pass,stat) -> passed"},
   {"q15_lanes",(PyCFunction)MF_q15_lanes_g,METH_NOARGS,"q15_lanes() -> pairs per Q15 screen call, 0 if none"},
   {"keep_series",(PyCFunction)MF_keep_series_g,METH_O,"keep_series(series): keep its block spectra for later correlations"},
+  {"reserve_series",(PyCFunction)MF_reserve_series_g,METH_VARARGS,"reserve_series(real): allocate now the transforms and buffers correlating a real (True) or complex series allocates on first use, so nbytes is what the plan holds while correlating"},
   {"release_series",(PyCFunction)MF_release_series_g,METH_VARARGS,"release_series([series]): free kept spectra for one series or all"},
   {"kept_bytes",(PyCFunction)MF_kept_bytes_g,METH_NOARGS,"kept_bytes() -> bytes of kept spectra"},
   {NULL}
@@ -1157,6 +1171,17 @@ static PyObject *HMF_release_unused(HMFObject *self,PyObject *unused){
   Py_END_ALLOW_THREADS
   Py_RETURN_NONE;
 }
+/* reserve(): allocate now what a run over all the templates allocates on first use, as the
+   plan is configured (ap_hmf_reserve). */
+static PyObject *HMF_reserve(HMFObject *self,PyObject *unused){
+  (void)unused;
+  int r;
+  Py_BEGIN_ALLOW_THREADS
+  r=ap_hmf_reserve(self->p);
+  Py_END_ALLOW_THREADS
+  if(r) return PyErr_NoMemory();
+  Py_RETURN_NONE;
+}
 static PyObject *HMF_released(HMFObject *self,PyObject *unused){
   (void)unused;
   const unsigned bits=ap_hmf_released(self->p);
@@ -1237,6 +1262,7 @@ GUARDED(HMFObject,HMF_clear_tier0_clusters)
 GUARDED(HMFObject,HMF_tier0_cluster_count)
 GUARDED(HMFObject,HMF_release_unused)
 GUARDED(HMFObject,HMF_released)
+GUARDED(HMFObject,HMF_reserve)
 GUARDED(HMFObject,HMF_set_tier1_clusters)
 GUARDED(HMFObject,HMF_clear_tier1_clusters)
 GUARDED(HMFObject,HMF_tier1_cluster_count)
@@ -1273,6 +1299,7 @@ static PyMethodDef HMF_methods[]={
   {"clear_tier0_clusters",(PyCFunction)HMF_clear_tier0_clusters_g,METH_NOARGS,"clear_tier0_clusters() -> disable Tier-0 screener gating"},
   {"tier0_cluster_count",(PyCFunction)HMF_tier0_cluster_count_g,METH_NOARGS,"tier0_cluster_count() -> active Tier-0 screener count, or 0 if unclustered"},
   {"release_unused",(PyCFunction)HMF_release_unused_g,METH_NOARGS,"release_unused(): free the per-template copies of the gate tiers that shared screeners run (made again from the held templates when a call reads them)"},
+  {"reserve",(PyCFunction)HMF_reserve_g,METH_NOARGS,"reserve(): allocate now the buffers a run over all the templates allocates on first use, as the plan is configured, so nbytes is what it holds while running"},
   {"released",(PyCFunction)HMF_released_g,METH_NOARGS,"released() -> tuple of the tiers ('tier0', 'tier1') whose per-template copies are freed now"},
   {"set_tier1_clusters",(PyCFunction)HMF_set_tier1_clusters_g,METH_VARARGS,"set_tier1_clusters(specs, offsets, members, lag_pad=0) -> True if Tier-1 sub-screener gating is active (requires Tier-0 clusters; each Tier-1 cluster must lie inside one Tier-0 cluster)"},
   {"clear_tier1_clusters",(PyCFunction)HMF_clear_tier1_clusters_g,METH_NOARGS,"clear_tier1_clusters() -> disable Tier-1 screener gating"},

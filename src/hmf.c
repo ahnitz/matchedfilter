@@ -1295,6 +1295,52 @@ int ap_hmf_release_unused(ap_hmf_plan *p){
   return 0;
 }
 
+static int hmf_q15_prepare_data(ap_hmf_plan *p,hmf_tier *tr,int ql);
+
+/* What a tier's runs read and allocate, as hmf_run_body and its tier paths choose them; the
+   paths that depend on the data (a Q15 tier's float fallback when few pairs reach it) are all
+   allocated. */
+int ap_hmf_reserve(ap_hmf_plan *p){
+  if(!p) return -1;
+  for(int i=0;i<p->ntiers;i++){
+    hmf_tier *tr=&p->tier[i];
+    const int last=(i==p->ntiers-1);
+    // the shared screeners' tiers (hmf_run_tier0_clustered, hmf_run_tier1_clustered)
+    if(i==0 && p->tier0_clustered && p->tier0_mf && p->q15
+       && ap_mf_reserve(p->tier0_mf,AP_MF_RESERVE_Q15))
+      return -1;
+    if(i==1 && p->tier1_clustered && p->tier1_mf && !(last && p->direct && p->taps)){
+      if(tr->q15 && p->tier1_qtm){
+        const int ql=ap_mf_q15_lanes(p->tier1_mf);
+        if(ql>0 && hmf_q15_prepare_data(p,tr,ql)) return -1;
+      }
+      if(!p->tier1_g16 && ap_mf_reserve(p->tier1_mf,AP_MF_RESERVE_PAIRS)) return -1;
+    }
+    if(!hmf_tier_reads_own(p,i)) continue;
+    // a tier the run reads: resolved as the run resolves it (hmf_resolve_tier_exec)
+    hmf_tier *x=NULL;
+    if(hmf_resolve_tier_exec(p,i,&x,NULL)) return -1;
+    if(i==0){
+      const int screened=p->tier0_clustered;    /* the 1-tier direct refine's lag election */
+      if(!screened && p->q15 && ap_mf_reserve(x->mf,AP_MF_RESERVE_Q15)) return -1;
+      if(screened && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
+    } else {
+      const int ql=tr->q15 ? ap_mf_q15_lanes(x->mf) : 0;
+      if(ql>0){
+        if(x->qtm){ if(hmf_q15_prepare_data(p,x,ql)) return -1; }
+        else if(ap_mf_reserve(x->mf,AP_MF_RESERVE_Q15_PAIRS)) return -1;
+      }
+      if(!x->g16 && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
+    }
+    // the direct refine's coarse sub-window peaks (ap_mf_run_pairs_packed)
+    if(last && p->direct && p->taps && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
+  }
+  // the refine on the full-resolution plan (ap_mf_run_pairs_pooled; the DIF refine runs
+  // template by template and reads no other copy)
+  if(!p->is_dif && ap_mf_reserve(p->full,AP_MF_RESERVE_PAIRS)) return -1;
+  return 0;
+}
+
 unsigned ap_hmf_released(const ap_hmf_plan *p){
   if(!p) return 0;
   unsigned bits=0;

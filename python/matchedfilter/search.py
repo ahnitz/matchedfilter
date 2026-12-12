@@ -540,7 +540,11 @@ class _InnerBatch:
             self.row_of[int(ci)] = divmod(r, 2) if self.packed else (r, None)
         self.bank = TimeDomainFilterBank(taps, rows_counts, engine="corr", device=device)
         for g in self.bank._groups:
-            g.get_correlation_plan()
+            plan = g.get_correlation_plan()
+            # what correlating the rows' series allocates on first use, allocated now
+            # (_core.MF.reserve_series): the bank's bytes are what it holds while running
+            if getattr(plan, "_gpu", None) is None:
+                plan._continuous_plan().reserve_series(self.real_input)
         # An output depends on input within its filter's tap reach (centre tap to either end).
         self.tap_reach = int(rows_counts.max()) // 2
         self._chan = {}                          # channel -> slots, series and regions
@@ -802,30 +806,42 @@ class HierarchicalSearch:
         middles, the root batch's row slots for its middles, and the root batch's own
         correlation bank (every middle's spectra and its correlation plans: about 0.75 MB a
         packed pair at 65536-sample blocks, 38 MB for a top of 100 middles of up to 3337
-        taps), held by every block. Units are of two kinds, whose bytes grow differently: a
-        leaf directly below the root, and a row of middles. The first unit of each kind is a
-        block alone, to measure the kind's g, the most its units' bytes grow from their builds
-        to a block's end (measured at 1.16 for a direct leaf against 1.57 for a row of
-        middles on one shape). After each build the block's bytes are measured; the next unit,
-        predicted at the mean bytes a template of the units of its kind built so far, joins
-        only if the block's units' bytes and its prediction, each times its kind's g, fit with
-        the root batch's correlation bank (as it is when the block starts) and the rows. So
-        what a block holds at its end exceeds the budget only by: what its last unit's build
-        exceeded its prediction (times its kind's g); each kind's growth beyond its g; the
-        root batch's correlation bank's growth within the block (its first
-        correlations make its plans' buffers, once, in the first block that correlates
-        middles); and the row slots' allocation beyond their rows (alignment, a few bytes) --
-        never because of its earlier units, which were measured before the last was
-        admitted. A block of one unit holds that unit whatever the budget (a budget below the
-        smallest unit runs one unit at a time rather than failing). The search keeps each
-        block's bytes at its end and this bound (_block_held).
+        taps), held by every block. A unit's leaf banks hold from their build what their runs
+        read: each compiled plan allocates, when configured, the buffers its runs would make
+        on first use (_core.HMF.reserve). What still grows while a block runs is sized by its
+        calls -- peak tables, step tables and window layouts kept for the chunks' windows,
+        the follow-up spectra -- and is learned per kind of unit as g, the most a block's
+        units of the kind grew from their builds to its end over the run's blocks so far (1
+        before any). Units are of two kinds, whose bytes differ: a leaf directly below the
+        root, and a row of middles. After each build the block's bytes are measured; the next
+        unit, predicted at the mean bytes a template of the units of its kind built so far,
+        joins only if the block's units' bytes and its prediction, each times its kind's g,
+        fit with the root batch's correlation bank (as it is when the block starts) and the
+        rows. A unit of a kind not built yet in the run is built and measured, and given back
+        to start the next block if it does not fit. So what a block holds at its end exceeds
+        the budget only by: what its last unit's build exceeded its prediction (times its
+        kind's g); each kind's growth beyond its g (in a run's first block, its call-sized
+        caches: about 3% of what its units hold on the PyCBC BNS job, 10% on a subsolar
+        one); the root batch's correlation bank's growth within the block (its plans
+        allocate, when the batch is made, what correlating its rows reads,
+        _core.MF.reserve_series, so this is its transforms' buffers sized by the calls, a few
+        kilobytes); and the row slots' allocation beyond their rows (alignment, a few
+        bytes) -- never because of its earlier units, which were measured before the last
+        was admitted. A block of one unit holds
+        that unit whatever the budget (a budget below the smallest unit runs one unit at a
+        time rather than failing). The search keeps each block's bytes at its end and this
+        bound (_block_held).
         Identical units make identical blocks: a decision changes only where a prediction lies
         within the units' measured spread of the budget. The budget bounds what a block holds
         at its end, not a process's peak: building a unit allocates temporaries (its layouts
         and calibration) that it does not keep, 15% to 45% of what it then holds on the
-        shapes measured, and a process's peak exceeds the budget by those, plus what the
-        budget does not cover. Cross-block caches (each chunk's root output and the block
-        spectra ``TimeDomainFilterBank.keep_series`` retains of it) are held only while they
+        shapes measured; and while a joint leaf trial is open (in a process's first runs,
+        before the cost file holds a lock), the candidate layouts its first round builds for
+        every bank of the block, until it settles (about 0.25 GiB above the settled peak on
+        the PyCBC subsolar job at a 1 GiB budget, in its first block only). A process's peak
+        exceeds the budget by those, plus what the budget does not cover. Cross-block caches
+        (each chunk's root output and the block spectra ``TimeDomainFilterBank.keep_series``
+        retains of it) are held only while they
         fit within the remaining headroom of ``memory_budget`` below the active block's need;
         otherwise chunks are streamed through a single per-channel root output buffer and
         recomputed as needed. Nor does the budget cover the search's read-only copies of the
@@ -1407,10 +1423,11 @@ class HierarchicalSearch:
                     _drop_root_chunk(ev_k)
 
         # Per unit kind -- a leaf directly below the root (False), a row of middles (True),
-        # whose bytes grow differently -- what its units measured so far held when built
-        # (bytes, templates): the mean a template, by which a unit of the kind not built yet
-        # is predicted; and g, the most a block's units of the kind grew from their builds to
-        # its end, over the blocks finished so far.
+        # whose bytes differ -- what its units measured so far held when built (bytes,
+        # templates): the mean a template, by which a unit of the kind not built yet is
+        # predicted; and g, the most a block's units of the kind grew from their builds to its
+        # end, over the blocks finished so far (1 before any: a unit's plans hold at build what
+        # their runs read, _core.HMF.reserve; what grows is the call-sized caches).
         unit_kind = [isinstance(unit[0], Inner) for unit in units]
         built_bytes, built_templates, g = {}, {}, {}
         # per block: (bytes at its end with the fixed overhead and the root batch's rows, the
@@ -1431,11 +1448,13 @@ class HierarchicalSearch:
                 # The block: its units built one at a time. After each build the block's bytes
                 # are measured; the next unit, predicted at its kind's mean bytes a template so
                 # far, joins only if the block's bytes and its own, each times its kind's g, fit
-                # with the fixed overhead and the rows. The first unit of each kind is a block
-                # alone, to measure its g.
+                # with the fixed overhead and the rows. A unit of a kind not built yet in this
+                # run is built and measured, and given back to start the next block if the
+                # block with it does not fit.
                 # The root batch's correlation bank (every middle's spectra), held by every
-                # block, as it is now (its first correlations add to it), less the root
-                # outputs' spectra kept within the budget's remaining headroom.
+                # block, as it is now (its first calls add their transforms' call-sized
+                # buffers), less the root outputs' spectra kept within the budget's remaining
+                # headroom.
                 fixed = 0
                 if root_batch is not None:
                     fixed = _held_bytes([root_batch.bank]) - root_batch.bank.kept_series_bytes
@@ -1446,13 +1465,13 @@ class HierarchicalSearch:
                 stop = start
                 while stop < len(units):
                     kind = unit_kind[stop]
-                    if stop > start:
-                        if unit_kind[start] not in g or kind not in g:
-                            break
-                        guess = unit_templates[stop] * built_bytes[kind] / max(built_templates[kind], 1)
-                        rows = sum(unit_rows[start:stop + 1])
-                        grown = sum(b * g[k] for k, b in block_build.items())
-                        est_need = grown + guess * g[kind] + fixed + rows
+                    rows = sum(unit_rows[start:stop + 1])
+                    grown = sum(b * g.get(k, 1.0) for k, b in block_build.items())
+                    known = built_templates.get(kind, 0) > 0
+                    if known:
+                        guess = unit_templates[stop] * built_bytes[kind] / built_templates[kind]
+                        est_need = grown + guess * g.get(kind, 1.0) + fixed + rows
+                    if stop > start and known:
                         if est_need > self.memory_budget:
                             break
                         root_mem = _root_mem()
@@ -1460,10 +1479,10 @@ class HierarchicalSearch:
                             break
                         _evict_cached(self.memory_budget - est_need)
                         predicted = guess
-                    elif kind in g and built_templates.get(kind, 0):
-                        est0 = (unit_templates[start] * built_bytes[kind] / built_templates[kind]
-                                * g[kind] + fixed + unit_rows[start])
-                        _evict_cached(self.memory_budget - est0)
+                    elif known:
+                        _evict_cached(self.memory_budget - est_need)
+                    elif stop > start and grown + fixed + rows > self.memory_budget:
+                        break                   # full without it: not built only to go
                     # the unit's inner batches and leaf banks (every profile), and their pads
                     self._batches(root, length,
                                   below=[c for c in units[stop] if isinstance(c, Inner)])
@@ -1473,11 +1492,24 @@ class HierarchicalSearch:
                     total = _held_bytes([o for u in range(start, stop + 1)
                                          for o in self._unit_owners(units[u], unit_leaves[u])])
                     self.timings["setup"] += time.perf_counter() - t0
-                    last_unit = total - measured
-                    measured = total
-                    built_bytes[kind] = built_bytes.get(kind, 0) + last_unit
+                    unit_bytes = total - measured
+                    built_bytes[kind] = built_bytes.get(kind, 0) + unit_bytes
                     built_templates[kind] = built_templates.get(kind, 0) + unit_templates[stop]
-                    block_build[kind] = block_build.get(kind, 0) + last_unit
+                    if (stop > start and not known
+                            and grown + unit_bytes * g.get(kind, 1.0) + fixed + rows
+                            > self.memory_budget):
+                        # the first unit of its kind, measured: it does not fit, so it goes
+                        # and starts the next block (built again there)
+                        self._release_units([units[stop]], [unit_leaves[stop]])
+                        for lf in unit_leaves[stop]:
+                            del pads[id(lf)]
+                        break
+                    if not known:
+                        predicted = None        # admitted as measured, not as predicted
+                        _evict_cached(self.memory_budget - grown - unit_bytes * g.get(kind, 1.0)
+                                      - fixed - rows)
+                    measured, last_unit = total, unit_bytes
+                    block_build[kind] = block_build.get(kind, 0) + unit_bytes
                     stop += 1
                     _core.map_keep(max(0, int(self.memory_budget) - measured - fixed - _root_mem()))
                 # the leaves of later blocks, whose calls a trial of this block stakes
@@ -1604,12 +1636,11 @@ class HierarchicalSearch:
                 # The bound (memory_budget): the budget, or a block of one unit above it as
                 # admitted (the floor); plus what the last unit's build exceeded its prediction
                 # by (times its kind's g), each kind's growth beyond its g, the correlation
-                # bank's growth within the block (its first correlations make its plans'
-                # buffers: once, in the first block that correlates middles), and the slots'
-                # allocation beyond their rows (alignment).
+                # bank's growth within the block (its transforms' call-sized buffers), and the
+                # slots' allocation beyond their rows (alignment).
                 excess = 0.0
                 if predicted is not None:
-                    excess += max(0.0, last_unit - predicted) * g[unit_kind[stop - 1]]
+                    excess += max(0.0, last_unit - predicted) * g.get(unit_kind[stop - 1], 1.0)
                 excess += sum(max(0.0, end[k] - b * g.get(k, 1.0)) for k, b in block_build.items())
                 excess += max(0.0, fixed_end - fixed)
                 excess += max(0, slots - sum(unit_rows[start:stop]))
@@ -1620,16 +1651,7 @@ class HierarchicalSearch:
                 for k, b in block_build.items():
                     g[k] = max(g.get(k, 1.0), end[k] / b if b else 1.0)
                 self.timings["setup"] += time.perf_counter() - t0
-                for key in [key for key in self._leaf_banks
-                            if (key[0] if isinstance(key, tuple) else key) in pads]:
-                    del self._leaf_banks[key]
-                for key in [key for key in self._ready_banks if key[0] in pads]:
-                    del self._ready_banks[key]
-                for child in block:
-                    if isinstance(child, Inner):
-                        for node in self._inner_below(child):
-                            del self._inner[id(node)]
-                self._chunk_plans.clear()
+                self._release_units(units[start:stop], unit_leaves[start:stop])
                 _core.trim_heap()
                 start = stop
         finally:
@@ -1674,6 +1696,23 @@ class HierarchicalSearch:
                 and not self._real_output(self._parent[id(leaf)])):
             return True
         return bool(self.leaf_options.get("analytic", False))
+
+    def _release_units(self, units, unit_leaves):
+        """Release what units of a root's children hold under a memory budget: their leaves'
+        banks (every profile's), the batches below their middles, and the chunk plans that
+        name any of them."""
+        ids = {id(lf) for leaves in unit_leaves for lf in leaves}
+        for key in [key for key in self._leaf_banks
+                    if (key[0] if isinstance(key, tuple) else key) in ids]:
+            del self._leaf_banks[key]
+        for key in [key for key in self._ready_banks if key[0] in ids]:
+            del self._ready_banks[key]
+        for unit in units:
+            for child in unit:
+                if isinstance(child, Inner):
+                    for node in self._inner_below(child):
+                        del self._inner[id(node)]
+        self._chunk_plans.clear()
 
     def _unit_owners(self, unit, leaves):
         """What a unit of a root's children holds memory through: its leaves' banks (every

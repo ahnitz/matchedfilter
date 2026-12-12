@@ -910,6 +910,26 @@ int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
   return 0;
 }
 
+/* What correlating a real series reads besides the complex path's: the half-length
+   transform, its twiddles and the forward scratch pair. 0, or -1. */
+static int mf_real_setup(ap_mf_plan *p){
+  if(!p->half_fft){
+    const size_t h=p->n/2;
+    if(!ap_supported(h)) return -1;
+    p->half_fft=ap_create_like(p->fft,h);
+    p->rtw=malloc(2*(h+1)*sizeof(float));
+    if(!p->half_fft||!p->rtw){
+      if(p->half_fft) ap_destroy(p->half_fft);
+      ap_free(p->rtw); p->half_fft=NULL; p->rtw=NULL; return -1;
+    }
+    for(size_t k=0;k<=h;k++){
+      const double a=2.0*3.14159265358979323846*(double)k/(double)p->n;
+      p->rtw[2*k]=(float)cos(a); p->rtw[2*k+1]=(float)sin(a);
+    }
+  }
+  return alloc_pair(&p->sfwd,&p->sspec,2*p->n*sizeof(float));
+}
+
 static ap_plan *ensure_fwd_batch(ap_mf_plan *p,int real){
   const size_t m=real?p->n/2:p->n;
   const size_t lim=ap_plan_lanes(p->fft)>=16 ? 2048u : 512u;
@@ -1855,21 +1875,7 @@ int ap_mf_correlate_series_continuous_real(ap_mf_plan *p,const float *series,
                                            int nblocks,size_t lo,size_t hi,
                                            int t0,int nt,float *out,const size_t *bounds){
   if(!p||p->n<4) return -1;
-  if(!p->half_fft){
-    const size_t h=p->n/2;
-    if(!ap_supported(h)) return -1;
-    p->half_fft=ap_create_like(p->fft,h);
-    p->rtw=malloc(2*(h+1)*sizeof(float));
-    if(!p->half_fft||!p->rtw){
-      if(p->half_fft) ap_destroy(p->half_fft);
-      ap_free(p->rtw); p->half_fft=NULL; p->rtw=NULL; return -1;
-    }
-    for(size_t k=0;k<=h;k++){
-      const double a=2.0*3.14159265358979323846*(double)k/(double)p->n;
-      p->rtw[2*k]=(float)cos(a); p->rtw[2*k+1]=(float)sin(a);
-    }
-  }
-  if(alloc_pair(&p->sfwd,&p->sspec,2*p->n*sizeof(float))) return -1;
+  if(mf_real_setup(p)) return -1;
   p->real_series=1;
   const int r=ap_mf_correlate_series_continuous(p,series,nseries,starts,nblocks,lo,hi,t0,nt,out,
                                                 bounds);
@@ -2444,6 +2450,38 @@ static int q15_prepare_gather(ap_mf_plan *p){
     ap_free(p->qdm);ap_free(p->qdmok);ap_free(p->qtm);ap_free(p->qtmok);
     p->qdm=p->qtm=NULL;p->qdmok=p->qtmok=NULL;
     return -1;
+  }
+  return 0;
+}
+
+/* Allocate now what this plan's runs of the given kinds (AP_MF_RESERVE_*) allocate on first
+   use, by the functions those runs call: their copies are filled as the runs fill them (a
+   template or data row on first use after it is set), so the results are unchanged and a run
+   then allocates only buffers sized by its call (its peak table, the block pointers of a
+   series call, the transforms' bin and tile buffers). A kind the plan cannot run (no Q15
+   lanes at its size, no pair-batched layout, no half-length transform) allocates nothing,
+   as its run would not; so does one whose templates are dropped (ap_mf_drop_templates),
+   whose runs fail.
+   0, or -1 when an allocation fails. */
+int ap_mf_reserve(ap_mf_plan *p,unsigned kinds){
+  if(!p) return -1;
+  if((kinds & AP_MF_RESERVE_PAIRS) && p->tre){
+    mf_ensure_tm(p);
+    if(p->pb && !p->tmre) return -1;
+  }
+  if(kinds & (AP_MF_RESERVE_SERIES|AP_MF_RESERVE_SERIES_REAL)){
+    const int real=(kinds & AP_MF_RESERVE_SERIES_REAL)!=0;
+    if(real && p->n>=4 && ap_supported(p->n/2) && mf_real_setup(p)) return -1;
+    if(p->pb && !p->corrbuf){
+      p->corrbuf=ap_alloc64(2*(size_t)p->pb*p->n*sizeof(float));
+      if(!p->corrbuf) return -1;
+    }
+    ensure_fwd_batch(p,real);           /* NULL where the size has none, as on a run */
+  }
+  if((kinds & (AP_MF_RESERVE_Q15|AP_MF_RESERVE_Q15_PAIRS)) && ap_mf_q15_lanes(p)>0){
+    if((kinds & AP_MF_RESERVE_Q15) && p->tre && q15_prepare(p)) return -1;
+    if((kinds & AP_MF_RESERVE_Q15_PAIRS) && (p->tre||p->tmre) && q15_prepare_gather(p))
+      return -1;
   }
   return 0;
 }
