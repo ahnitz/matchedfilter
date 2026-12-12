@@ -2,6 +2,17 @@
 
 Alpha releases may change the API. Pin a version for reproducible work.
 
+## Unreleased
+
+### Changed
+
+- Under `memory_budget`, `HierarchicalSearch` keeps the gate model's draw caches from run
+  to run, as it does without a budget, instead of releasing them after every run. The
+  caches are process-wide and bounded by their own caps (0.1 to 0.15 GB in production);
+  drawing them again for every root made the PyCBC BNS job (64 roots, 1 GiB budget) spend
+  38 s instead of 19 s in setup: search time 250 to 230 s against 206 s without a budget,
+  peak memory 2.93 to 3.05 GiB.
+
 ## 0.1.0a11
 
 ### Added

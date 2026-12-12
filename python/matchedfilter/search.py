@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import _banktrial, _batches, _core, _gatedraws, _gpuroot, _held, _hierarchical, _steps
+from . import _banktrial, _batches, _core, _gpuroot, _held, _hierarchical, _steps
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -830,7 +830,10 @@ class HierarchicalSearch:
         otherwise chunks are streamed through a single per-channel root output buffer and
         recomputed as needed. Nor does the budget cover the search's read-only copies of the
         roots' profiles (one per root and profile: a fine-grid reference, about 4 MB each in
-        production) or the caller's own data. Between blocks the compiled plans' freed large
+        production), the gate model's draw caches (process-wide and bounded by their own
+        caps whatever the budget, 0.1 to 0.15 GB in production; kept from run to run as
+        without a budget, since drawing them again for every root's run cost the PyCBC BNS
+        job 20% of its search time) or the caller's own data. Between blocks the compiled plans' freed large
         blocks (each a mapping of its own) are kept for the next block's banks and row slots,
         up to the remaining headroom within ``memory_budget`` (``_core.map_keep``;
         ``_core.map_stats()`` counts them); what the next block's first chunk has not taken
@@ -1248,8 +1251,6 @@ class HierarchicalSearch:
         finally:
             self._running = False
             self._root_psd_buf = None
-            if self.memory_budget is not None:
-                _gatedraws.release_draws()
             try:
                 self._give_root_outputs()
             finally:
@@ -1553,10 +1554,7 @@ class HierarchicalSearch:
                             _drop_root_chunk(k, kept_only=True)
                         if not trimmed:
                             # Return unused kept mappings and idle scratch/heap buffers
-                            # (plus transient calibration draws on the last block) before
-                            # running leaf peak callbacks.
-                            if last:
-                                _gatedraws.release_draws()
+                            # before running leaf peak callbacks.
                             _core.map_keep(0)
                             _core.trim_caches()
                             trimmed = True
@@ -1657,7 +1655,6 @@ class HierarchicalSearch:
             self._chunk_plans.clear()
             self._block_nodes = set()
             self._trial_run = None
-            _gatedraws.release_draws()
             _core.map_keep(0)
             _core.trim_caches()
             if keep_before:

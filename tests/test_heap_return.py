@@ -295,7 +295,11 @@ def test_small_idle_fragments_beyond_64_are_evicted_before_growing():
 def test_block_input_psds_leaves_no_free_heap():
     """Temporary overwhitening buffers inside BlockInput(..., psds=...) use mapped blocks
     for large spectra, leaving no free glibc heap even after glibc raises its threshold."""
+    from matchedfilter import _gatedraws
     _raise_glibc_threshold()
+    # the gate model's draw caches are process-wide: start them empty, so that what earlier
+    # tests drew is not evicted (freeing heap) within this run
+    _gatedraws.release_draws()
     rng = np.random.default_rng(77)
     n_big = 1 << 19
     nbins = n_big // 2 + 1

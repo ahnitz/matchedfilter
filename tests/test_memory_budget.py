@@ -1340,8 +1340,8 @@ def test_block_input_psds_divides_in_band_without_mutating_spectra(budget):
 def test_tight_budget_streams_chunks_without_accumulating_root_outputs_or_kept_series():
     """With a tight budget over many chunks, cross-block root outputs and kept spectra are not
     accumulated (O(1) transient root buffers), idle mappings are cleared before chunk 0 peaks,
-    transient draw caches are released after the run, and results match unbudgeted runs."""
-    from matchedfilter import _core, _gatedraws, _signal_law
+    and results match unbudgeted runs."""
+    from matchedfilter import _core
 
     rng = np.random.default_rng(58)
     root = _two_levels(rng, ("A", "B"))
@@ -1378,9 +1378,6 @@ def test_tight_budget_streams_chunks_without_accumulating_root_outputs_or_kept_s
     assert kept_bytes and max(kept_bytes) == 0
     assert root_out_counts and max(root_out_counts) == 2
     assert idle_bytes and max(idle_bytes) == 0
-    assert not _signal_law._DRAWS
-    assert not _gatedraws._SIGNAL_CACHE
-    assert not _gatedraws._NOISE_CACHE
 
 
 def test_tls_survivor_scratch_does_not_grow_plan_held_bytes_and_matches_flat():
