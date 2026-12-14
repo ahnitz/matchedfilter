@@ -23,6 +23,9 @@ int ap_gate16_available(void);
 void *ap_gate16_create(size_t m,int nd,int nt);
 void ap_gate16_destroy(void *g);
 size_t ap_gate16_nbytes(const void *g);
+/* allocate the buffers a run allocates on first use (with pairs, those of runs over listed
+   pairs) */
+int ap_gate16_reserve(void *g,int pairs);
 int ap_gate16_set_template(void *g,int t,const float *spec);
 int ap_gate16_set_data(void *g,int d,const float *spec);
 int ap_gate16_run(void *g,int d0,int nd,int t0,int nt,size_t ws,size_t we,ap_peak *out);
@@ -1309,12 +1312,15 @@ int ap_hmf_reserve(ap_hmf_plan *p){
     if(i==0 && p->tier0_clustered && p->tier0_mf && p->q15
        && ap_mf_reserve(p->tier0_mf,AP_MF_RESERVE_Q15))
       return -1;
+    if(i==0 && p->tier0_clustered && p->tier0_g16 && ap_gate16_reserve(p->tier0_g16,0))
+      return -1;
     if(i==1 && p->tier1_clustered && p->tier1_mf && !(last && p->direct && p->taps)){
       if(tr->q15 && p->tier1_qtm){
         const int ql=ap_mf_q15_lanes(p->tier1_mf);
         if(ql>0 && hmf_q15_prepare_data(p,tr,ql)) return -1;
       }
-      if(!p->tier1_g16 && ap_mf_reserve(p->tier1_mf,AP_MF_RESERVE_PAIRS)) return -1;
+      if(p->tier1_g16 ? ap_gate16_reserve(p->tier1_g16,1)
+                      : ap_mf_reserve(p->tier1_mf,AP_MF_RESERVE_PAIRS)) return -1;
     }
     if(!hmf_tier_reads_own(p,i)) continue;
     // a tier the run reads: resolved as the run resolves it (hmf_resolve_tier_exec)
@@ -1324,13 +1330,15 @@ int ap_hmf_reserve(ap_hmf_plan *p){
       const int screened=p->tier0_clustered;    /* the 1-tier direct refine's lag election */
       if(!screened && p->q15 && ap_mf_reserve(x->mf,AP_MF_RESERVE_Q15)) return -1;
       if(screened && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
+      if(x->g16 && ap_gate16_reserve(x->g16,0)) return -1;      /* the whole-tier FP16 gate */
     } else {
       const int ql=tr->q15 ? ap_mf_q15_lanes(x->mf) : 0;
       if(ql>0){
         if(x->qtm){ if(hmf_q15_prepare_data(p,x,ql)) return -1; }
         else if(ap_mf_reserve(x->mf,AP_MF_RESERVE_Q15_PAIRS)) return -1;
       }
-      if(!x->g16 && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
+      if(x->g16 ? ap_gate16_reserve(x->g16,1)
+                : ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;
     }
     // the direct refine's coarse sub-window peaks (ap_mf_run_pairs_packed)
     if(last && p->direct && p->taps && ap_mf_reserve(x->mf,AP_MF_RESERVE_PAIRS)) return -1;

@@ -317,6 +317,24 @@ def _roomy_tree(rng, channels, three_levels=False):
                 profile=_profile(channels), node_id="root")
 
 
+def _roomy_budget(root, inputs):
+    """A budget whose first block holds the first half of the root's units, at the bytes a
+    run at the floor measures each at its block's end, with room beside them for every
+    chunk's root outputs and the middles' spectra kept from them (about 2.5 times the
+    outputs), plus one chunk's transient output: five times the outputs, less than any later
+    unit. Built from measurements, not a byte count: what a plan holds depends on the SIMD
+    target's width (its 16-bit screens are padded to its lanes)."""
+    probe = _search(root, FLOOR)
+    probe.run(inputs)
+    bank = probe._inner[id(root)].bank
+    fixed = search_module._held_bytes([bank]) - bank.kept_series_bytes
+    units = [held - fixed for held, _ in probe._block_held[id(root)]]
+    outputs = sum(2 * (len(s) - 1) * np.dtype(np.float32).itemsize
+                  for inp in inputs.values() for s in inp.spectra)
+    assert min(units[len(units) // 2:]) > 5 * outputs
+    return fixed + sum(units[:len(units) // 2]) + 5 * outputs
+
+
 @pytest.mark.parametrize("tree", [False, True], ids=["two-levels", "three-levels"])
 def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree):
     """The root transform runs once per chunk and channel; every row of every inner batch is
@@ -327,7 +345,7 @@ def test_the_root_and_each_middle_run_once_a_chunk_and_channel(monkeypatch, tree
     root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
     calls = []
-    search = _search(root, (24 if tree else 16) << 20)
+    search = _search(root, _roomy_budget(root, inputs))
     root_plan = search._root_plan
     search._root_plan = lambda n: _CountingRoot(root_plan(n), calls)
     rows = {}
@@ -354,7 +372,7 @@ def test_the_root_output_is_transformed_once_a_chunk_and_channel_for_the_middles
     rng = np.random.default_rng(17)
     root = _roomy_tree(rng, ("A", "B"), three_levels=tree)
     inputs = _inputs(rng, ("A", "B"))
-    search = _search(root, (24 if tree else 16) << 20)
+    search = _search(root, _roomy_budget(root, inputs))
     kept = []
 
     def on_peaks(ctx):

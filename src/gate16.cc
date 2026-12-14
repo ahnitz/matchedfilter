@@ -190,12 +190,14 @@ static int set_data(Gate *g, int d, const float *spec) {
    lag. Every FP16 power |a y|^2 (one exact scale, one product, one FMA) is within
    (1 +- u)^2 of the FP16 transform's, so |y16|max <= sqrt(Pmax)/a / (1 - u)
    < sqrt(Pmax)/a (1 + 2u). */
+static int alloc_live(Gate *g) {
+  if (!g->live) g->live = (int *)malloc(g->m * sizeof(int));
+  return g->live ? 0 : -1;
+}
+
 static int live_list(Gate *g, size_t ws, size_t we) {
   if (g->live && g->live_ws == ws && g->live_we == we) return 0;
-  if (!g->live) {
-    g->live = (int *)malloc(g->m * sizeof(int));
-    if (!g->live) return -1;
-  }
+  if (alloc_live(g)) return -1;
   size_t n = 0;
   for (size_t k = ws; k < we; k++) g->live[n++] = eidx(&g->ea, (int)k);
   g->live_n = n; g->live_ws = ws; g->live_we = we;
@@ -371,15 +373,18 @@ static HWY_ATTR HWY_INLINE void transpose8_store(const vf *in, vf *dst) {
 }
 
 /* Lazily transpose [group][k][lane] templates into contiguous [t][k] FP16 rows for SIMD gather. */
+static int alloc_trow(Gate *g) {
+  if (g->trow_re && g->trow_im) return 0;
+  const size_t total = (size_t)g->ntpad * g->m;
+  if (!g->trow_re) g->trow_re = (h16 *)ap_alloc64(total * sizeof(h16));
+  if (!g->trow_im) g->trow_im = (h16 *)ap_alloc64(total * sizeof(h16));
+  return g->trow_re && g->trow_im ? 0 : -1;
+}
+
 static int ensure_trow(Gate *g) {
   if (g->trow_ready) return 0;
   const size_t m = g->m;
-  const size_t total = (size_t)g->ntpad * m;
-  if (!g->trow_re) {
-    g->trow_re = (h16 *)ap_alloc64(total * sizeof(h16));
-    g->trow_im = (h16 *)ap_alloc64(total * sizeof(h16));
-    if (!g->trow_re || !g->trow_im) return -1;
-  }
+  if (alloc_trow(g)) return -1;
   const int ng = g->ntpad / AP_W;
   for (int grp = 0; grp < ng; grp++) {
     const h16 *sr = g->tre + (size_t)grp * m * AP_W;
@@ -589,6 +594,13 @@ static int run_max(Gate *g, int d0, int nd, int t0, int nt, size_t ws, size_t we
   return 0;
 }
 
+/* Allocate what the runs allocate on first use: the window's lag list, and for runs over
+   listed pairs the template-major rows (filled on first use, as templates change). */
+static int reserve(Gate *g, int pairs) {
+  if (alloc_live(g)) return -1;
+  return pairs ? alloc_trow(g) : 0;
+}
+
 }  // namespace ap16
 #endif  /* AP_GATE16 */
 
@@ -616,6 +628,14 @@ void ap_gate16_destroy(void *g) {
   ap16::destroy((ap16::Gate *)g);
 #else
   (void)g;
+#endif
+}
+
+int ap_gate16_reserve(void *g, int pairs) {
+#ifdef AP_GATE16
+  return g ? ap16::reserve((ap16::Gate *)g, pairs) : -1;
+#else
+  (void)g; (void)pairs; return -1;
 #endif
 }
 

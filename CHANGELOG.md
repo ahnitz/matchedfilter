@@ -26,7 +26,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
   speed and peak memory are unchanged. On a subsolar job (4 roots, 1.8M templates) a
   budgeted run is 1.7% slower than before and, while the joint trial of a cold process
   is open, peaks about 0.29 GiB higher (3.45 against 3.17 GiB): the trial builds candidate
-  layouts for every bank of the larger first block.
+  layouts for every bank of the larger first block. The FP16 first gate (ARM with FP16
+  vectors, as on Apple silicon) is configured the same way: its lag list and the
+  template-major rows its runs over listed pairs read are allocated by `_core.HMF.reserve`
+  (filled on first use), not on the first run.
 
 ## 0.1.0a11
 

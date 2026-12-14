@@ -49,14 +49,33 @@ def _heap():
     return info.uordblks + info.hblkhd + _core.map_stats()[1]
 
 
+def _mallinfo_sees_malloc(libc):
+    """Whether mallinfo2 counts a block malloc returns: not under a sanitizer, whose
+    allocator replaces glibc's (the nightly ASan/UBSan job), where it counts only what
+    glibc's own allocator still holds."""
+    process = ctypes.CDLL(None)       # malloc as the library resolves it (a sanitizer's)
+    process.malloc.restype, process.malloc.argtypes = ctypes.c_void_p, [ctypes.c_size_t]
+    process.free.argtypes = [ctypes.c_void_p]
+    size = 1 << 16
+    before = libc.mallinfo2()
+    block = process.malloc(size)
+    after = libc.mallinfo2()
+    process.free(block)
+    grew = (after.uordblks + after.hblkhd) - (before.uordblks + before.hblkhd)
+    return grew >= size
+
+
 _LIBC = None
 if sys.platform.startswith("linux"):
     try:
         _LIBC = ctypes.CDLL(ctypes.util.find_library("c"))
         _LIBC.mallinfo2.restype = _Mallinfo2
+        if not _mallinfo_sees_malloc(_LIBC):
+            _LIBC = None
     except (OSError, AttributeError):
         _LIBC = None
-needs_mallinfo = pytest.mark.skipif(_LIBC is None, reason="needs glibc's mallinfo2")
+needs_mallinfo = pytest.mark.skipif(
+    _LIBC is None, reason="needs glibc's allocator and its mallinfo2 (not a sanitizer's)")
 
 
 def test_a_second_profile_adds_its_plans_to_the_bank():
