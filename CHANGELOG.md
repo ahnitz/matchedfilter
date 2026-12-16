@@ -31,6 +31,16 @@ Alpha releases may change the API. Pin a version for reproducible work.
   template-major rows its runs over listed pairs read are allocated by `_core.HMF.reserve`
   (filled on first use), not on the first run.
 
+### Fixed
+
+- The CPU price of refining a survivor by its whole-block transform, which a plan compares
+  with the direct window's price for every survivor, is timed over rounds of calls, as the
+  direct correlation's price already was, instead of as the fastest of 7 single calls.
+  macOS's monotonic clock steps in whole microseconds, about a third of one such call at
+  n = 2048 on an M2, so the price read 3.0 us against the 3.73 us a call takes, and Apple
+  CPUs refined by transform survivors the direct window refines faster. On x86 the price is
+  5% higher (the average call, not the luckiest) and varies 1% from run to run, not 3%.
+
 ## 0.1.0a11
 
 ### Added

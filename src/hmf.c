@@ -699,32 +699,39 @@ int ap_hmf_set_taps_complex(ap_hmf_plan *p,const float *taps,size_t stride,const
   return set_taps_impl(p,taps,stride,counts,1);
 }
 
-/* A direct correlation to time (price_corr_ticks): ap_td_corr_ex_on on fft (NULL: the
-   process's backend) of these operands. */
+/* A direct correlation to time (price_corr): ap_td_corr_ex_on on fft (NULL: the process's
+   backend) of these operands. */
 typedef struct {
   const ap_plan *fft; const float *x; int x_real; const float *tr, *ti; int L, nl; float *out;
 } price_corr_job;
 
-/* Ticks a timed round spans, at least. A direct correlation of 32 lags x 256 taps takes well
-   under the step of macOS's monotonic clock (ap_ticks: nanoseconds, in steps of about a
-   microsecond on an M2), so timed once it read 0, and a price of 0 is a failed price: the
-   direct refine went unpriced, and so unused, on Apple CPUs (2026-11-01). Rounds of 100,000
-   ticks -- 100 us of that clock, ~30 us of x86 cycles -- put its step under 1% of a round. */
+static void price_corr(void *job,unsigned long k){
+  const price_corr_job *j=(const price_corr_job *)job;
+  (void)k;
+  ap_td_corr_ex_on(j->fft,j->x,j->x_real,j->tr,j->ti,j->L,j->nl,j->out);
+}
+
+/* Ticks a timed round spans, at least. A direct correlation of 32 lags x 256 taps, or a
+   whole-block refine of a small block, takes about a microsecond, the step of macOS's
+   monotonic clock (ap_ticks: nanoseconds, in steps of a microsecond on an M2): timed once, the
+   correlation read 0, and a price of 0 is a failed price -- the direct refine went unpriced,
+   and so unused, on Apple CPUs (2026-11-01) -- and the refine read whole microseconds, a third
+   apart. Rounds of 300,000 ticks -- 300 us of that clock, ~100 us of x86 cycles -- put its
+   step under 1% of a round. */
 #define PRICE_MIN_TICKS 300000ull
 
-/* Ticks per call of job's correlation: the fastest of 7 rounds, each of as many calls as span
-   PRICE_MIN_TICKS. */
-static double price_corr_ticks(const price_corr_job *j){
-  /* Fault output buffer and warm caches before sizing reps so a minor page fault or single
+/* Ticks per call of run(job, k), k counting the calls: the fastest of 7 rounds, each of as
+   many calls as span PRICE_MIN_TICKS. */
+static double price_rounds(void (*run)(void *,unsigned long),void *job){
+  /* Fault output buffers and warm caches before sizing reps so a minor page fault or single
      preemption does not truncate reps at 1 or read an unboosted idle-core clock. */
-  ap_td_corr_ex_on(j->fft,j->x,j->x_real,j->tr,j->ti,j->L,j->nl,j->out);
+  run(job,0);
   unsigned long reps=1;
   for(;;){                                   /* calls per round, doubled until long enough */
     unsigned long long span=~0ull;
     for(int p=0;p<2;p++){
       const unsigned long long a=ap_ticks();
-      for(unsigned long k=0;k<reps;k++)
-        ap_td_corr_ex_on(j->fft,j->x,j->x_real,j->tr,j->ti,j->L,j->nl,j->out);
+      for(unsigned long k=0;k<reps;k++) run(job,k);
       const unsigned long long d=ap_ticks()-a;
       if(d<span) span=d;
     }
@@ -734,8 +741,7 @@ static double price_corr_ticks(const price_corr_job *j){
   double best=1e30;
   for(int r=0;r<7;r++){
     const unsigned long long a=ap_ticks();
-    for(unsigned long k=0;k<reps;k++)
-      ap_td_corr_ex_on(j->fft,j->x,j->x_real,j->tr,j->ti,j->L,j->nl,j->out);
+    for(unsigned long k=0;k<reps;k++) run(job,k);
     const unsigned long long b=ap_ticks();
     const double t=(double)(b-a)/(double)reps;
     if(t<best) best=t;
@@ -743,7 +749,7 @@ static double price_corr_ticks(const price_corr_job *j){
   return best;
 }
 
-/* Ticks per lag x tap of the direct correlation on this core (price_corr_ticks): what the
+/* Ticks per lag x tap of the direct correlation on this core (price_rounds): what the
    cost model charges a direct refine (gatechain.CostModel.with_direct). */
 double ap_hmf_price_direct_mode(int x_real,int tap_cplx){
   const int L=256, nl=32;
@@ -757,15 +763,44 @@ double ap_hmf_price_direct_mode(int x_real,int tap_cplx){
     for(int i=0;i<L;i++) tr[i]=(float)((i*104729)%1000)/1000.f-0.5f;
     if(ti) for(int i=0;i<L;i++) ti[i]=(float)((i*65537)%1000)/1000.f-0.5f;
     const price_corr_job j={NULL,x,x_real?1:0,tr,ti,L,nl,out};
-    best=price_corr_ticks(&j)/((double)nl*L);
+    best=price_rounds(price_corr,(void *)&j)/((double)nl*L);
   }
   ap_free(x); ap_free(tr); ap_free(ti); ap_free(out);
   return best;
 }
 
+/* A whole-block refine to time (price_refine): the surviving pair in slot k mod nslot of
+   spec, as the plan refines one (price_direct). */
+typedef struct {
+  const ap_plan *fft; size_t n; int nslot, real_series, gmajor, n1, n2, w;
+  ap_prod_kernel pkern;
+  float *spec, *dr, *di, *prod; const float *tr_s, *ti_s; ap_peak *pk;
+} price_refine_job;
+
+static void price_refine(void *job,unsigned long k){
+  const price_refine_job *j=(const price_refine_job *)job;
+  const size_t n=j->n, s=(size_t)(k%(unsigned long)j->nslot);
+  float *sp=j->spec+s*2*n, *drs=j->dr+s*n, *dis=j->di+s*n;
+  const float *trs=j->tr_s+s*n, *tis=j->ti_s+s*n;
+  if(j->real_series) ap_real_split_mirror_on(j->fft,sp,n);
+  if(j->gmajor && j->pkern.run){
+    ap_split_store_on(j->fft,sp,drs,dis,n,0,j->n1,j->n2,j->w);
+    j->pkern.run(j->pkern.context,drs,dis,trs,tis,n,1e30f,j->pk,1,0,n,NULL);
+  } else {
+    float *prod=j->prod;
+    for(size_t i=0;i<n;i++){
+      const float xr=sp[2*i], xi=sp[2*i+1], hr=trs[i], hi=tis[i];
+      prod[2*i]=xr*hr-xi*hi; prod[2*i+1]=xr*hi+xi*hr;
+    }
+    int c=0;
+    ap_binmax(j->fft,prod,n,1,n,1e30f,j->pk,&c,AP_BACKWARD,0,n,NULL);
+  }
+}
+
 /* Price the direct correlation (ticks per lag x tap) and the whole-block refine (ticks per
    surviving pair: real-series mirror if active, split-layout data ingest, fused frequency
-   product, inverse transform, and peak scan across L2-resident slots) on this core. */
+   product, inverse transform, and peak scan across L2-resident slots) on this core, each by
+   price_rounds. */
 static void price_direct(ap_hmf_plan *p){
   const size_t n=p->n;
   const int L=256, nl=32, nslot=4;
@@ -799,32 +834,11 @@ static void price_direct(ap_hmf_plan *p){
   for(int s=0;s<nslot;s++)
     ap_split_store_on(p->full_fft,spec+(size_t)s*2*n,
                       tr_s+(size_t)s*n,ti_s+(size_t)s*n,n,1,gmajor?n1:0,n2,w);
-  const price_corr_job job={p->full_fft,x,p->real_series,tr,ti,L,nl,dout};
-  const double best_d=price_corr_ticks(&job);
-  double best_f=1e30;
-  for(int r=0;r<7;r++){
-    const int s=r&(nslot-1);
-    float *sp=spec+(size_t)s*2*n;
-    float *drs=dr+(size_t)s*n, *dis=di+(size_t)s*n;
-    const float *trs=tr_s+(size_t)s*n, *tis=ti_s+(size_t)s*n;
-    const unsigned long long b=ap_ticks();
-    if(p->real_series) ap_real_split_mirror_on(p->full_fft,sp,n);
-    if(gmajor && pkern.run){
-      ap_split_store_on(p->full_fft,sp,drs,dis,n,0,n1,n2,w);
-      pkern.run(pkern.context,drs,dis,trs,tis,n,1e30f,pk,1,0,n,NULL);
-    } else {
-      for(size_t k=0;k<n;k++){
-        const float xr=sp[2*k], xi=sp[2*k+1], hr=trs[k], hi=tis[k];
-        prod[2*k]=xr*hr-xi*hi; prod[2*k+1]=xr*hi+xi*hr;
-      }
-      int c=0;
-      ap_binmax(p->full_fft,prod,n,1,n,1e30f,pk,&c,AP_BACKWARD,0,n,NULL);
-    }
-    const unsigned long long e=ap_ticks();
-    if((double)(e-b)<best_f) best_f=(double)(e-b);
-  }
-  p->dir_lagtap=best_d/((double)nl*L);
-  p->dir_fftpair=best_f;
+  const price_corr_job corr={p->full_fft,x,p->real_series,tr,ti,L,nl,dout};
+  const price_refine_job refine={p->full_fft,n,nslot,p->real_series,gmajor,n1,n2,w,pkern,
+                                 spec,dr,di,prod,tr_s,ti_s,pk};
+  p->dir_lagtap=price_rounds(price_corr,(void *)&corr)/((double)nl*L);
+  p->dir_fftpair=price_rounds(price_refine,(void *)&refine);
   ap_free(x); ap_free(tr); ap_free(ti); ap_free(dout); ap_free(spec);
   ap_free(dr); ap_free(di); ap_free(tr_s); ap_free(ti_s); ap_free(prod);
 }

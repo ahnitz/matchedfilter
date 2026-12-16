@@ -9,7 +9,8 @@ from matchedfilter import _costmodel, _prices, gatechain
 from matchedfilter import _gatedraws
 from matchedfilter.time_domain import template_spectra
 
-#: Tests that time the real prices themselves (the rest run on pinned ones).
+#: Tests that time the survivors' direct-or-transform prices themselves (the rest run on
+#: pinned ones).
 _REAL_PRICES = {"test_plans_of_one_size_compare_the_same_direct_prices"}
 
 
@@ -19,10 +20,16 @@ def _pinned_direct_prices(request, monkeypatch):
     direct window at all, follow prices timed once per process (_prices). Timed under a loaded
     full-suite run they could price the direct refine out, and these tests -- which check that
     it runs and matches the transform -- then failed depending on what ran first. They run on
-    fixed prices that favour the direct refine; the bin-count and window rules still apply."""
-    if request.node.originalname in _REAL_PRICES:
-        return
+    fixed prices that favour the direct refine; the bin-count and window rules still apply.
+    A test in _REAL_PRICES times the survivors' prices (_prices._direct_pair_prices) for real,
+    on the fixed CPU cost model and this window price, so its plans still refine directly."""
     monkeypatch.setattr(_prices, "_direct_lagtap", lambda *a, **kw: 0.05)
+    if request.node.originalname in _REAL_PRICES:
+        import fixed_costs
+        fixed = fixed_costs.fixed_price
+        monkeypatch.setattr(fixed_costs, "fixed_price",
+                            lambda key: None if key.startswith("choice|direct-pair|") else fixed(key))
+        return
     monkeypatch.setattr(_prices, "_direct_pair_prices", lambda *a, **kw: (0.01, 1.0e9))
 
 
@@ -266,7 +273,6 @@ def test_padded_one_bin_rows_refine_directly(monkeypatch):
     np.testing.assert_array_equal(v1[..., 1], v0[..., 0])
 
 
-@pytest.mark.real_costs      # the direct-refine prices timed once per process
 def test_plans_of_one_size_compare_the_same_direct_prices(monkeypatch):
     """Every plan of a size refines a survivor directly or by transform on prices timed once
     per process (_prices._direct_pair_prices), not on its own timing: two plans otherwise
