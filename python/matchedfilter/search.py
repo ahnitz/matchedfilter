@@ -540,6 +540,9 @@ class _InnerBatch:
     parent's spans and the spans the buffer held before, so that it equals the lane
     everywhere. The buffer remembers those spans as the slots remember theirs.
 
+    options: more keyword arguments for the correlation bank (HierarchicalSearch's
+    inner_options).
+
     rows: channel -> the _Rows its outputs go in, made where missing (default None: the
     batch's own).
 
@@ -547,7 +550,7 @@ class _InnerBatch:
     leaves', so a leaf reads its parent's row (or its lane of a packed row) where the
     correlation wrote it, with no host round trip."""
 
-    def __init__(self, children, length, real_input, device=None, rows=None):
+    def __init__(self, children, length, real_input, device=None, rows=None, options=None):
         self.children = children
         self.length = int(length)
         counts = np.array([c.count for c in children], dtype=np.int64)
@@ -578,7 +581,8 @@ class _InnerBatch:
         self.row_of = {}
         for r, ci in enumerate(order):
             self.row_of[int(ci)] = divmod(r, 2) if self.packed else (r, None)
-        self.bank = TimeDomainFilterBank(taps, rows_counts, engine="corr", device=device)
+        self.bank = TimeDomainFilterBank(taps, rows_counts, engine="corr", device=device,
+                                         **(options or {}))
         for g in self.bank._groups:
             plan = g.get_correlation_plan()
             # what correlating the rows' series allocates on first use, allocated now
@@ -822,6 +826,11 @@ class HierarchicalSearch:
         Keyword arguments for each leaf's :class:`TimeDomainFilterBank` (engine,
         false_dismissal, binsize, coarse_band_hz, first_stage_snr, device, fft_lengths,
         tap_sample_rate, data_sample_rate), not ``threshold``.
+    inner_options : dict, optional
+        Keyword arguments for the banks that compute the inner nodes' outputs: ``fft_lengths``,
+        the block sizes they may use. Default None: each chooses by measured cost, for the
+        longest series. Every middle filter's spectrum is held on its block, so a size fixes
+        their memory, and a short one suits a search that computes little new output a run.
     context : int, optional
         Samples beyond a leaf's windows over which hooks may read or refilter its parent's
         series (default 0).
@@ -910,7 +919,7 @@ class HierarchicalSearch:
     _MIN_ENVELOPE_FLOOR = 1e-3
 
     def __init__(self, roots, threshold, envelope_floor=1.0, leaf_options=None, context=0,
-                 min_pad=0, memory_budget=None):
+                 min_pad=0, memory_budget=None, inner_options=None):
         self.roots = list(roots)
         self.threshold = float(threshold)
         if not (np.isfinite(self.threshold) and self.threshold >= 0.0):
@@ -923,6 +932,10 @@ class HierarchicalSearch:
         if "threshold" in self.leaf_options:
             raise ValueError("the leaf threshold is the search's (threshold, envelope_floor), "
                              "not a leaf option")
+        self.inner_options = dict(inner_options or {})
+        if set(self.inner_options) - {"fft_lengths"}:
+            raise ValueError("inner_options takes fft_lengths only; got %s"
+                             % sorted(self.inner_options))
         self.context = int(context)
         if self.context < 0:
             raise ValueError("context must be non-negative")
@@ -1141,7 +1154,8 @@ class HierarchicalSearch:
                 inner, length, self._real_output(node),
                 device=self._device if self._device.kind == "gpu" else None,
                 rows=(self._rows.setdefault((self._place[id(node)], length), {})
-                      if self._shares_rows else None))
+                      if self._shares_rows else None),
+                options=self.inner_options)
             self.timings["setup"] += time.perf_counter() - t0
         for c in (inner if below is None else below):
             self._batches(c, length)

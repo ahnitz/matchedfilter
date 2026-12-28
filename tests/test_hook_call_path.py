@@ -101,7 +101,7 @@ def test_a_hook_settles_once_and_reads_a_slice_window_without_the_parser(monkeyp
     settles, hooks = [], []
     settle = HierarchicalSearch._settle
     monkeypatch.setattr(HierarchicalSearch, "_settle",
-                        lambda self: settles.append(1) or settle(self))
+                        lambda self, root: settles.append(1) or settle(self, root))
     parse = S._normalize_windows
 
     def pairs_only(windows, n):

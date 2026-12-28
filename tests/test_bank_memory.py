@@ -403,3 +403,22 @@ def test_thresholds_set_by_hand_on_pinned_bands():
     assert set(zip(*want[:2])) <= set(zip(*_peaks(bank.filter_series(x))[:2]))
     plan.set_coarse_threshold(None)
     _assert_same_peaks(_peaks(bank.filter_series(x)), want)
+
+
+def test_inner_options_set_the_middle_filters_blocks():
+    """The middles run on the block size asked for and give their leaves the same series, so
+    the same peaks up to rounding; anything but a block size is refused."""
+    inputs = _noise_inputs(np.random.default_rng(26))
+    found = []
+    for n in (1024, 4096):
+        search = HierarchicalSearch([_root(np.random.default_rng(27), 3, "r")], 3.0,
+                                    leaf_options=dict(fft_lengths=(N,), binsize=2048),
+                                    inner_options=dict(fft_lengths=(n,)))
+        found.append(_collect(search, inputs))
+        batch, = search._inner.values()
+        assert {g.n for g in batch.bank._groups} == {n}
+    for key, w in found[0].items():
+        np.testing.assert_array_equal(found[1][key][1], w[1])
+        np.testing.assert_allclose(found[1][key][2], w[2], atol=2e-5)
+    with pytest.raises(ValueError, match="fft_lengths only"):
+        HierarchicalSearch([], 3.0, inner_options=dict(engine="flat"))

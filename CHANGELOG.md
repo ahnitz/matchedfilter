@@ -12,6 +12,8 @@ Alpha releases may change the API. Pin a version for reproducible work.
   it made from its taps; most are refined from the taps directly.
 - `HierarchicalSearch.release_setup()` frees what only building and calibrating banks reads,
   for a process that then runs for a long time.
+- `HierarchicalSearch(inner_options=dict(fft_lengths=...))` sets the block sizes of the
+  middle filters, which are otherwise chosen by measured cost.
 - `Root(spectrum=loader)`: a root's spectrum may be a callable, read once a run.
 - A guide to low-latency searches in `docs/usage.md`.
 
