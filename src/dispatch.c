@@ -10,13 +10,29 @@
 #include <stdio.h>
 #include <time.h>
 #include <math.h>
+#include <stdint.h>
 #include "alloc.h"
 #include "matchedfilter.h"
 #include "transform.h"
 #include "backend.h"
 #include "q15.h"
+#include "env.h"
+#include "threadstore.h"
 
-struct ap_plan { const ap_backend *be; void *h; size_t n; };
+/* A plan names a transform (its back end, length and kind); the transform itself -- tables and
+   working buffers, 40 to 250 KB at the lengths a leaf bank uses -- is the running thread's,
+   one per name however many plans ask for it (transform_of). A bank of a million templates is
+   ten thousand plans of the same few lengths. Lengths past SHARED_MAX keep one of their own:
+   few plans have them, and theirs is megabytes that should go when the plan does. */
+#define SHARED_MAX 65536u
+struct ap_plan {
+  const ap_backend *be;
+  size_t n;
+  int pairbatch;              /* made by create_pairbatch */
+  long pbmax;                 /* MF_PBMAX when the plan was made: it chooses the kind of kernel */
+  void *h;                    /* its own transform, or the one last found for it ... */
+  uint64_t store;             /* ... in the thread store with this id (0: its own) */
+};
 
 #define pick() ap_backend_active()
 
@@ -31,28 +47,74 @@ int ap_supported(size_t N){
    (lazily, possibly after set_target): a plan keeps one kernel for every call. */
 static const ap_backend *be_of(const ap_plan *like){ return like ? like->be : pick(); }
 
-static ap_plan *create_on(const ap_backend *b,size_t N){
-  if(!b || !b->supported(N)) return NULL;
-  void *h=b->create(N);
-  if(!h) return NULL;
-  ap_plan *p=malloc(sizeof(*p));
-  if(!p){ b->destroy(h); return NULL; }
-  p->be=b; p->h=h; p->n=N;
+typedef struct { const ap_backend *be; size_t n; int pairbatch; long pbmax; void *h; } transform;
+typedef struct { uint64_t id; transform *held; int count, cap; } transform_store;
+
+static void transform_store_release(transform_store *s){
+  for(int i=0;i<s->count;i++) s->held[i].be->destroy(s->held[i].h);
+  free(s->held);
+}
+AP_THREAD_STORE(transform_store, transform_store, transform_store_release)
+
+/* The calling thread's transform for plan p, made on its first use here; NULL when it cannot be
+   allocated. The plan remembers the last one with its store's id, which no other store ever
+   has, so a thread that exited is not mistaken for one made later at the same address. */
+static void *transform_find(ap_plan *p){
+  static uint64_t last_id;
+  transform_store *s=transform_store_get();
+  if(!s) return NULL;
+  if(!s->id) s->id=__atomic_add_fetch(&last_id,1,__ATOMIC_RELAXED);
+  if(p->store==s->id) return p->h;
+  void *h=NULL;
+  for(int i=0;i<s->count && !h;i++){
+    const transform *t=&s->held[i];
+    if(t->be==p->be && t->n==p->n && t->pairbatch==p->pairbatch && t->pbmax==p->pbmax) h=t->h;
+  }
+  if(!h){
+    if(s->count==s->cap){
+      const int cap=s->cap ? 2*s->cap : 8;
+      transform *held=realloc(s->held,(size_t)cap*sizeof(*held));
+      if(!held) return NULL;
+      s->held=held; s->cap=cap;
+    }
+    h=p->pairbatch ? p->be->create_pairbatch(p->n) : p->be->create(p->n);
+    if(!h) return NULL;
+    s->held[s->count++]=(transform){p->be,p->n,p->pairbatch,p->pbmax,h};
+  }
+  p->h=h; p->store=s->id;
+  return h;
+}
+
+/* The transform plan p runs on this thread. A plan is made on the thread that finds out
+   whether its transform can be: only a later thread's first use of it can fail here, for want
+   of memory, where a transform has no result to report that with. */
+static inline void *transform_of(const ap_plan *p){
+  if(!p->store) return p->h;
+  void *h=transform_find((ap_plan *)p);
+  if(!h){ fprintf(stderr,"matchedfilter: out of memory for a %zu-point transform\n",p->n); abort(); }
+  return h;
+}
+
+static ap_plan *plan_on(const ap_backend *b,size_t N,int pairbatch){
+  ap_plan *p=calloc(1,sizeof(*p));
+  if(!p) return NULL;
+  p->be=b; p->n=N; p->pairbatch=pairbatch; p->pbmax=ap_env_int("MF_PBMAX",-1);
+  if(N<=SHARED_MAX) p->h=transform_find(p);
+  else p->h=pairbatch ? b->create_pairbatch(N) : b->create(N);
+  if(!p->h){ free(p); return NULL; }
   return p;
+}
+
+static ap_plan *create_on(const ap_backend *b,size_t N){
+  return b && b->supported(N) ? plan_on(b,N,0) : NULL;
 }
 
 ap_plan *ap_create(size_t N){ return create_on(pick(),N); }
 ap_plan *ap_create_like(const ap_plan *like,size_t N){ return create_on(be_of(like),N); }
 
-
 static ap_plan *create_pairbatch_on(const ap_backend *b,size_t N){
   if(!b || N<64 || N>2048 || !b->supported(N) || !b->create_pairbatch) return NULL;
-  void *h=b->create_pairbatch(N);
-  if(!h) return NULL;
-  ap_plan *p=malloc(sizeof(*p));
-  if(!p){ b->destroy(h); return NULL; }
-  p->be=b; p->h=h; p->n=N;
-  return p;
+  return plan_on(b,N,1);
 }
 
 ap_plan *ap_create_pairbatch(size_t N){ return create_pairbatch_on(pick(),N); }
@@ -62,29 +124,38 @@ ap_plan *ap_create_pairbatch_like(const ap_plan *like,size_t N){
 
 void ap_destroy(ap_plan *p){
   if(!p) return;
-  p->be->destroy(p->h);
-  ap_free(p);
+  if(!p->store) p->be->destroy(p->h);
+  free(p);
 }
 
+/* The transforms the plan holds alone: the thread's shared ones are no plan's. */
 size_t ap_plan_nbytes(const ap_plan *p){
   if(!p) return 0;
-  return ap_block_bytes(p) + (p->be->nbytes ? p->be->nbytes(p->h) : 0);
+  return ap_block_bytes(p) + (!p->store && p->be->nbytes ? p->be->nbytes(p->h) : 0);
+}
+
+size_t ap_transforms_nbytes(void){
+  const transform_store *s=transform_store_peek();
+  size_t total=0;
+  for(int i=0;s && i<s->count;i++)
+    if(s->held[i].be->nbytes) total+=s->held[i].be->nbytes(s->held[i].h);
+  return total;
 }
 
 void ap_fft(ap_plan *p,const float *in,float *out,int sign){
-  p->be->fft(p->h,in,out,sign==AP_BACKWARD);
+  p->be->fft(transform_of(p),in,out,sign==AP_BACKWARD);
 }
 void ap_fft_forward_scaled(ap_plan *p,const float *in,size_t have_floats,size_t stride,
                            float scale,float *out){
-  p->be->fft_forward_scaled(p->h,in,have_floats,stride,scale,out);
+  p->be->fft_forward_scaled(transform_of(p),in,have_floats,stride,scale,out);
 }
 void ap_fft_forward_scaled_gm(ap_plan *p,const float *in,size_t have_floats,size_t stride,
                               float scale,float *re,float *im,float *scratch){
   if(p->be->fft_forward_scaled_gm){
-    p->be->fft_forward_scaled_gm(p->h,in,have_floats,stride,scale,re,im,scratch);
+    p->be->fft_forward_scaled_gm(transform_of(p),in,have_floats,stride,scale,re,im,scratch);
     return;
   }
-  p->be->fft_forward_scaled(p->h,in,have_floats,stride,scale,scratch);
+  p->be->fft_forward_scaled(transform_of(p),in,have_floats,stride,scale,scratch);
   int n1=0,n2=0;
   const int gm=ap_plan_split(p,&n1,&n2) && ap_has_fused_prod(p);
   p->be->split_store(scratch,re,im,p->n,0,gm?n1:0,n2,p->be->lanes);
@@ -92,34 +163,34 @@ void ap_fft_forward_scaled_gm(ap_plan *p,const float *in,size_t have_floats,size
 int ap_fft_forward_batch(ap_plan *p,const float *const *srcs,const size_t *haves,int cnt,
                          float scale,float *const *outs){
   if(!p || !p->be->fft_forward_batch) return -1;
-  return p->be->fft_forward_batch(p->h,srcs,haves,cnt,scale,outs);
+  return p->be->fft_forward_batch(transform_of(p),srcs,haves,cnt,scale,outs);
 }
 int ap_fft_forward_batch_prefix(ap_plan *p,const float *const *srcs,const size_t *haves,int cnt,
                                 float scale,size_t out_bins,float *const *outs){
   if(!p) return -1;
   if(p->be->fft_forward_batch_prefix)
-    return p->be->fft_forward_batch_prefix(p->h,srcs,haves,cnt,scale,out_bins,outs);
+    return p->be->fft_forward_batch_prefix(transform_of(p),srcs,haves,cnt,scale,out_bins,outs);
   if(!p->be->fft_forward_batch) return -1;
-  return p->be->fft_forward_batch(p->h,srcs,haves,cnt,scale,outs);
+  return p->be->fft_forward_batch(transform_of(p),srcs,haves,cnt,scale,outs);
 }
 int ap_fft_real_batch(ap_plan *p,const float *const *srcs,const size_t *haves,size_t stride,
                       int cnt,float scale,const float *rtw,int mirror,float *const *outs){
   if(!p || !p->be->fft_real_batch) return -1;
-  return p->be->fft_real_batch(p->h,srcs,haves,stride,cnt,scale,rtw,mirror,outs);
+  return p->be->fft_real_batch(transform_of(p),srcs,haves,stride,cnt,scale,rtw,mirror,outs);
 }
 int ap_fft_quad_pair_batch(ap_plan *p,const float *const *zsrcs,const size_t *haves,int cnt,
                            float scale,const float *rtw,float *const *out_re,float *const *out_im){
   if(!p || !p->be->fft_quad_pair_batch) return -1;
-  return p->be->fft_quad_pair_batch(p->h,zsrcs,haves,cnt,scale,rtw,out_re,out_im);
+  return p->be->fft_quad_pair_batch(transform_of(p),zsrcs,haves,cnt,scale,rtw,out_re,out_im);
 }
 int ap_fft_backward_batch(ap_plan *p,const float *const *srcs,size_t have_bins,int cnt,
                           float *const *outs){
   if(!p || !p->be->fft_backward_batch) return -1;
-  return p->be->fft_backward_batch(p->h,srcs,have_bins,cnt,outs);
+  return p->be->fft_backward_batch(transform_of(p),srcs,have_bins,cnt,outs);
 }
 void ap_fft_backward_padded(ap_plan *p,const float *in,size_t have_bins,float *out){
-  if(p->be->fft_backward_padded) p->be->fft_backward_padded(p->h,in,have_bins,out);
-  else p->be->fft(p->h,in,out,1);
+  if(p->be->fft_backward_padded) p->be->fft_backward_padded(transform_of(p),in,have_bins,out);
+  else p->be->fft(transform_of(p),in,out,1);
 }
 
 void ap_td_corr(const float *x,const float *taps,int L,int nlag,float *out){
@@ -170,7 +241,7 @@ int ap_binmax_split(ap_plan *p,const float *re,const float *im,
   if(start>=end) return 0;
   if(!p->be->binmax_split) return -1;
   const size_t nb=ap_bin_count(binsize,start,end,ph?ph[0]:0u);
-  if(p->be->binmax_split(p->h,re,im,binsize,threshold,peaks,sign==AP_BACKWARD,start,end,ph)<0)
+  if(p->be->binmax_split(transform_of(p),re,im,binsize,threshold,peaks,sign==AP_BACKWARD,start,end,ph)<0)
     return -1;
   int c=0; for(size_t j=0;j<nb;j++) if(peaks[j].index>=0) c++;
   if(count) *count=c;
@@ -180,21 +251,21 @@ int ap_binmax_split(ap_plan *p,const float *re,const float *im,
 /* matched-filter product fused into the transform's load; -1 if unavailable */
 int ap_plan_split(const ap_plan *p,int *n1,int *n2){
   if(!p||!p->be->split) return 0;
-  return p->be->split(p->h,n1,n2);
+  return p->be->split(transform_of(p),n1,n2);
 }
 
 int ap_has_fused_prod(const ap_plan *p){
   if(!p||!p->be->has_prod||!p->be->binmax_prod) return 0;
-  return p->be->has_prod(p->h);
+  return p->be->has_prod(transform_of(p));
 }
 
 int ap_plan_pairbatch(const ap_plan *p){
   if(!p||!p->be->pairbatch||!p->be->binmax_prod_batch) return 0;
-  return p->be->pairbatch(p->h);
+  return p->be->pairbatch(transform_of(p));
 }
 
 int ap_plan_broadcast_data(const ap_plan *p){
-  return p && p->be->broadcast_data && p->be->broadcast_data(p->h);
+  return p && p->be->broadcast_data && p->be->broadcast_data(transform_of(p));
 }
 
 int ap_binmax_prod_batch_peaks(ap_plan *p,const float *dr,const float *di,
@@ -206,7 +277,7 @@ int ap_binmax_prod_batch_peaks(ap_plan *p,const float *dr,const float *di,
   if(start>=end) return 0;
   if(!p->be->binmax_prod_batch) return -1;
   /* The bank counts while scattering these peaks; do not scan them twice. */
-  return p->be->binmax_prod_batch(p->h,dr,di,tr,ti,nlane,binsize,threshold,
+  return p->be->binmax_prod_batch(transform_of(p),dr,di,tr,ti,nlane,binsize,threshold,
                                  peaks,sign==AP_BACKWARD,start,end,ph);
 }
 
@@ -218,7 +289,7 @@ int ap_binmax_prod_batch_lanes_peaks(ap_plan *p,const float *dr,const float *di,
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   if(!p->be->binmax_prod_batch_lanes) return -1;
-  return p->be->binmax_prod_batch_lanes(p->h,dr,di,tr,ti,nlane,binsize,threshold,
+  return p->be->binmax_prod_batch_lanes(transform_of(p),dr,di,tr,ti,nlane,binsize,threshold,
                                        peaks,sign==AP_BACKWARD,start,end,ph);
 }
 
@@ -234,14 +305,14 @@ int ap_binmax_prod_gather_lanes_peaks(ap_plan *p,const float *const *drp,const f
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   if(!p->be->binmax_prod_gather_lanes) return -1;
-  return p->be->binmax_prod_gather_lanes(p->h,drp,dip,trp,tip,nlane,binsize,threshold,
+  return p->be->binmax_prod_gather_lanes(transform_of(p),drp,dip,trp,tip,nlane,binsize,threshold,
                                          peaks,sign==AP_BACKWARD,start,end,ph);
 }
 
 ap_prod_kernel ap_plan_prod_kernel(const ap_plan *p,float threshold){
   ap_prod_kernel k={NULL,NULL};
   if(p){
-    k.context=p->h;
+    k.context=transform_of(p);
     k.run=threshold>0.f && p->be->binmax_prod_threshold
         ? p->be->binmax_prod_threshold : p->be->binmax_prod;
   }
@@ -251,13 +322,13 @@ ap_prod_kernel ap_plan_prod_kernel(const ap_plan *p,float threshold){
 int ap_corr_prod(ap_plan *p,const float *dr,const float *di,
                  const float *tr,const float *ti,float *out){
   if(!p||!p->be->corr_prod) return -1;
-  return p->be->corr_prod(p->h,dr,di,tr,ti,out);
+  return p->be->corr_prod(transform_of(p),dr,di,tr,ti,out);
 }
 int ap_corr_prod_window(ap_plan *p,const float *dr,const float *di,
                         const float *tr,const float *ti,size_t blo,size_t end,float *dst,
                         float *scratch,int stream){
   if(!p||!p->be->corr_prod_window) return -1;
-  return p->be->corr_prod_window(p->h,dr,di,tr,ti,blo,end,dst,scratch,stream);
+  return p->be->corr_prod_window(transform_of(p),dr,di,tr,ti,blo,end,dst,scratch,stream);
 }
 int ap_corr_prod_window_multi(ap_plan *p,const float *dr,const float *di,
                               const float *tr,const float *ti,size_t t_stride,int nt,
@@ -265,11 +336,11 @@ int ap_corr_prod_window_multi(ap_plan *p,const float *dr,const float *di,
                               float *scratch,int stream){
   if(!p||nt<1) return -1;
   if(nt>1 && p->be->corr_prod_window_multi)
-    return p->be->corr_prod_window_multi(p->h,dr,di,tr,ti,t_stride,nt,blo,end,
+    return p->be->corr_prod_window_multi(transform_of(p),dr,di,tr,ti,t_stride,nt,blo,end,
                                          dst,dst_stride,scratch,stream);
   if(!p->be->corr_prod_window) return -1;
   for(int k=0;k<nt;k++){
-    if(p->be->corr_prod_window(p->h,dr,di,tr+(size_t)k*t_stride,ti+(size_t)k*t_stride,
+    if(p->be->corr_prod_window(transform_of(p),dr,di,tr+(size_t)k*t_stride,ti+(size_t)k*t_stride,
                                blo,end,dst+(size_t)k*dst_stride,scratch,stream))
       return -1;
   }
@@ -277,16 +348,16 @@ int ap_corr_prod_window_multi(ap_plan *p,const float *dr,const float *di,
 }
 int ap_corr_tile_slots(ap_plan *p,int want,float **dr_out,float **di_out){
   if(!p||!p->be->corr_tile_slots||want<1) return 0;
-  return p->be->corr_tile_slots(p->h,want,dr_out,di_out);
+  return p->be->corr_tile_slots(transform_of(p),want,dr_out,di_out);
 }
 int ap_corr_split(ap_plan *p,const float *re,const float *im,float *out){
   if(!p||!p->be->corr_split) return -1;
-  return p->be->corr_split(p->h,re,im,out);
+  return p->be->corr_split(transform_of(p),re,im,out);
 }
 int ap_corr_prod_batch(ap_plan *p,const float *dr,const float *di,
                        const float *tr,const float *ti,int nlane,float *out){
   if(!p||!p->be->corr_prod_batch) return -1;
-  return p->be->corr_prod_batch(p->h,dr,di,tr,ti,nlane,out);
+  return p->be->corr_prod_batch(transform_of(p),dr,di,tr,ti,nlane,out);
 }
 
 int ap_binmax(ap_plan *p,const float *in,size_t dist,int B,
@@ -302,7 +373,7 @@ int ap_binmax(ap_plan *p,const float *in,size_t dist,int B,
   for(int b=0;b<B;b++){
     ap_peak *o=peaks+(size_t)b*nb;
     if(ap_bin_count(binsize,start,end,ph?ph[b]:0u)!=nb) return -1;   /* one stride */
-    if(p->be->binmax(p->h,in+2*(size_t)b*dist,binsize,threshold,o,conj,start,end,
+    if(p->be->binmax(transform_of(p),in+2*(size_t)b*dist,binsize,threshold,o,conj,start,end,
                      ph?ph+b:NULL)<0)
       return -1;
     int c=0;

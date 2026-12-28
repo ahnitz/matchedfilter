@@ -7,12 +7,10 @@
 #include <math.h>
 #include <stdio.h>
 #include <limits.h>
-#if defined(__unix__) || defined(__APPLE__)
-#include <pthread.h>
-#endif
 #include "ticks.h"
 #include "alloc.h"
 #include "env.h"
+#include "threadstore.h"
 #include "matchedfilter.h"
 #include "transform.h"
 #include "q15.h"
@@ -241,38 +239,7 @@ static void hmf_ws_free_buffers(hmf_ws *ws){
   ap_free(ws->dir_sub);
 }
 
-static void hmf_ws_destroy(void *v){
-  hmf_ws *ws=(hmf_ws *)v;
-  if(!ws) return;
-  hmf_ws_free_buffers(ws);
-  free(ws);
-}
-
-#if defined(__unix__) || defined(__APPLE__)
-static pthread_once_t hmf_ws_once=PTHREAD_ONCE_INIT;
-static pthread_key_t hmf_ws_key;
-static void hmf_ws_init(void){ pthread_key_create(&hmf_ws_key,hmf_ws_destroy); }
-static hmf_ws *hmf_ws_peek(void){
-  pthread_once(&hmf_ws_once,hmf_ws_init);
-  return (hmf_ws *)pthread_getspecific(hmf_ws_key);
-}
-static hmf_ws *hmf_ws_get(void){
-  hmf_ws *ws=hmf_ws_peek();
-  if(!ws){
-    ws=(hmf_ws *)calloc(1,sizeof(*ws));
-    if(ws && pthread_setspecific(hmf_ws_key,ws)!=0){ free(ws); return NULL; }
-  }
-  return ws;
-}
-#else
-#if defined(_MSC_VER)
-__declspec(thread) static hmf_ws hmf_ws_static;
-#else
-_Thread_local static hmf_ws hmf_ws_static;
-#endif
-static hmf_ws *hmf_ws_peek(void){ return &hmf_ws_static; }
-static hmf_ws *hmf_ws_get(void){ return &hmf_ws_static; }
-#endif
+AP_THREAD_STORE(hmf_ws, hmf_ws, hmf_ws_free_buffers)
 
 void ap_hmf_trim_caches(void){
   hmf_ws *ws=hmf_ws_peek();
