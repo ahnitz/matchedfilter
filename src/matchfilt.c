@@ -72,6 +72,8 @@ typedef struct {
   int16_t *qdm;               /* [nd][2*n+32] contiguous padded rows for gather */
   unsigned char *qdmok;       /* [nd] qdm's row is current */
   ap_mf_q15_band band;        /* a hierarchical plan's own band-sliced rows */
+  float *gre,*gim;            /* [ngst][n] template rows for a plan that holds none (guests) */
+  int ngst;
 } mf_rows;
 
 struct ap_mf_plan {
@@ -93,6 +95,7 @@ struct ap_mf_plan {
   mf_rows *rows;       /* the data rows and scratch it runs on: its own, or while a borrower is
                           bound (ap_mf_bind_rows) the thread's; NULL otherwise */
   int borrows;         /* 1 when rows is the thread's */
+  int guests;          /* 1 while tre, tim (or tmre, tmim) are the rows' (ap_mf_guest_templates) */
   uint64_t serial;     /* names the plan in rows->user; no two plans ever share one */
   /* run_series staging, allocated on first use so a plan that never
      filters a series does not carry 4n floats it will not touch.
@@ -183,7 +186,7 @@ static void rows_destroy(mf_rows *r){
   if(!r) return;
   void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,r->dsi,
                   r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                  r->band.rows,r->band.scale,r->band.scratch,r};
+                  r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) ap_free(blocks[i]);
 }
 
@@ -191,7 +194,7 @@ static size_t rows_nbytes(const mf_rows *r){
   if(!r) return 0;
   const void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,
                         r->dsi,r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                        r->band.rows,r->band.scale,r->band.scratch,r};
+                        r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
   size_t total=0;
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
   return total;
@@ -262,7 +265,35 @@ void ap_mf_trim_rows(void){
   if(s) rows_store_release(s);
 }
 
-void ap_mf_unbind_rows(ap_mf_plan *p){ if(p && p->borrows) p->rows=NULL; }
+static void end_guests(ap_mf_plan *p){
+  if(!p->guests) return;
+  if(p->sparse_only) p->tmre=p->tmim=NULL; else p->tre=p->tim=NULL;
+  p->guests=0;
+}
+
+void ap_mf_unbind_rows(ap_mf_plan *p){
+  if(!p || !p->borrows) return;
+  end_guests(p);
+  p->rows=NULL;
+}
+
+int ap_mf_holds_templates(const ap_mf_plan *p){ return p && !p->guests && (p->tre || p->tmre); }
+
+/* Lanes of every width divide the 32 rows, so a pair-batched plan's groups are whole. */
+int ap_mf_guest_templates(ap_mf_plan *p){
+  enum { GUESTS = 32 };
+  if(!p || !p->rows || ap_mf_holds_templates(p)) return 0;
+  mf_rows *r=p->rows;
+  if(!r->ngst){
+    const size_t bytes=(size_t)GUESTS*p->n*sizeof(float);
+    r->gre=ap_zalloc64(bytes); r->gim=ap_zalloc64(bytes);
+    if(!r->gre || !r->gim){ ap_free(r->gre); ap_free(r->gim); r->gre=r->gim=NULL; return 0; }
+    r->ngst=GUESTS;
+  }
+  if(p->sparse_only){ p->tmre=r->gre; p->tmim=r->gim; } else { p->tre=r->gre; p->tim=r->gim; }
+  p->guests=1;
+  return r->ngst<p->nt ? r->ngst : p->nt;
+}
 
 static uint64_t last_serial;
 
@@ -412,6 +443,7 @@ static void q15_forget(ap_mf_plan *p){
    ap_mf_hold_templates, every call that reads templates fails. */
 void ap_mf_drop_templates(ap_mf_plan *p){
   if(!p) return;
+  end_guests(p);
   ap_free(p->tre); ap_free(p->tim); ap_free(p->tmre); ap_free(p->tmim);
   p->tre=p->tim=p->tmre=p->tmim=NULL;
   ap_mf_destroy(p->pair_alt); p->pair_alt=NULL;

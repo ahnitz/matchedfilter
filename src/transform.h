@@ -57,6 +57,13 @@ void ap_mf_unbind_rows(ap_mf_plan *p);
 /* Free the calling thread's rows; no plan may be bound to them. */
 void ap_mf_trim_rows(void);
 
+/* A bound plan whose templates were dropped (ap_mf_drop_templates) can run on a few at a time:
+   ap_mf_guest_templates lends it template rows until it is unbound and says how many (0: it
+   holds its templates, or none can be had), and ap_mf_set_template then fills rows 0.. of
+   them, which the run calls take as its templates. */
+int  ap_mf_holds_templates(const ap_mf_plan *p);
+int  ap_mf_guest_templates(ap_mf_plan *p);
+
 /* The bound rows' space for a hierarchical tier's own band-sliced Q15 data (ap_q15_data_band_on):
    [nd][2n+32] rows with a scale each, and the pair screen's scratch. NULL when it cannot be
    allocated. */

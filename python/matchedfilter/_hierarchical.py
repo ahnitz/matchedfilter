@@ -307,7 +307,7 @@ class HierarchicalFilter(MatchedFilter):
         self._tier0_clusters = {}
         self._tier0_cand_cache = {}
         self._tier0_donors = {}
-        self._tier1_clusters = {}
+        self._hold_spectra = True       # whether the CPU plan keeps full-resolution spectra
         self._clusters_allowed = False
         self._live_templates = None
         self._chosen_csig = ()
@@ -469,6 +469,8 @@ class HierarchicalFilter(MatchedFilter):
         taps = getattr(self, "_taps", None)
         if taps is not None:
             plan.set_taps(taps[0])
+            if not self._hold_spectra:
+                plan.hold_spectra(False)
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------
@@ -573,12 +575,16 @@ class HierarchicalFilter(MatchedFilter):
         """Free what the profile in use does not read once plan, its compiled plan, has been
         configured (_execution_plan). The candidate shared screeners its chain choice kept
         (_tier0_cand_cache): only another chain choice reads them, and one builds again what
-        it asks for. And the per-template copies of the gate tiers that the plan's shared
+        it asks for. The first tiers kept for another profile to reuse (_tier0_donors), where
+        the plan holds no spectra: memory counts for more there than that profile's setup. And
+        the per-template copies of the gate tiers that the plan's shared
         screeners run (_core.HMF.release_unused): a call that reads them (one on part of the
         templates, say) has the plan make them again from the templates it holds. Neither
         depends on the joint trial's arms, which change the screen and the block size, not
         the chain or the screeners."""
         self._tier0_cand_cache = {}
+        if not self._hold_spectra:
+            self._tier0_donors = {}
         if self._gpu is None and hasattr(plan, "release_unused"):
             plan.release_unused()
 

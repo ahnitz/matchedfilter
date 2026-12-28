@@ -822,6 +822,17 @@ class TimeDomainFilterBank:
     pack_templates : bool, optional
         Store real hierarchical templates Hermitian-packed, in half the memory. Exact, but
         slower to refine. Default False.
+    hold_spectra : bool, optional
+        Whether a hierarchical CPU bank keeps every template's full-resolution spectrum
+        (default True). With False it holds the taps and the gates' coarse screeners only, a
+        third to a fifth of the memory, for a bank too large to keep in memory otherwise; a
+        survivor that needs a spectrum has it made from its taps. Most survivors are refined
+        from the taps directly and need none, so a bank whose templates are short beside its
+        blocks loses little speed; one whose survivors go to the whole-block transform (long
+        filters, or MF_DIRECT_REFINE=0) pays one more transform for each. Triggers are the
+        same up to rounding, except that a gate whose few survivors would have been screened
+        in single precision is screened in its 16-bit form, which can decide a pair at the
+        gate's threshold differently.
     binsize : int, optional
         Samples per peak bin, fixing the bins on each window's grid. With the hierarchical
         engine, it also lets the bank choose block sizes by cost once a reference is set.
@@ -850,6 +861,7 @@ class TimeDomainFilterBank:
         analytic: bool = False,
         bandlimited: bool = False,
         pack_templates: bool = False,
+        hold_spectra: bool = True,
         binsize: Optional[int] = None,
         max_block_length: int = 8192,
     ):
@@ -891,6 +903,7 @@ class TimeDomainFilterBank:
         # separate pass and measured slower than the fused full-template refine
         # (+14-25% refine cycles on Zen 5, +35-45% on Haswell, 2026-10-06).
         self.pack_templates = bool(pack_templates)
+        self.hold_spectra = bool(hold_spectra)
         self.max_batch_size = int(max_batch_size) if max_batch_size is not None else None
 
         mode = {'pycbc': 'flat', 'matchedfilter': 'flat',
@@ -903,6 +916,15 @@ class TimeDomainFilterBank:
                              "aliases 'matchedfilter-hierarchical', 'matchedfilter', 'pycbc', "
                              "'correlation')" % (engine,))
         self.engine = mode
+
+        if not self.hold_spectra:
+            why = ("the %r engine" % self.engine if self.engine != 'hier' else
+                   "a GPU" if _device.parse(device).kind != 'cpu' else
+                   "taps at another rate than the data" if tap_sample_rate != data_sample_rate else
+                   "pack_templates" if self.pack_templates else None)
+            if why:
+                raise ValueError("hold_spectra=False is not available with %s: spectra are made "
+                                 "from the taps by the CPU's hierarchical plan" % why)
 
         # Parse inputs. Complex taps (complex_taps) are correlated with a real or complex
         # series as real taps are, the series against the conjugate tap spectrum. A common
@@ -1148,6 +1170,7 @@ class TimeDomainFilterBank:
                 )
                 # the bank's joint trial governs the plan (_use_arm, _lock_arm)
                 plan._governed, plan._arm = True, getattr(self, '_bank_arm', _trial.DEFAULT)
+                plan._hold_spectra = self.hold_spectra
                 if self.first_stage_snr > 0:
                     plan.set_first_stage(self.first_stage_snr)
                 if self.rate_ratio == 1.0 and hasattr(plan, "set_taps"):

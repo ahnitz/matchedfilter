@@ -1173,6 +1173,10 @@ static PyObject *HMF_set_taps(HMFObject *self,PyObject *args){
                     "of 1 to n taps)"); return NULL; }
   Py_RETURN_NONE;
 }
+static PyObject *HMF_hold_spectra(HMFObject *self,PyObject *args){
+  int hold; if(!PyArg_ParseTuple(args,"p",&hold)) return NULL;
+  return PyBool_FromLong(ap_hmf_set_hold_spectra(self->p,hold)==0);
+}
 /* set_real_series(on) -> True if run_series now reads real float32 series. */
 static PyObject *HMF_set_real_series(HMFObject *self,PyObject *args){
   int on, stride=1;
@@ -1344,6 +1348,7 @@ static PyObject *HMF_set_hermitian(HMFObject *self,PyObject *args){
 
 GUARDED(HMFObject,HMF_series_group)
 GUARDED(HMFObject,HMF_set_taps)
+GUARDED(HMFObject,HMF_hold_spectra)
 GUARDED(HMFObject,HMF_set_real_series)
 GUARDED(HMFObject,HMF_set_direct)
 GUARDED(HMFObject,HMF_direct_stats)
@@ -1381,6 +1386,7 @@ GUARDED(HMFObject,HMF_tier_stats)
 GUARDED(HMFObject,HMF_tier_inputs)
 static PyMethodDef HMF_methods[]={
   {"series_group",(PyCFunction)HMF_series_group_g,METH_NOARGS,"actual series block group"},
+  {"hold_spectra",(PyCFunction)HMF_hold_spectra_g,METH_VARARGS,"hold_spectra(hold) -> whether the plan now does: False keeps only the taps and the screeners, and makes a spectrum from the taps when a survivor needs one (after set_taps, before any template)"},
   {"set_taps",(PyCFunction)HMF_set_taps_g,METH_VARARGS,"set_taps(taps): each template's FIR taps, a Taps the plan keeps a reference to"},
   {"set_real_series",(PyCFunction)HMF_set_real_series_g,METH_VARARGS,"set_real_series(on, stride=1) -> True if run_series now reads real float32 series (half-size block transforms); stride 2 reads one lane of a complex series"},
   {"set_direct",(PyCFunction)HMF_set_direct_g,METH_VARARGS,"set_direct(on, halfwidth=1) -> True if survivors are now refined by direct correlation where cheaper"},
