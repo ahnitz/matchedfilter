@@ -56,10 +56,13 @@ size_t ap_taps_nbytes(const ap_taps *t){
 void ap_taps_block(const float *tr, const float *ti, int len, size_t n, float *block){
   memset(block,0,2*n*sizeof(float));
   const size_t cnt=(size_t)len<n ? (size_t)len : n, half=cnt/2;
-  for(size_t i=0;i<cnt;i++){
-    const size_t at=i<half ? n-half+i : i-half;
-    block[2*at]=tr[i];
-    if(ti) block[2*at+1]=-ti[i];
+  float *late=block+2*(n-half);         /* the taps before the centre, at negative lags */
+  if(ti){
+    for(size_t i=half;i<cnt;i++){ block[2*(i-half)]=tr[i]; block[2*(i-half)+1]=-ti[i]; }
+    for(size_t i=0;i<half;i++){ late[2*i]=tr[i]; late[2*i+1]=-ti[i]; }
+  } else {
+    for(size_t i=half;i<cnt;i++) block[2*(i-half)]=tr[i];
+    for(size_t i=0;i<half;i++) late[2*i]=tr[i];
   }
 }
 

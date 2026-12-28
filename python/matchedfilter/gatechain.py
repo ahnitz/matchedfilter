@@ -82,6 +82,14 @@ _KEPT = OrderedDict()
 _KEPT_MAX = 4096
 
 
+def release_plans():
+    """Release what chain choices and thresholds were worked out from and the plans made so
+    far. Filters keep the chain and thresholds they were given."""
+    for cache in (_KEPT, _CAND_CACHE, _PREP_CACHE, _CHOICE_CACHE, _PLAN_CACHE,
+                  _BOUND_PRICE_CACHE, _PRICE_CACHE):
+        cache.clear()
+
+
 def _derived_get(cache, key, *sources):
     """(True, value) when `cache` holds a value derived from exactly these arrays under
     `key`, else (False, None)."""

@@ -294,7 +294,8 @@ slower than flat filtering.
 A `search.HierarchicalSearch` builds each leaf bank at its first use. By default it
 keeps every one for its whole life, so a later `run` (a low-latency caller's next
 blocks of data) starts filtering at once. The banks are most of what a search holds:
-on a real bank, one root with about a hundred middles held about 14 GiB.
+on a real bank, one root with about a hundred middles held about 14 GiB. See
+[Low-latency searches](#low-latency-searches) for keeping a very large bank in memory.
 
 Where they do not all fit, give the search a budget in bytes:
 
@@ -354,6 +355,53 @@ A leaf's taps may be a loader, so a caller need not hold every leaf's taps eithe
 `Leaf(lambda: read_rows(group), counts, complex_taps=True)`. The search calls it when it
 builds the leaf's bank and keeps nothing it returns beyond what the bank holds. A budget
 is for CPU searches; a GPU search refuses one.
+
+## Low-latency searches
+
+A search that filters new data as it arrives builds its banks once and runs them for as
+long as its process lives. Give one `HierarchicalSearch` every root the process searches
+and call `run` for each update:
+
+```python
+search = HierarchicalSearch(
+    roots, threshold=6.0,
+    leaf_options=dict(binsize=2048, fft_lengths=(1024,), coarse_band_hz=(128, 256, 512),
+                      hold_spectra=False))
+search.run(first_block)        # builds and calibrates every bank
+search.release_setup()         # frees what only that needed
+while True:
+    search.run(next_block(), on_peaks=report)
+```
+
+- **Fixed settings.** One `fft_lengths` size leaves no timed trial to run: the cost model
+  settles the rest when a bank is built. `coarse_band_hz` pins the gate bands as well; the
+  thresholds still come from each root's profile, for the false-dismissal budget. Try a few
+  on the machine that will run the search, or let a bank choose and read what it chose from
+  `bank.chosen_layout`.
+- **`hold_spectra=False`** keeps each template's taps and coarse screeners and makes its
+  full-resolution spectrum from the taps when a survivor needs it.
+- **One search, many roots.** Roots run one after another and share the memory their series
+  are computed in, so it does not grow with their number.
+- **Per-root arrays are the caller's.** A profile on a 0.5 Hz grid calibrates blocks of up to
+  4096 samples as one at the input's resolution does, in kilobytes for megabytes. A root's
+  `spectrum` may be a loader, read once a run. A leaf's `taps` may be one too, and is not
+  called again once its bank is built.
+- **Input blocks.** `BlockInput.valid` is the span searched: the new samples. The root's
+  transform is of the whole input block whatever that span, so with short updates it is most
+  of the work.
+
+Measured on one core of a busy Zen 5 desktop: 12 roots of an Einstein Telescope bank
+(1024 s blocks, 49,372 templates of 297 complex taps on average, in leaves of 86; 1024-sample
+blocks, bands 64/128/256):
+
+| | leaf bytes a template | templates in real time a core |
+|---|---|---|
+| 0.1.0a11 | 46,500 | 15.4 M |
+| default | 19,000 | 15.2 M |
+| `hold_spectra=False` | 6,900 | 14.7 M |
+
+With `hold_spectra=False`, an update of 8 s of new data took 14 ms a root, 8 ms of it the
+root's own filter, and one of 1 s took 12 ms.
 
 ## Devices and supported sizes
 

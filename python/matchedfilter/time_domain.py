@@ -524,11 +524,14 @@ def _group_spectra(taps, counts, n, rate_ratio, analytic, rows=None, pack=False)
     conjugated; with pack, Hermitian-packed to n/2 bins with the Nyquist bin in DC's imaginary
     part (real taps)."""
     if rows is not None:
-        rows = np.ascontiguousarray(np.arange(len(counts), dtype=np.int64)[rows])
-        counts = np.ascontiguousarray(counts[rows])
+        if isinstance(rows, slice):
+            rows = np.arange(*rows.indices(len(counts)), dtype=np.int64)
+        rows = np.ascontiguousarray(rows, dtype=np.int64)
     if rate_ratio == 1.0:
         spectra = tap_spectra(taps, n, rows)
     else:
+        if rows is not None:
+            counts = np.ascontiguousarray(counts[rows])
         spectra = np.empty((len(counts), n), dtype=np.complex64)
         _tap_spectra(tap_rows(taps, max(int(counts.max(initial=1)), 1), rows), counts, n,
                      rate_ratio, analytic, spectra)

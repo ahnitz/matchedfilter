@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from . import _banktrial, _batches, _core, _gpuroot, _held, _hierarchical, _steps
+from . import _banktrial, _batches, _core, _gatedraws, _gpuroot, _held, _hierarchical, _steps, gatechain
 from ._choice import playing
 from ._errors import UnsupportedSize
 from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
@@ -150,8 +150,11 @@ class Root:
 
     Parameters
     ----------
-    spectrum : ndarray
-        The one-sided spectrum, complex64.
+    spectrum : ndarray or callable
+        The one-sided spectrum, complex64. Or a loader, a callable taking no arguments that
+        returns it: a search calls it when a run reaches the root and keeps nothing of it
+        after, so a search over thousands of roots need not have every root's spectrum in
+        memory (8 MB each for 1024 s at 2048 Hz) where the caller can make one quickly.
     band : tuple of int
         ``(first, stop)`` bins the root filters.
     children : sequence, optional
@@ -165,16 +168,30 @@ class Root:
         does not name takes the first profile. A search reads a profile array once, when it
         calibrates the first leaf bank with it, and calibrates every leaf bank of the root
         and channel on that copy: an edit in place after that is seen by the next search.
+        The copy is kept. The grid need be no finer than the leaf banks' blocks resolve (0.5
+        Hz for blocks up to 4096 samples at 2048 Hz): summed onto one, a profile given at the
+        input blocks' resolution takes kilobytes for its megabytes.
     node_id : object, optional
         The caller's name for the root, handed back to hooks.
     """
 
     def __init__(self, spectrum, band, children=(), profile=None, node_id=None):
-        self.spectrum = np.ascontiguousarray(spectrum, dtype=np.complex64)
+        self.spectrum = (spectrum if callable(spectrum)
+                         else np.ascontiguousarray(spectrum, dtype=np.complex64))
         self.band = (int(band[0]), int(band[1]))
         self.children = list(children)
         self.profile = profile
         self.node_id = node_id
+
+    def read_spectrum(self):
+        """The spectrum: the array given, or what the loader returns now."""
+        if not callable(self.spectrum):
+            return self.spectrum
+        spectrum = np.ascontiguousarray(self.spectrum(), dtype=np.complex64)
+        if spectrum.ndim != 1 or len(spectrum) < self.band[1]:
+            raise ValueError("a root's spectrum loader must return a 1-D spectrum that covers "
+                             "its band (%d bins); got shape %r" % (self.band[1], spectrum.shape))
+        return spectrum
 
 
 class BlockInput:
@@ -959,6 +976,7 @@ class HierarchicalSearch:
         self._root_pos = {}              # channel -> its position (a GPU search's root buffers)
         self._root_placed = {}           # chunk -> where the current root's output was computed
         self._root_pooled = {}           # _root_outs keys taken from the device's pool -> pool
+        self._root_spectrum = None       # the running root's spectrum (Root.read_spectrum)
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
         self._running = False            # a run is in progress (a nested run is refused
@@ -1127,6 +1145,19 @@ class HierarchicalSearch:
         for c in (inner if below is None else below):
             self._batches(c, length)
 
+    def release_setup(self):
+        """Free what only building and calibrating leaf banks reads.
+
+        For a search that runs over new data for as long as its process lives: called once
+        its banks are built (after its first run), it gives back the calibration's simulated
+        draws and plans, and the memory building left free, a few hundred megabytes whatever
+        the bank's size. They are the process's, so other searches' too; a bank built or
+        calibrated later computes what it needs again.
+        """
+        _gatedraws.release_draws()
+        gatechain.release_plans()
+        _core.trim_caches()
+
     def _settle(self):
         """Wait for inner rows still being written on a device: a host reader follows."""
         for batch in self._inner.values():
@@ -1236,7 +1267,9 @@ class HierarchicalSearch:
 
         Under a memory budget a hook may not run the same search again: ``run`` raises
         RuntimeError if called while a run of the search is in progress (its per-chunk state
-        would be rewritten and released under it). Without a budget it may.
+        would be rewritten and released under it), and so it does for a search over
+        several roots, which share the memory their series are computed in (on the CPU). A
+        search over one root without a budget may.
 
         The order of the hooks. Roots are searched one after another, and within a chunk
         every channel together (a hook may read or refilter any channel's series of the
@@ -1277,12 +1310,19 @@ class HierarchicalSearch:
         # another search takes it and what its plans built on it is released.
         # Under a budget a run holds per-chunk state (the root outputs, the spectra kept of
         # them, the block's banks) that a run started from one of its hooks would rewrite and
-        # release under it: refused. Without a budget a nested run is exact.
+        # release under it: refused. So is one over several roots, which would rewrite the rows
+        # the outer root's series are in. A nested run over the one root is exact.
         if self.memory_budget is not None and self._running:
             raise RuntimeError("HierarchicalSearch.run called from a hook of a run of the same "
                                "search under a memory budget: the nested run would rewrite "
                                "and release the outer run's per-chunk state; use another "
                                "search for it")
+        if self._shares_rows and self._running and len(self.roots) > 1:
+            raise RuntimeError("HierarchicalSearch.run called from a hook of a run of the same "
+                               "search over several roots: they share the memory their series "
+                               "are computed in, so the nested run would rewrite the outer "
+                               "root's; use another search for it")
+        outer = self._running, self._root_spectrum
         device = _parse_device(self.leaf_options.get("device"))
         arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
         lease = arena.begin(self) if arena is not None else None
@@ -1295,7 +1335,7 @@ class HierarchicalSearch:
                 _banktrial._note_production(self.leaf_options.get("device"),
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
-            self._running = False
+            self._running, self._root_spectrum = outer
             self._root_psd_buf = None
             try:
                 self._give_root_outputs()
@@ -1307,6 +1347,7 @@ class HierarchicalSearch:
         channels = list(inputs)
         nchunks = max(len(inputs[c].spectra) for c in channels) if channels else 0
         for root in self.roots:
+            self._root_spectrum = root.read_spectrum()
             leaves = list(self._leaves_below(root))
             # The calls the run makes of each leaf bank, one a chunk and channel, which its
             # joint trial weighs its arms' setup against (_banktrial._life): known where every
@@ -1902,7 +1943,7 @@ class HierarchicalSearch:
             ]
             try:
                 if (id(root), n) not in self._root_tmpl:
-                    dev.set_template(n, root.spectrum)
+                    dev.set_template(n, self._root_spectrum)
                     self._root_tmpl.add((id(root), n))
                 dev.run(n, k % 2, specs, outs, (k0, k1), scales)
             except UnsupportedSize:        # an input the device cannot hold: on the host
@@ -1916,7 +1957,7 @@ class HierarchicalSearch:
                     psd = inputs[c].psds[k]
                     spec = raw if psd is None else self._overwhiten_band(raw, psd, k0, k1, True)
                 self._root_plan(len(out)).real(np.ascontiguousarray(spec, dtype=np.complex64),
-                                               root.spectrum, k0, k1, scale, out)
+                                               self._root_spectrum, k0, k1, scale, out)
         self._root_placed[k] = place
         for out in outs:
             cnt = self.root_counts.setdefault(len(out), [0, 0])

@@ -4,8 +4,31 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ## Unreleased
 
+### Added
+
+- `TimeDomainFilterBank(hold_spectra=False)`, and the same key in a search's
+  `leaf_options`: a CPU bank that keeps its taps and coarse screeners but no full-resolution
+  spectra, about a third of the memory of one that does. A survivor that needs a spectrum has
+  it made from its taps; most are refined from the taps directly.
+- `HierarchicalSearch.release_setup()` frees what only building and calibrating banks reads,
+  for a process that then runs for a long time.
+- `Root(spectrum=loader)`: a root's spectrum may be a callable, read once a run.
+- A guide to low-latency searches in `docs/usage.md`.
+
 ### Changed
 
+- Banks hold less than half of what they did on banks of many small leaves (46.5 to 19 KB a
+  template on an Einstein Telescope bank), with the same results to the bit and at the same
+  speed. Transforms up to 65536 points, and the data rows and scratch hierarchical plans run
+  on, are each thread's, shared by every plan, instead of each plan's; a bank's taps are held
+  once, not up to three times.
+- A CPU `HierarchicalSearch` over several roots without a memory budget computes every root's
+  series in the same memory, and keeps each root's compiled chunks (it kept eight in all, so
+  a search over more roots compiled every chunk again). A hook of such a search may not run
+  the search again: `run` raises `RuntimeError`.
+- `coarse_band_hz` pins a bank's gate bands and nothing else. The bank used to run a pinned
+  chain without its 16-bit screen and shared screeners, at about half the speed of the same
+  chain chosen by the model.
 - Under `memory_budget`, `HierarchicalSearch` keeps the gate model's draw caches from run
   to run, as it does without a budget, instead of releasing them after every run. The
   caches are process-wide and bounded by their own caps (0.1 to 0.15 GB in production);

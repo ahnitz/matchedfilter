@@ -319,3 +319,59 @@ def test_roots_share_their_rows_and_keep_their_chunk_plans():
     _collect(search, inputs)
     for root, plans in kept.items():
         assert all(any(p is q for q in search._chunk_plans[root].values()) for p in plans)
+
+
+def _noise_inputs(rng, blocks=1):
+    spectra = [(rng.standard_normal(LENGTH // 2 + 1)
+                + 1j * rng.standard_normal(LENGTH // 2 + 1)).astype(np.complex64) / LENGTH ** 0.5
+               for _ in range(blocks)]
+    return {"A": BlockInput(spectra, [(2048, 14336)] * blocks, lambda root, k: 1.0)}
+
+
+def test_a_root_spectrum_loader_is_read_once_a_run_and_not_kept():
+    """A root given a loader finds what one given the array does; a loader whose spectrum does
+    not cover the band is refused."""
+    options = dict(leaf_options=dict(fft_lengths=(N,), binsize=2048))
+    inputs = _noise_inputs(np.random.default_rng(14), blocks=2)
+    root = _root(np.random.default_rng(15), 3, "r")
+    want = _collect(HierarchicalSearch([root], 3.0, **options), inputs)
+    spectrum, reads = root.spectrum, []
+
+    def load():
+        reads.append(1)
+        return spectrum.copy()
+    loaded = _root(np.random.default_rng(15), 3, "r")
+    loaded.spectrum = load
+    search = HierarchicalSearch([loaded], 3.0, **options)
+    for run in range(1, 3):
+        got = _collect(search, inputs)
+        assert len(reads) == run and search._root_spectrum is None
+        for key, w in want.items():
+            np.testing.assert_array_equal(got[key][2], w[2])
+    loaded.spectrum = lambda: spectrum[:100]
+    with pytest.raises(ValueError, match="covers its band"):
+        search.run(inputs)
+
+
+def test_a_search_runs_on_after_its_setup_memory_is_released():
+    from matchedfilter import _gatedraws, gatechain
+    options = dict(leaf_options=dict(fft_lengths=(N,), binsize=2048))
+    inputs = _noise_inputs(np.random.default_rng(16))
+    search = HierarchicalSearch([_root(np.random.default_rng(17), 3, "r")], 3.0, **options)
+    want = _collect(search, inputs)
+    assert _gatedraws._NOISE_RECORDS and gatechain._PLAN_CACHE
+    search.release_setup()
+    assert not _gatedraws._NOISE_RECORDS and not gatechain._PLAN_CACHE
+    got = _collect(search, inputs)
+    for key, w in want.items():
+        for a, b in zip(got[key], w):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_a_nested_run_over_several_roots_is_refused():
+    roots = [_root(np.random.default_rng(18 + i), 2, "r%d" % i) for i in range(2)]
+    search = HierarchicalSearch(roots, 3.0, leaf_options=dict(fft_lengths=(N,), binsize=2048))
+    inputs = _noise_inputs(np.random.default_rng(20))
+    with pytest.raises(RuntimeError, match="several roots"):
+        search.run(inputs, on_peaks=lambda ctx: search.run(inputs))
+    search.run(inputs)
