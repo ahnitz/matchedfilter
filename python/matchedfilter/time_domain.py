@@ -14,7 +14,7 @@ from . import _calibration, _config
 from . import _settings, _trial
 from ._choice import _autotune_enabled, playing, _log_autotune
 from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (public here)
-from ._windows import MAX_BINSIZE, _normalize_windows, _window_layout, _window_bin_phases
+from ._windows import MAX_BINSIZE, _fewest_blocks, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from ._hierarchical import HOLDS
@@ -2606,7 +2606,8 @@ class TimeDomainFilterBank:
         (block starts, per-block copy-out bounds or None, the runs it fills, the flat
         [a0, b0, a1, b1, ...] edges of the runs it clears). Cached per group for a few
         recent (S, W, support): a search asks the same each chunk."""
-        key = (S, W.tobytes(), None if support is None else support.tobytes())
+        keeping = self.__dict__.get("_keeps_series", False)
+        key = (S, W.tobytes(), None if support is None else support.tobytes(), keeping)
         cache = g.__dict__.setdefault('_windows_layouts', OrderedDict())
         hit_ = cache.get(key)
         if hit_ is not None:
@@ -2627,6 +2628,19 @@ class TimeDomainFilterBank:
                 hit = j < W.shape[0]
                 hit[hit] = W[j[hit], 0] < b1[hit]
                 st = st[hit]
+                # The series' own grid of blocks, from its first sample, meets a short window
+                # anywhere: the 8 s a low-latency update computes of a middle filter took three
+                # 16384-sample blocks where two hold it. Blocks laid from the windows are used
+                # where that saves a sixteenth of them or more; over long windows, and where
+                # calls share the blocks of a kept series, the grid stays.
+                if cplan._gpu is None and st.size and not keeping:
+                    fewest = _fewest_blocks(W, lo, hi)
+                    if 16 * (st.size - fewest.size) >= st.size:
+                        st = fewest
+                        b0 = st.astype(np.int64) + lo
+                        b1 = np.minimum(st.astype(np.int64) + hi, S)
+                        j = np.searchsorted(W[:, 1], b0, side='right')
+                        hit = np.ones(st.size, dtype=bool)
                 if st.size:
                     c0, c1 = b0[hit], b1[hit]
                     if cplan._gpu is None:
@@ -2989,6 +3003,7 @@ class TimeDomainFilterBank:
         if not (isinstance(series, np.ndarray) and series.ndim == 1
                 and series.dtype in (np.float32, np.complex64) and series.flags.c_contiguous):
             raise ValueError("keep_series takes a 1-D C-contiguous float32 or complex64 array")
+        self._keeps_series = True               # its calls share blocks (_windows_layout)
         for g in self._groups:
             mf = getattr(g.get_correlation_plan(), "_mf", None)
             if mf is not None:
@@ -3008,6 +3023,8 @@ class TimeDomainFilterBank:
             groups. Default None: releases all kept series on those groups.
         """
         keep = None if keep_templates is None else {int(t) for t in keep_templates}
+        if keep is None and series is None:
+            self._keeps_series = False
         for g in self._groups:
             if keep is not None and any(int(t) in keep for t in g.template_indices):
                 continue

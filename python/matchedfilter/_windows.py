@@ -84,6 +84,20 @@ def _normalize_windows(windows, S: int) -> np.ndarray:
     return np.asarray(merged, dtype=np.int64)
 
 
+def _fewest_blocks(W: np.ndarray, lo: int, hi: int):
+    """Starts of the fewest blocks whose valid lags [lo, hi) cover the sorted, disjoint windows
+    W: the first block's valid span begins at the first window, and each next one's where the
+    last one's ends or at the next window it does not reach. The spans are disjoint."""
+    starts, done = [], -1
+    for v0, v1 in W.tolist():
+        at = max(v0, done)
+        while at < v1:
+            start = max(0, at - lo)
+            starts.append(start)
+            at = done = start + hi
+    return np.asarray(starts, dtype=np.uintp)
+
+
 def _window_layout(g, W: np.ndarray, S: int):
     """Block entries (start, window start, window end) for normalised windows W.
 

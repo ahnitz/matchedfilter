@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from conftest import usable_gpu
+from matchedfilter import TimeDomainFilterBank
 from matchedfilter.search import _InnerBatch, Inner
 
 
@@ -93,3 +94,41 @@ def test_host_outputs_on_unified_memory_are_one_submission(monkeypatch):
     for s, w, o in zip(series, windows, outs):
         ref = bank.correlate_series(s, windows=w)
         np.testing.assert_array_equal(o, ref)
+
+
+@pytest.mark.parametrize("cplx", [False, True])
+def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
+    """A window meets the series' own grid of blocks anywhere, so a short one straddled a block
+    more than it needs: the blocks are laid from it, with the same output up to rounding. Over
+    a long window, or a series whose spectra are kept for other calls, the grid stays."""
+    from matchedfilter._windows import _fewest_blocks
+    rng = np.random.default_rng(31)
+    n, S, counts = 4096, 1 << 17, np.array([901, 1201])
+    taps = np.zeros((2, 1201), np.complex64 if cplx else np.float32)
+    for row, c in zip(taps, counts):
+        row[:c] = rng.standard_normal(c) + (1j * rng.standard_normal(c) if cplx else 0)
+    x = rng.standard_normal(S).astype(np.float32)
+    x = x if cplx else x.astype(np.complex64)
+
+    def bank():
+        return TimeDomainFilterBank(taps, counts, engine="corr", fft_lengths=(n,))
+    full = bank().correlate_series(x)
+    b = bank()
+    g, = b._groups
+    lo, hi = g.get_correlation_plan().valid
+    step = hi - lo
+    for span in (100, step - 1, step, step + 1, 2 * step - 5):
+        for at in (lo, 3 * step + lo - 40, 5 * step + 700, S - span):
+            W = np.array([[at, at + span]])
+            starts, _, _, _ = b._windows_layout(g, S, W, None)
+            assert len(starts) == -(-span // step)
+            got = b.correlate_series(x, windows=W)
+            np.testing.assert_allclose(got[:, at:at + span], full[:, at:at + span], atol=2e-3)
+            assert not got[:, :at].any() and not got[:, at + span:].any()
+    two = np.array([[9000, 9400], [9000 + step - 10, 9000 + step + 200]])
+    assert _fewest_blocks(two, lo, hi).tolist() == [9000 - lo, 9000 + step - lo]
+    long = np.array([[5000, 5000 + 40 * step]])
+    assert (b._windows_layout(g, S, np.minimum(long, S), None)[0] % step == 0).all()
+    b.keep_series(x)
+    assert (b._windows_layout(g, S, np.array([[3 * step + lo - 40, 3 * step + lo + 40]]), None)[0]
+            % step == 0).all()
