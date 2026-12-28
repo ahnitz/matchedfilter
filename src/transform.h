@@ -43,6 +43,26 @@ void ap_mf_drop_templates(ap_mf_plan *p);
 int  ap_mf_hold_templates(ap_mf_plan *p);
 int  ap_mf_get_template(const ap_mf_plan *p, int t, float *spec);
 
+/* A matched-filter plan that owns its templates but not the rows it runs on (matchfilt.c,
+   mf_rows): the plans a hierarchical plan is made of. ap_mf_bind_rows lends p the calling
+   thread's rows of its shape until ap_mf_unbind_rows, so that a bank's plans run on one set;
+   rows of different slots are different memory, for two plans of one shape loaded at once.
+   Returns 1 when the rows do not hold what p last wrote there (another plan has used them),
+   0 when they do or p has rows already, -1 when they cannot be allocated. Between bindings
+   only calls on p's templates are valid. */
+enum { AP_MF_PLAIN, AP_MF_PAIRBATCH, AP_MF_PAIRBATCH_SPARSE };
+ap_mf_plan *ap_mf_create_borrowing(size_t n, int ndata, int ntmpl, int kind);
+int  ap_mf_bind_rows(ap_mf_plan *p, int slot);
+void ap_mf_unbind_rows(ap_mf_plan *p);
+/* Free the calling thread's rows; no plan may be bound to them. */
+void ap_mf_trim_rows(void);
+
+/* The bound rows' space for a hierarchical tier's own band-sliced Q15 data (ap_q15_data_band_on):
+   [nd][2n+32] rows with a scale each, and the pair screen's scratch. NULL when it cannot be
+   allocated. */
+typedef struct { int16_t *rows; float *scale; void *scratch; } ap_mf_q15_band;
+ap_mf_q15_band *ap_mf_q15_band_rows(ap_mf_plan *p, int lanes);
+
 /* The buffers a matched-filter plan's runs of these kinds allocate on first use, allocated
    now (ap_mf_reserve; matchfilt.c): the Q15 screen's quantised copies of both sides
    (ap_mf_q15_screen), the Q15 pair screen's (ap_mf_q15_pairs, ap_mf_q15_pairs_lag), and the

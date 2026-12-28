@@ -12,11 +12,13 @@
 #include <string.h>
 #include <math.h>
 #include <limits.h>
+#include <stdint.h>
 #include "alloc.h"
 #include "env.h"
 #include "matchedfilter.h"
 #include "transform.h"
 #include "q15.h"
+#include "threadstore.h"
 
 /* Unfused product, for a plan whose geometry the fused stage-A loader cannot take
    (p->gmajor 0: see where it is set). It had hand-written AVX-512 and AVX2 variants;
@@ -44,6 +46,34 @@ typedef struct {
   int nslab, slab_cap;
 } mf_kept_series;
 
+/* What a plan runs on besides its templates: the data rows, in each layout a kernel reads, and
+   scratch. Everything past the shape is made on first use except dre, dim, pr, pi and scratch
+   (and a pair-batched plan's lane buffers). A plan used by itself owns one, and its data rows
+   last from one call to the next. The plans inside a hierarchical plan borrow the running
+   thread's for one call at a time (ap_mf_bind_rows): their rows are written afresh by nearly
+   every call, and at a leaf bank's sizes they are several times the size of its templates. */
+typedef struct {
+  size_t n;                   /* the shape: what decides every size below */
+  int nd, pb, w, slot;
+  uint64_t user;              /* the plan whose data the rows hold (its serial) */
+  float *dre,*dim;            /* [nd][n] */
+  float *pr,*pi;              /* scratch for one product, split */
+  float *scratch;             /* interleaved staging for ingest */
+  float *ebr,*ebi;            /* fallback lane-expanded data */
+  float *tsr,*tsi;            /* [n][pb] gathered template group, when needed  */
+  float *dsr,*dsi;            /* [n][pb] gathered data group, for pooled pairs */
+  float *corrbuf;             /* [pb][n] full-output staging for pair batches */
+  ap_peak *pkbuf;             /* [pb][nb] dense results, before placement      */
+  size_t pkcap;
+  float *qds;                 /* [nd] data scale of the Q15 copies */
+  void *qscr;                 /* Q15 kernel scratch */
+  int16_t *qd;                /* [nd][n][3] quantised data, (dr, di, -di) */
+  unsigned char *qdok;        /* [nd] qd's row is current */
+  int16_t *qdm;               /* [nd][2*n+32] contiguous padded rows for gather */
+  unsigned char *qdmok;       /* [nd] qdm's row is current */
+  ap_mf_q15_band band;        /* a hierarchical plan's own band-sliced rows */
+} mf_rows;
+
 struct ap_mf_plan {
   size_t n;
   int nd, nt;
@@ -59,10 +89,11 @@ struct ap_mf_plan {
      transform wants.  Preprocessing is free here - every segment is ingested once
      and used D or T times - so it is done in the layout the hot loop prefers, and
      the product becomes four FMAs with no permutes and no deinterleave. */
-  float *dre,*dim;     /* [nd][n] */
   float *tre,*tim;     /* [nt][n], already conjugated */
-  float *pr,*pi;       /* scratch for one product, split */
-  float *scratch;      /* interleaved staging for ingest */
+  mf_rows *rows;       /* the data rows and scratch it runs on: its own, or while a borrower is
+                          bound (ap_mf_bind_rows) the thread's; NULL otherwise */
+  int borrows;         /* 1 when rows is the thread's */
+  uint64_t serial;     /* names the plan in rows->user; no two plans ever share one */
   /* run_series staging, allocated on first use so a plan that never
      filters a series does not carry 4n floats it will not touch.
      ONE buffer pair serves a whole group: ap_mf_set_data split_stores
@@ -85,13 +116,7 @@ struct ap_mf_plan {
   int pb;                     /* lanes per batch, 0 when not this path */
   int sparse_only;            /* pair-batched tier holding only template-major tmre/tmim */
   int ntpad;                  /* template rows, rounded up to a multiple of pb */
-  float *ebr,*ebi;            /* fallback lane-expanded data */
-  float *tsr,*tsi;            /* [n][pb] gathered template group, when needed  */
-  float *dsr,*dsi;            /* [n][pb] gathered data group, for pooled pairs */
   float *tmre,*tmim;          /* [ntpad][n] template-major copy for stride-1 survivor gathers */
-  float *corrbuf;             /* [pb][n] full-output staging for pair batches */
-  ap_peak *pkbuf;             /* [pb][nb] dense results, before placement      */
-  size_t pkcap;
   /* Optional second layout, created only when an actual call can use it.
      The balanced plan remains available for small sub-ranges and selections. */
   struct ap_mf_plan *pair_alt;
@@ -115,12 +140,8 @@ struct ap_mf_plan {
   int16_t *qtr,*qti;          /* [group][n][qw] quantised templates, conjugated */
   float *qts;                 /* [nt] template scale: t_q = t * qts */
   unsigned char *qtok;        /* [nt] quantised copy current */
-  int16_t *qd;                /* [nd][n][3] quantised data, (dr, di, -di) */
-  float *qds;                 /* [nd] data scale */
-  unsigned char *qdok;        /* [nd] */
-  void *qscr;                 /* kernel scratch */
-  int16_t *qdm, *qtm;         /* [nd][2*n+32], [nt][2*n+32] contiguous padded rows for gather */
-  unsigned char *qdmok, *qtmok;
+  int16_t *qtm;               /* [nt][2*n+32] contiguous padded rows for gather */
+  unsigned char *qtmok;
   /* Series whose block spectra the correlation keeps across calls (ap_mf_keep_series), so
      that calls over other templates of the same series do not transform its blocks again;
      none unless a caller asks. */
@@ -158,9 +179,97 @@ static int alloc_pair(float **a,float **b,size_t bytes){
   return -1;
 }
 
-/* like: the plan whose back end a sub-plan uses (NULL: the active target). */
+static void rows_destroy(mf_rows *r){
+  if(!r) return;
+  void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,r->dsi,
+                  r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
+                  r->band.rows,r->band.scale,r->band.scratch,r};
+  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) ap_free(blocks[i]);
+}
+
+static size_t rows_nbytes(const mf_rows *r){
+  if(!r) return 0;
+  const void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,
+                        r->dsi,r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
+                        r->band.rows,r->band.scale,r->band.scratch,r};
+  size_t total=0;
+  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
+  return total;
+}
+
+/* Rows of plan p's shape, holding no plan's data. */
+static mf_rows *rows_create(const ap_mf_plan *p,int slot){
+  mf_rows *r=calloc(1,sizeof(*r));
+  if(!r) return NULL;
+  const size_t n=p->n, data=(size_t)p->nd*n*sizeof(float), lanes=n*(size_t)p->pb*sizeof(float);
+  r->n=n; r->nd=p->nd; r->pb=p->pb; r->w=p->w; r->slot=slot;
+  r->dre=ap_alloc64(data); r->dim=ap_alloc64(data);
+  r->pr=ap_alloc64(n*sizeof(float)); r->pi=ap_alloc64(n*sizeof(float));
+  r->scratch=ap_alloc64(2*n*sizeof(float));
+  int ok = r->dre && r->dim && r->pr && r->pi && r->scratch;
+  if(ok && p->pb){
+    r->tsr=ap_alloc64(lanes); r->tsi=ap_alloc64(lanes);
+    r->dsr=ap_alloc64(lanes); r->dsi=ap_alloc64(lanes);
+    ok = r->tsr && r->tsi && r->dsr && r->dsi;
+    if(ok && !ap_plan_broadcast_data(p->fft)){
+      r->ebr=ap_alloc64(lanes); r->ebi=ap_alloc64(lanes);
+      ok = r->ebr && r->ebi;
+    }
+  }
+  if(!ok){ rows_destroy(r); return NULL; }
+  return r;
+}
+
+/* The rows this thread lends, one per shape and slot. */
+typedef struct { mf_rows **held; int count, cap; } rows_store;
+static void rows_store_release(rows_store *s){
+  for(int i=0;i<s->count;i++) rows_destroy(s->held[i]);
+  free(s->held);
+  memset(s,0,sizeof(*s));
+}
+AP_THREAD_STORE(rows_store, rows_store, rows_store_release)
+
+int ap_mf_bind_rows(ap_mf_plan *p,int slot){
+  if(!p || !p->borrows || p->rows) return 0;
+  rows_store *s=rows_store_get();
+  if(!s) return -1;
+  mf_rows *r=NULL;
+  for(int i=0;i<s->count && !r;i++){
+    mf_rows *h=s->held[i];
+    if(h->n==p->n && h->nd==p->nd && h->pb==p->pb && h->w==p->w && h->slot==slot) r=h;
+  }
+  if(!r){
+    if(s->count==s->cap){
+      const int cap=s->cap ? 2*s->cap : 8;
+      mf_rows **held=realloc(s->held,(size_t)cap*sizeof(*held));
+      if(!held) return -1;
+      s->held=held; s->cap=cap;
+    }
+    r=rows_create(p,slot);
+    if(!r) return -1;
+    s->held[s->count++]=r;
+  }
+  p->rows=r;
+  if(r->user==p->serial) return 0;
+  r->user=p->serial;
+  if(r->qdok) memset(r->qdok,0,(size_t)r->nd);
+  if(r->qdmok) memset(r->qdmok,0,(size_t)r->nd);
+  return 1;
+}
+
+void ap_mf_trim_rows(void){
+  rows_store *s=rows_store_peek();
+  if(s) rows_store_release(s);
+}
+
+void ap_mf_unbind_rows(ap_mf_plan *p){ if(p && p->borrows) p->rows=NULL; }
+
+static uint64_t last_serial;
+
+/* like: the plan whose back end a sub-plan uses (NULL: the active target). borrows: the plan
+   runs on the thread's rows, bound for each call. */
 static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int sparse_only,
-                             const ap_plan *like){
+                             int borrows, const ap_plan *like){
   if(ndata<1||ntmpl<1||(size_t)ndata>(size_t)INT_MAX/(size_t)ntmpl) return NULL;
   ap_mf_plan *p = calloc(1,sizeof(*p));
   if(!p) return NULL;
@@ -187,7 +296,6 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
   p->tile = 8;
   p->pb = ap_plan_pairbatch(p->fft);
   p->sparse_only = (p->pb && sparse_only) ? 1 : 0;
-  const int broadcast_data = ap_plan_broadcast_data(p->fft);
   /* The pair-batched alternate (run_pairs), where it was measured: every x86 target, up to
      n = 1024 at 16 lanes and 512 at 8 or 4. Zen 5, 8 x 64 pairs, one bin, alternate/base:
      16 lanes (AVX3) 0.35 0.58 0.74 at n = 256 512 1024; 8 lanes 0.62 0.74 (AVX2), 0.73 0.81
@@ -203,11 +311,9 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
   p->allow_pair_alt = 0;
 #endif
   p->ntpad = p->pb ? ((ntmpl + p->pb - 1)/p->pb)*p->pb : ntmpl;
-  p->dre=ap_alloc64((size_t)ndata*n*sizeof(float));
-  p->dim=ap_alloc64((size_t)ndata*n*sizeof(float));
-  p->pr =ap_alloc64(n*sizeof(float));
-  p->pi =ap_alloc64(n*sizeof(float));
-  p->scratch=ap_alloc64(2*n*sizeof(float));
+  p->serial=__atomic_add_fetch(&last_serial,1,__ATOMIC_RELAXED);
+  p->borrows=borrows;
+  if(!borrows) p->rows=rows_create(p,0);
   if(p->sparse_only){
     p->tmre=ap_zalloc64((size_t)p->ntpad*n*sizeof(float));
     p->tmim=ap_zalloc64((size_t)p->ntpad*n*sizeof(float));
@@ -215,26 +321,15 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
     p->tre=ap_alloc64((size_t)p->ntpad*n*sizeof(float));
     p->tim=ap_alloc64((size_t)p->ntpad*n*sizeof(float));
   }
-  if(!p->dre||!p->dim||!p->pr||!p->pi||!p->scratch
-     || (p->sparse_only ? (!p->tmre||!p->tmim) : (!p->tre||!p->tim))){
+  if((!borrows && !p->rows) || (p->sparse_only ? (!p->tmre||!p->tmim) : (!p->tre||!p->tim))){
     ap_mf_destroy(p); return NULL; }
   if(p->pb){
-    if(!broadcast_data){
-      p->ebr=ap_alloc64((size_t)n*p->pb*sizeof(float));
-      p->ebi=ap_alloc64((size_t)n*p->pb*sizeof(float));
-      if(!p->ebr||!p->ebi){ ap_mf_destroy(p); return NULL; }
-    }
     /* The padding rows are transformed like any other lane and their results
        discarded, so they must be finite -- zero, not whatever malloc left. */
     if(p->tre){
       memset(p->tre,0,(size_t)p->ntpad*n*sizeof(float));
       memset(p->tim,0,(size_t)p->ntpad*n*sizeof(float));
     }
-    p->tsr=ap_alloc64((size_t)n*p->pb*sizeof(float));
-    p->tsi=ap_alloc64((size_t)n*p->pb*sizeof(float));
-    p->dsr=ap_alloc64((size_t)n*p->pb*sizeof(float));
-    p->dsi=ap_alloc64((size_t)n*p->pb*sizeof(float));
-    if(!p->tsr||!p->tsi||!p->dsr||!p->dsi){ ap_mf_destroy(p); return NULL; }
     /* tmre/tmim ([ntpad][n]) are materialized lazily on first sparse pair run (mf_ensure_tm)
        unless sparse_only allocated them as the primary template store. */
   }
@@ -242,15 +337,15 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
 }
 
 ap_mf_plan *ap_mf_create(size_t n, int ndata, int ntmpl){
-  return create_mf(n,ndata,ntmpl,0,0,NULL);
+  return create_mf(n,ndata,ntmpl,0,0,0,NULL);
 }
 
 ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl){
-  return create_mf(n,ndata,ntmpl,1,0,NULL);
+  return create_mf(n,ndata,ntmpl,1,0,0,NULL);
 }
 
-ap_mf_plan *ap_mf_create_pairbatch_sparse(size_t n, int ndata, int ntmpl){
-  return create_mf(n,ndata,ntmpl,1,1,NULL);
+ap_mf_plan *ap_mf_create_borrowing(size_t n, int ndata, int ntmpl, int kind){
+  return create_mf(n,ndata,ntmpl,kind!=AP_MF_PLAIN,kind==AP_MF_PAIRBATCH_SPARSE,1,NULL);
 }
 
 static void corr_fwd_invalidate_plan(const ap_mf_plan *p);
@@ -263,25 +358,22 @@ void ap_mf_destroy(ap_mf_plan *p){
   if(p->fft) ap_destroy(p->fft);
   ap_mf_destroy(p->pair_alt);
   ap_free(p->alt_dready); ap_free(p->alt_tready);
-  ap_free(p->dre);ap_free(p->dim);ap_free(p->tre);ap_free(p->tim);
-  ap_free(p->pr);ap_free(p->pi);ap_free(p->scratch);
+  if(!p->borrows) rows_destroy(p->rows);
+  ap_free(p->tre);ap_free(p->tim);
   ap_free(p->sfwd);ap_free(p->sspec);
   if(p->half_fft) ap_destroy(p->half_fft);
   if(p->fwd_cplx_batch) ap_destroy(p->fwd_cplx_batch);
   if(p->fwd_real_batch) ap_destroy(p->fwd_real_batch);
   ap_free(p->bspec);
   ap_free(p->rtw);
-  ap_free(p->ebr);ap_free(p->ebi);ap_free(p->tsr);ap_free(p->tsi);ap_free(p->dsr);ap_free(p->dsi);ap_free(p->pkbuf);
   ap_free(p->tmre);ap_free(p->tmim);
-  ap_free(p->corrbuf);
   if(p->fft_fwd) ap_destroy(p->fft_fwd);
   if(p->fft_fwd_n) ap_destroy(p->fft_fwd_n);
   ap_free(p->twiddles);ap_free(p->sspec_tw);ap_free(p->dif_pkbuf);
   ap_free(p->sfwd_2n);ap_free(p->sspec_2n);
   ap_free(p->sfwd_n);ap_free(p->sspec_n);
   ap_free(p->qtr);ap_free(p->qti);ap_free(p->qts);ap_free(p->qtok);
-  ap_free(p->qd);ap_free(p->qds);ap_free(p->qdok);ap_free(p->qscr);
-  ap_free(p->qdm);ap_free(p->qtm);ap_free(p->qdmok);ap_free(p->qtmok);
+  ap_free(p->qtm);ap_free(p->qtmok);
   ap_free(p);
 }
 
@@ -290,12 +382,12 @@ void ap_mf_destroy(ap_mf_plan *p){
 size_t ap_mf_nbytes(const ap_mf_plan *p){
   if(!p) return 0;
   const void *blocks[]={
-    p,p->alt_dready,p->alt_tready,p->dre,p->dim,p->tre,p->tim,p->pr,p->pi,p->scratch,
-    p->sfwd,p->sspec,p->bspec,p->rtw,p->ebr,p->ebi,p->tsr,p->tsi,p->dsr,p->dsi,p->pkbuf,
-    p->tmre,p->tmim,p->corrbuf,p->twiddles,p->sspec_tw,p->dif_pkbuf,p->sfwd_2n,p->sspec_2n,
-    p->sfwd_n,p->sspec_n,p->qtr,p->qti,p->qts,p->qtok,p->qd,p->qds,p->qdok,p->qscr,
-    p->qdm,p->qtm,p->qdmok,p->qtmok};
-  size_t total=0;
+    p,p->alt_dready,p->alt_tready,p->tre,p->tim,
+    p->sfwd,p->sspec,p->bspec,p->rtw,
+    p->tmre,p->tmim,p->twiddles,p->sspec_tw,p->dif_pkbuf,p->sfwd_2n,p->sspec_2n,
+    p->sfwd_n,p->sspec_n,p->qtr,p->qti,p->qts,p->qtok,
+    p->qtm,p->qtmok};
+  size_t total=p->borrows ? 0 : rows_nbytes(p->rows);
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
   const ap_plan *plans[]={p->fft,p->half_fft,p->fwd_cplx_batch,p->fwd_real_batch,p->fft_fwd,
                           p->fft_fwd_n};
@@ -304,14 +396,12 @@ size_t ap_mf_nbytes(const ap_mf_plan *p){
   return total+ap_mf_kept_bytes(p)+ap_mf_nbytes(p->pair_alt);
 }
 
-/* Free the quantised copies of both sides (the Q15 screen's): they are made again from the
+/* Free the quantised copies of the templates (the Q15 screen's): they are made again from the
    float copies on first use. */
 static void q15_forget(ap_mf_plan *p){
   ap_free(p->qtr);ap_free(p->qti);ap_free(p->qts);ap_free(p->qtok);
-  ap_free(p->qd);ap_free(p->qds);ap_free(p->qdok);ap_free(p->qscr);
-  ap_free(p->qdm);ap_free(p->qtm);ap_free(p->qdmok);ap_free(p->qtmok);
-  p->qtr=p->qti=NULL; p->qts=NULL; p->qtok=NULL; p->qd=NULL; p->qds=NULL; p->qdok=NULL;
-  p->qscr=NULL; p->qdm=p->qtm=NULL; p->qdmok=p->qtmok=NULL;
+  ap_free(p->qtm);ap_free(p->qtmok);
+  p->qtr=p->qti=NULL; p->qts=NULL; p->qtok=NULL; p->qtm=NULL; p->qtmok=NULL;
   p->qw=0;
 }
 
@@ -406,9 +496,9 @@ static size_t ap_mf_nbins_phased(const ap_mf_plan *p, size_t binsize, size_t sta
 
 int ap_mf_set_data(ap_mf_plan *p, int d, const float *spec){
   if(!p||d<0||d>=p->nd) return -1;
-  if(p->qdok) p->qdok[d]=0;
-  if(p->qdmok) p->qdmok[d]=0;
-  ap_split_store_on(p->fft, spec, p->dre+(size_t)d*p->n, p->dim+(size_t)d*p->n, p->n, 0,
+  if(p->rows->qdok) p->rows->qdok[d]=0;
+  if(p->rows->qdmok) p->rows->qdmok[d]=0;
+  ap_split_store_on(p->fft, spec, p->rows->dre+(size_t)d*p->n, p->rows->dim+(size_t)d*p->n, p->n, 0,
                     p->gmajor?p->n1:0, p->n2, p->w);
   if(p->pair_alt){
     ap_mf_set_data(p->pair_alt,d,spec);
@@ -455,25 +545,25 @@ static void restore_spectrum(ap_mf_plan *p,const float *re,const float *im,int c
       size_t a=k%(size_t)p->n1, b=k/(size_t)p->n1;
       j=(a/p->w)*p->n2*p->w+b*p->w+a%p->w;
     }
-    p->scratch[2*k]=re[j];
-    p->scratch[2*k+1]=conj ? -im[j] : im[j];
+    p->rows->scratch[2*k]=re[j];
+    p->rows->scratch[2*k+1]=conj ? -im[j] : im[j];
   }
 }
 
 static ap_mf_plan *pair_alternate(ap_mf_plan *p,int d0,int nd,int t0,int nt){
   if(!p->pair_alt){
-    ap_mf_plan *q=create_mf(p->n,p->nd,p->nt,1,0,p->fft);  /* on the plan's own kernel */
+    ap_mf_plan *q=create_mf(p->n,p->nd,p->nt,1,0,0,p->fft);  /* on the plan's own kernel */
     unsigned char *dr=calloc((size_t)p->nd,1), *tr=calloc((size_t)p->nt,1);
     if(!q || !dr || !tr){ ap_mf_destroy(q); ap_free(dr); ap_free(tr); return NULL; }
     p->pair_alt=q; p->alt_dready=dr; p->alt_tready=tr;
   }
   for(int d=d0;d<d0+nd;d++) if(!p->alt_dready[d]){
-    restore_spectrum(p,p->dre+(size_t)d*p->n,p->dim+(size_t)d*p->n,0);
-    ap_mf_set_data(p->pair_alt,d,p->scratch); p->alt_dready[d]=1;
+    restore_spectrum(p,p->rows->dre+(size_t)d*p->n,p->rows->dim+(size_t)d*p->n,0);
+    ap_mf_set_data(p->pair_alt,d,p->rows->scratch); p->alt_dready[d]=1;
   }
   for(int t=t0;t<t0+nt;t++) if(!p->alt_tready[t]){
     restore_spectrum(p,p->tre+(size_t)t*p->n,p->tim+(size_t)t*p->n,1);
-    ap_mf_set_template(p->pair_alt,t,p->scratch); p->alt_tready[t]=1;
+    ap_mf_set_template(p->pair_alt,t,p->rows->scratch); p->alt_tready[t]=1;
   }
   return p->pair_alt;
 }
@@ -605,8 +695,8 @@ static inline void gather_data_batch(float * restrict dsr, float * restrict dsi,
 
   for(int l=0; l<cnt; l++){
     const int d = d0 + dsel[tt+l];
-    drp[l] = p->dre + (size_t)d * n;
-    dip[l] = p->dim + (size_t)d * n;
+    drp[l] = p->rows->dre + (size_t)d * n;
+    dip[l] = p->rows->dim + (size_t)d * n;
   }
 
   ap_lanes_transpose_on(p->fft, dsr, drp, cnt, n, W);
@@ -624,11 +714,11 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
   const size_t n=p->n, nb=ap_bin_count(binsize,start,end,row_phase(p,d0));
   const int W=p->pb;
   unsigned lph[AP_MAX_LANES];
-  if(p->pkcap < (size_t)2*W*nb){
-    ap_free(p->pkbuf);
-    p->pkbuf=ap_alloc64((size_t)2*W*nb*sizeof(ap_peak));
-    if(!p->pkbuf){ p->pkcap=0; return -1; }
-    p->pkcap=(size_t)2*W*nb;
+  if(p->rows->pkcap < (size_t)2*W*nb){
+    ap_free(p->rows->pkbuf);
+    p->rows->pkbuf=ap_alloc64((size_t)2*W*nb*sizeof(ap_peak));
+    if(!p->rows->pkbuf){ p->rows->pkcap=0; return -1; }
+    p->rows->pkcap=(size_t)2*W*nb;
   }
   int total=0;
   /* Template-outer when the data needs no per-lane expansion: each template
@@ -637,7 +727,7 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
      the same either way; only the order of the calls changes.  Measured on the
      hierarchical coarse pass (2026-10): the gain grows once a group's coarse
      templates outgrow L2. */
-  if(!p->ebr && nd>1){
+  if(!p->rows->ebr && nd>1){
     for(int tt=0; tt<nt; tt+=W){
       const int cnt=(nt-tt<W)?nt-tt:W;
       const int base=t0+tt;
@@ -646,20 +736,20 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
         Tr=p->tre+(size_t)(base/W)*n*W;
         Ti=p->tim+(size_t)(base/W)*n*W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, NULL, tt, cnt);
-        Tr=p->tsr; Ti=p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, NULL, tt, cnt);
+        Tr=p->rows->tsr; Ti=p->rows->tsi;
       }
       for(int d=0;d<nd;d++){
-        const float *Dr=p->dre+(size_t)(d0+d)*n, *Di=p->dim+(size_t)(d0+d)*n;
+        const float *Dr=p->rows->dre+(size_t)(d0+d)*n, *Di=p->rows->dim+(size_t)(d0+d)*n;
         if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr,Ti,cnt,binsize,threshold,
-                                p->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
+                                p->rows->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
           return -1;
         for(int l=0;l<cnt;l++){
           const int t = tt+l;
           const size_t row=(size_t)d*nt+t;
           int c=0;
           for(size_t j=0;j<nb;j++){
-            const ap_peak pk=p->pkbuf[(size_t)l*nb+j];
+            const ap_peak pk=p->rows->pkbuf[(size_t)l*nb+j];
             peaks[row*nb+j]=pk;
             if(pk.index>=0) c++;
           }
@@ -671,14 +761,14 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
     return total;
   }
   for(int d=0;d<nd;d++){
-    const float *Dr=p->dre+(size_t)(d0+d)*n, *Di=p->dim+(size_t)(d0+d)*n;
-    if(p->ebr){
+    const float *Dr=p->rows->dre+(size_t)(d0+d)*n, *Di=p->rows->dim+(size_t)(d0+d)*n;
+    if(p->rows->ebr){
       for(size_t k=0;k<n;k++){
         const float a=Dr[k], b=Di[k];
-        float *er=p->ebr+k*W, *ei=p->ebi+k*W;
+        float *er=p->rows->ebr+k*W, *ei=p->rows->ebi+k*W;
         for(int l=0;l<W;l++){ er[l]=a; ei[l]=b; }
       }
-      Dr=p->ebr; Di=p->ebi;
+      Dr=p->rows->ebr; Di=p->rows->ebi;
     }
     int tt=0;
     for(; tt+2*W<=nt; tt+=2*W){
@@ -691,23 +781,23 @@ static int run_pairs_pb(ap_mf_plan *p, int d0, int nd, int t0, int nt,
         Tr1=p->tre+(size_t)(base1/W)*n*W;
         Ti1=p->tim+(size_t)(base1/W)*n*W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, NULL, tt, W);
-        Tr0=p->tsr; Ti0=p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, NULL, tt, W);
+        Tr0=p->rows->tsr; Ti0=p->rows->tsi;
         if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr0,Ti0,W,binsize,threshold,
-                                p->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
+                                p->rows->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
           return -1;
-        gather_template_batch(p->tsr, p->tsi, p, t0, NULL, tt+W, W);
-        Tr1=p->tsr; Ti1=p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, NULL, tt+W, W);
+        Tr1=p->rows->tsr; Ti1=p->rows->tsi;
         if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr1,Ti1,W,binsize,threshold,
-                                p->pkbuf+(size_t)W*nb,AP_BACKWARD,start,end,
+                                p->rows->pkbuf+(size_t)W*nb,AP_BACKWARD,start,end,
                                 lane_phases(p,d0+d,lph))<0) return -1;
         goto place_peaks;
       }
       if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr0,Ti0,W,binsize,threshold,
-                              p->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
+                              p->rows->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
         return -1;
       if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr1,Ti1,W,binsize,threshold,
-                              p->pkbuf+(size_t)W*nb,AP_BACKWARD,start,end,
+                              p->rows->pkbuf+(size_t)W*nb,AP_BACKWARD,start,end,
                               lane_phases(p,d0+d,lph))<0) return -1;
 place_peaks:
       for(int l=0;l<2*W;l++){
@@ -715,7 +805,7 @@ place_peaks:
         const size_t row=(size_t)d*nt+t;
         int c=0;
         for(size_t j=0;j<nb;j++){
-          const ap_peak pk=p->pkbuf[(size_t)l*nb+j];
+          const ap_peak pk=p->rows->pkbuf[(size_t)l*nb+j];
           peaks[row*nb+j]=pk;
           if(pk.index>=0) c++;
         }
@@ -731,18 +821,18 @@ place_peaks:
         Tr=p->tre+(size_t)(base/W)*n*W;
         Ti=p->tim+(size_t)(base/W)*n*W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, NULL, tt, cnt);
-        Tr=p->tsr; Ti=p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, NULL, tt, cnt);
+        Tr=p->rows->tsr; Ti=p->rows->tsi;
       }
       if(ap_binmax_prod_batch_peaks(p->fft,Dr,Di,Tr,Ti,cnt,binsize,threshold,
-                              p->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
+                              p->rows->pkbuf,AP_BACKWARD,start,end,lane_phases(p,d0+d,lph))<0)
         return -1;
       for(int l=0;l<cnt;l++){
         const int t = tt+l;
         const size_t row=(size_t)d*nt+t;
         int c=0;
         for(size_t j=0;j<nb;j++){
-          const ap_peak pk=p->pkbuf[(size_t)l*nb+j];
+          const ap_peak pk=p->rows->pkbuf[(size_t)l*nb+j];
           peaks[row*nb+j]=pk;
           if(pk.index>=0) c++;
         }
@@ -791,7 +881,7 @@ static int run_pairs(ap_mf_plan *p, int d0, int nd, int t0, int nt,
     for(int dt=0;dt<nd;dt+=tile) for(int tt=0;tt<nt;tt+=tile){
       const int dend=(nd-dt<tile)?nd:dt+tile, tend=(nt-tt<tile)?nt:tt+tile;
       for(int d=dt;d<dend;d++){
-        const float *Dr=p->dre+(size_t)(d0+d)*n, *Di=p->dim+(size_t)(d0+d)*n;
+        const float *Dr=p->rows->dre+(size_t)(d0+d)*n, *Di=p->rows->dim+(size_t)(d0+d)*n;
         ap_peak *pk_row = peaks + (size_t)d * nt + tt;
         int *cnt_row = counts ? (counts + (size_t)d * nt + tt) : NULL;
         for(int j=tt;j<tend;j++, pk_row++){
@@ -811,7 +901,7 @@ static int run_pairs(ap_mf_plan *p, int d0, int nd, int t0, int nt,
   for(int dt=0;dt<nd;dt+=tile) for(int tt=0;tt<nt;tt+=tile){
    const int dend=(nd-dt<tile)?nd:dt+tile, tend=(nt-tt<tile)?nt:tt+tile;
    for(int d=dt;d<dend;d++){
-    const float *Dr=p->dre+(size_t)(d0+d)*n, *Di=p->dim+(size_t)(d0+d)*n;
+    const float *Dr=p->rows->dre+(size_t)(d0+d)*n, *Di=p->rows->dim+(size_t)(d0+d)*n;
     for(int j=tt;j<tend;j++){
       const int t = j;
       const float *Hr=p->tre+(size_t)(t0+t)*n, *Hi=p->tim+(size_t)(t0+t)*n;
@@ -824,8 +914,8 @@ static int run_pairs(ap_mf_plan *p, int d0, int nd, int t0, int nt,
                      peaks+row*nb,1,start,end,one_phase(p,d0+d)) : -1;
       if(r>=0) for(size_t b=0;b<nb;b++) if(peaks[row*nb+b].index>=0) c++;
       if(r<0){
-        mulspec(Dr,Di,Hr,Hi,p->pr,p->pi,n);
-        r = ap_binmax_split(p->fft,p->pr,p->pi,binsize,threshold,
+        mulspec(Dr,Di,Hr,Hi,p->rows->pr,p->rows->pi,n);
+        r = ap_binmax_split(p->fft,p->rows->pr,p->rows->pi,binsize,threshold,
                             peaks+row*nb,&c,AP_BACKWARD,start,end,one_phase(p,d0+d));
       }
       if(r<0) return -1;
@@ -859,15 +949,15 @@ int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
   if(p->pb){
     const size_t n=p->n; const int W=p->pb;
     for(int d=0;d<nd;d++){
-      const float *Dr=p->dre+(size_t)(d0+d)*n, *Di=p->dim+(size_t)(d0+d)*n;
-      if(p->ebr){
+      const float *Dr=p->rows->dre+(size_t)(d0+d)*n, *Di=p->rows->dim+(size_t)(d0+d)*n;
+      if(p->rows->ebr){
         for(size_t k=0;k<n;k++){
           const float a=Dr[k],b=Di[k];
           for(int l=0;l<W;l++){
-            p->ebr[k*W+l]=a; p->ebi[k*W+l]=b;
+            p->rows->ebr[k*W+l]=a; p->rows->ebi[k*W+l]=b;
           }
         }
-        Dr=p->ebr; Di=p->ebi;
+        Dr=p->rows->ebr; Di=p->rows->ebi;
       }
       for(int tt=0;tt<nt;tt+=W){
         const int cnt=nt-tt<W?nt-tt:W;
@@ -877,8 +967,8 @@ int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
           Tr=p->tre+(size_t)(base/W)*n*W;
           Ti=p->tim+(size_t)(base/W)*n*W;
         } else {
-          gather_template_batch(p->tsr, p->tsi, p, base, NULL, 0, cnt);
-          Tr=p->tsr; Ti=p->tsi;
+          gather_template_batch(p->rows->tsr, p->rows->tsi, p, base, NULL, 0, cnt);
+          Tr=p->rows->tsr; Ti=p->rows->tsi;
         }
         float *dst=out+2*((size_t)d*nt+tt)*n;
         if(ap_corr_prod_batch(p->fft,Dr,Di,Tr,Ti,cnt,dst)) return -1;
@@ -892,8 +982,8 @@ int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
     const int dend=(nd-dt<tile)?nd:dt+tile;
     const int tend=(nt-tt<tile)?nt:tt+tile;
     for(int d=dt;d<dend;d++){
-      const float *dr=p->dre+(size_t)(d0+d)*n;
-      const float *di=p->dim+(size_t)(d0+d)*n;
+      const float *dr=p->rows->dre+(size_t)(d0+d)*n;
+      const float *di=p->rows->dim+(size_t)(d0+d)*n;
       for(int t=tt;t<tend;t++){
         const float *tr=p->tre+(size_t)(t0+t)*n;
         const float *ti=p->tim+(size_t)(t0+t)*n;
@@ -901,8 +991,8 @@ int ap_mf_correlate(ap_mf_plan *p,int d0,int nd,int t0,int nt,float *out){
         if(p->gmajor){
           if(ap_corr_prod(p->fft,dr,di,tr,ti,dst)) return -1;
         } else {
-          mulspec(dr,di,tr,ti,p->pr,p->pi,n);
-          if(ap_corr_split(p->fft,p->pr,p->pi,dst)) return -1;
+          mulspec(dr,di,tr,ti,p->rows->pr,p->rows->pi,n);
+          if(ap_corr_split(p->fft,p->rows->pr,p->rows->pi,dst)) return -1;
         }
       }
     }
@@ -998,12 +1088,12 @@ static int series_spectra(ap_mf_plan *p,const float *series,size_t nseries,
     size_t have=start<nseries?nseries-start:0;
     if(have>n) have=n;
     if(p->gmajor && !p->pair_alt){
-      if(p->qdok) p->qdok[j]=0;
+      if(p->rows->qdok) p->rows->qdok[j]=0;
       ap_fft_forward_scaled_gm(p->fft,have ? series+2*start : series,2*have,1,inv,
-                               p->dre+(size_t)j*n,p->dim+(size_t)j*n,p->scratch);
+                               p->rows->dre+(size_t)j*n,p->rows->dim+(size_t)j*n,p->rows->scratch);
     }else{
-      ap_fft_forward_scaled(p->fft,have ? series+2*start : series,2*have,1,inv,p->scratch);
-      if(ap_mf_set_data(p,j,p->scratch)) return -1;
+      ap_fft_forward_scaled(p->fft,have ? series+2*start : series,2*have,1,inv,p->rows->scratch);
+      if(ap_mf_set_data(p,j,p->rows->scratch)) return -1;
     }
   }
   return 0;
@@ -1035,7 +1125,6 @@ int ap_mf_correlate_series(ap_mf_plan *p,const float *series,size_t nseries,
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #endif
-#include <stdint.h>
 #include <unistd.h>
 /* The last-level cache of this CPU, from the OS: sysconf (glibc reads cpuid), else Linux
    sysfs (index3, then index2), else macOS sysctl. 0 when the OS does not say: then nothing
@@ -1374,9 +1463,9 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
   const size_t llc = llc_bytes();
   const size_t cache_lim = llc >= (16u<<20) ? llc/2 : (12u<<20);
   const int stream = llc && (size_t)nt*span_sum*8u > (llc/2);
-  if(W && !p->corrbuf){
-    p->corrbuf=ap_alloc64(2*(size_t)W*n*sizeof(float));
-    if(!p->corrbuf) return -1;
+  if(W && !p->rows->corrbuf){
+    p->rows->corrbuf=ap_alloc64(2*(size_t)W*n*sizeof(float));
+    if(!p->rows->corrbuf) return -1;
   }
   ap_plan *fb=ensure_fwd_batch(p,p->real_series);
   const int W_fb=fb?ap_plan_lanes(fb):0;
@@ -1525,10 +1614,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
               ap_split_store_on(p->fft, p->sspec, dr_b, di_b, n, 0, gm_n1, p->n2, p->w);
             }else if(p->gmajor){
               ap_fft_forward_scaled_gm(p->fft, series + 2 * start, 2 * have, 1, inv,
-                                       dr_b, di_b, p->scratch);
+                                       dr_b, di_b, p->rows->scratch);
             }else{
-              ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->scratch);
-              ap_split_store_on(p->fft, p->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
+              ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->rows->scratch);
+              ap_split_store_on(p->fft, p->rows->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
             }
             if(kept_add(kept, start, spec)) err = -1;
           }
@@ -1562,10 +1651,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
               ap_split_store_on(p->fft, p->sspec, dr_b, di_b, n, 0, gm_n1, p->n2, p->w);
             }else if(p->gmajor){
               ap_fft_forward_scaled_gm(p->fft, series + 2 * start, 2 * have, 1, inv,
-                                       dr_b, di_b, p->scratch);
+                                       dr_b, di_b, p->rows->scratch);
             }else{
-              ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->scratch);
-              ap_split_store_on(p->fft, p->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
+              ap_fft_forward_scaled(p->fft, series + 2 * start, 2 * have, 1, inv, p->rows->scratch);
+              ap_split_store_on(p->fft, p->rows->scratch, dr_b, di_b, n, 0, 0, p->n2, p->w);
             }
           }
         }
@@ -1617,7 +1706,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                              p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
                                              n, kt, blo, end,
                                              out + 2 * ((size_t)t * nseries + start + blo),
-                                             2 * nseries, p->scratch, stream)){
+                                             2 * nseries, p->rows->scratch, stream)){
                   err = -1; break;
                 }
               }
@@ -1633,12 +1722,12 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
             if(W){
               const size_t bytes = 2 * (end - blo) * sizeof(float);
               const float *Dr = bdr[b], *Di = bdi[b];
-              if(p->ebr){
+              if(p->rows->ebr){
                 for(size_t k = 0; k < n; k++){
                   const float a = Dr[k], bv = Di[k];
-                  for(int l = 0; l < W; l++){ p->ebr[k * W + l] = a; p->ebi[k * W + l] = bv; }
+                  for(int l = 0; l < W; l++){ p->rows->ebr[k * W + l] = a; p->rows->ebi[k * W + l] = bv; }
                 }
-                Dr = p->ebr; Di = p->ebi;
+                Dr = p->rows->ebr; Di = p->rows->ebi;
               }
               for(int tt = 0; tt < nt; tt += W){
                 const int cnt = nt - tt < W ? nt - tt : W;
@@ -1648,14 +1737,14 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                   Tr = p->tre + (size_t)(base / W) * n * W;
                   Ti = p->tim + (size_t)(base / W) * n * W;
                 }else{
-                  gather_template_batch(p->tsr, p->tsi, p, base, NULL, 0, cnt);
-                  Tr = p->tsr; Ti = p->tsi;
+                  gather_template_batch(p->rows->tsr, p->rows->tsi, p, base, NULL, 0, cnt);
+                  Tr = p->rows->tsr; Ti = p->rows->tsi;
                 }
-                if(ap_corr_prod_batch(p->fft, Dr, Di, Tr, Ti, cnt, p->corrbuf)){
+                if(ap_corr_prod_batch(p->fft, Dr, Di, Tr, Ti, cnt, p->rows->corrbuf)){
                   err = -1; break;
                 }
                 for(int t = 0; t < cnt; t++){
-                  const float *csrc = p->corrbuf + 2 * ((size_t)t * n + blo);
+                  const float *csrc = p->rows->corrbuf + 2 * ((size_t)t * n + blo);
                   out_copy(out + 2 * ((size_t)(tt + t) * nseries + start + blo), csrc, bytes, stream);
                 }
               }
@@ -1667,7 +1756,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                              p->tre + (size_t)(t0 + t) * n, p->tim + (size_t)(t0 + t) * n,
                                              n, kt, blo, end,
                                              out + 2 * ((size_t)t * nseries + start + blo),
-                                             2 * nseries, p->scratch, stream)){
+                                             2 * nseries, p->rows->scratch, stream)){
                   err = -1; break;
                 }
                 t += kt;
@@ -1742,10 +1831,10 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
         const size_t start=starts[b0+d];
         const size_t blo=bounds?bounds[2*(b0+d)]:lo, bhi=bounds?bounds[2*(b0+d)+1]:hi;
         if(start>=nseries||blo>=nseries-start) continue;
-        float *dr_s=use_tile ? (tdr+(size_t)scnt*n) : p->dre;
-        float *di_s=use_tile ? (tdi+(size_t)scnt*n) : p->dim;
+        float *dr_s=use_tile ? (tdr+(size_t)scnt*n) : p->rows->dre;
+        float *di_s=use_tile ? (tdi+(size_t)scnt*n) : p->rows->dim;
         if(!use_tile){
-          if(p->qdok) p->qdok[0]=0;
+          if(p->rows->qdok) p->rows->qdok[0]=0;
           if(p->alt_dready) p->alt_dready[0]=0;
         }
         if(use_fb){
@@ -1757,7 +1846,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
           ap_split_store_on(p->fft,p->sspec,dr_s,di_s,n,0,p->n1,p->n2,p->w);
         }else{
           size_t have=nseries-start; if(have>n) have=n;
-          ap_fft_forward_scaled_gm(p->fft,series+2*start,2*have,1,inv,dr_s,di_s,p->scratch);
+          ap_fft_forward_scaled_gm(p->fft,series+2*start,2*have,1,inv,dr_s,di_s,p->rows->scratch);
         }
         if(!use_tile){
           const size_t end=bhi<nseries-start?bhi:nseries-start;
@@ -1768,7 +1857,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                          p->tre+(size_t)(t0+t)*n,p->tim+(size_t)(t0+t)*n,
                                          n,kt,blo,end,
                                          out+2*((size_t)t*nseries+start+blo),
-                                         2*nseries,p->scratch,stream))
+                                         2*nseries,p->rows->scratch,stream))
               return -1;
             t+=kt;
           }
@@ -1788,7 +1877,7 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
                                          p->tre+(size_t)(t0+t)*n,p->tim+(size_t)(t0+t)*n,
                                          n,kt,d_blo[s],d_end[s],
                                          out+2*((size_t)t*nseries+d_start[s]+d_blo[s]),
-                                         2*nseries,p->scratch,stream))
+                                         2*nseries,p->rows->scratch,stream))
               return -1;
           }
           t+=kt;
@@ -1819,14 +1908,14 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
       const int slot=use_fb?0:d;
       const size_t end=bhi<nseries-start?bhi:nseries-start;
       const size_t bytes=2*(end-blo)*sizeof(float);
-      const float *Dr=p->dre+(size_t)slot*n, *Di=p->dim+(size_t)slot*n;
+      const float *Dr=p->rows->dre+(size_t)slot*n, *Di=p->rows->dim+(size_t)slot*n;
       if(W){
-        if(p->ebr){
+        if(p->rows->ebr){
           for(size_t k=0;k<n;k++){
             const float a=Dr[k],b=Di[k];
-            for(int l=0;l<W;l++){p->ebr[k*W+l]=a;p->ebi[k*W+l]=b;}
+            for(int l=0;l<W;l++){p->rows->ebr[k*W+l]=a;p->rows->ebi[k*W+l]=b;}
           }
-          Dr=p->ebr; Di=p->ebi;
+          Dr=p->rows->ebr; Di=p->rows->ebi;
         }
         for(int tt=0;tt<nt;tt+=W){
           const int cnt=nt-tt<W?nt-tt:W;
@@ -1836,13 +1925,13 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
             Tr=p->tre+(size_t)(base/W)*n*W;
             Ti=p->tim+(size_t)(base/W)*n*W;
           }else{
-            gather_template_batch(p->tsr, p->tsi, p, base, NULL, 0, cnt);
-            Tr=p->tsr; Ti=p->tsi;
+            gather_template_batch(p->rows->tsr, p->rows->tsi, p, base, NULL, 0, cnt);
+            Tr=p->rows->tsr; Ti=p->rows->tsi;
           }
-          if(ap_corr_prod_batch(p->fft,Dr,Di,Tr,Ti,cnt,p->corrbuf)) return -1;
+          if(ap_corr_prod_batch(p->fft,Dr,Di,Tr,Ti,cnt,p->rows->corrbuf)) return -1;
           for(int t=0;t<cnt;t++)
             out_copy(out+2*((size_t)(tt+t)*nseries+start+blo),
-                     p->corrbuf+2*((size_t)t*n+blo),bytes,stream);
+                     p->rows->corrbuf+2*((size_t)t*n+blo),bytes,stream);
         }
       }else{
         for(int t=0;t<nt;t++){
@@ -1850,11 +1939,11 @@ int ap_mf_correlate_series_continuous(ap_mf_plan *p,const float *series,
           const float *ti=p->tim+(size_t)(t0+t)*n;
           float *tdst=out+2*((size_t)t*nseries+start+blo);
           if(p->gmajor){
-            if(ap_corr_prod_window(p->fft,Dr,Di,tr,ti,blo,end,tdst,p->scratch,stream)) return -1;
+            if(ap_corr_prod_window(p->fft,Dr,Di,tr,ti,blo,end,tdst,p->rows->scratch,stream)) return -1;
           }else{
-            mulspec(Dr,Di,tr,ti,p->pr,p->pi,n);
-            if(ap_corr_split(p->fft,p->pr,p->pi,p->scratch)) return -1;
-            out_copy(tdst,p->scratch+2*blo,bytes,stream);
+            mulspec(Dr,Di,tr,ti,p->rows->pr,p->rows->pi,n);
+            if(ap_corr_split(p->fft,p->rows->pr,p->rows->pi,p->rows->scratch)) return -1;
+            out_copy(tdst,p->rows->scratch+2*blo,bytes,stream);
           }
         }
       }
@@ -2159,16 +2248,16 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
   const size_t n = p->n, nb = ap_bin_count(binsize, start, end, row_phase(p, d0 + dsel[0]));
   const int W = p->pb;
   unsigned lph[AP_MAX_LANES];
-  if(p->pkcap < (size_t)W * nb){
-    ap_free(p->pkbuf);
-    p->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
-    if(!p->pkbuf){ p->pkcap = 0; return -1; }
-    p->pkcap = (size_t)W * nb;
+  if(p->rows->pkcap < (size_t)W * nb){
+    ap_free(p->rows->pkbuf);
+    p->rows->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
+    if(!p->rows->pkbuf){ p->rows->pkcap = 0; return -1; }
+    p->rows->pkcap = (size_t)W * nb;
   }
   int total = 0;
   for(int tt = 0; tt < npairs; tt += W){
     const int cnt = (npairs - tt < W) ? npairs - tt : W;
-    int same_data = !p->ebr;
+    int same_data = !p->rows->ebr;
     const int base = t0 + tsel[tt];
     int packed_templates = (p->tre != NULL) && base % W == 0;
     for(int l = 1; l < cnt; l++){
@@ -2183,12 +2272,12 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
         Tr = p->tre + (size_t)(base/W)*n*W;
         Ti = p->tim + (size_t)(base/W)*n*W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, tsel, tt, cnt);
-        Tr = p->tsr; Ti = p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, tsel, tt, cnt);
+        Tr = p->rows->tsr; Ti = p->rows->tsi;
       }
       const size_t off = (size_t)(d0+dsel[tt])*n;
-      if(ap_binmax_prod_batch_peaks(p->fft, p->dre+off, p->dim+off, Tr, Ti, cnt,
-                                    binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+      if(ap_binmax_prod_batch_peaks(p->fft, p->rows->dre+off, p->rows->dim+off, Tr, Ti, cnt,
+                                    binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                     lane_phases(p, d0+dsel[tt], lph))<0)
         return -1;
     } else if(p->tmre && (!packed_templates || n >= 128)){
@@ -2197,7 +2286,7 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
       for(int l = 0; l < cnt; l++){
         const size_t doff = (size_t)(d0 + dsel[tt + l]) * n;
         const size_t toff = (size_t)(t0 + tsel[tt + l]) * n;
-        drp[l] = p->dre + doff; dip[l] = p->dim + doff;
+        drp[l] = p->rows->dre + doff; dip[l] = p->rows->dim + doff;
         trp[l] = p->tmre + toff; tip[l] = p->tmim + toff;
       }
       const unsigned *ph = NULL;          /* lanes are pairs: each its own row's phase */
@@ -2206,7 +2295,7 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
         ph = lph;
       }
       if(ap_binmax_prod_gather_lanes_peaks(p->fft, drp, dip, trp, tip, cnt,
-                                           binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+                                           binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                            ph)<0)
         return -1;
     } else {
@@ -2215,17 +2304,17 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
         Tr = p->tre + (size_t)(base/W)*n*W;
         Ti = p->tim + (size_t)(base/W)*n*W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, tsel, tt, cnt);
-        Tr = p->tsr; Ti = p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, tsel, tt, cnt);
+        Tr = p->rows->tsr; Ti = p->rows->tsi;
       }
-      gather_data_batch(p->dsr, p->dsi, p, d0, dsel, tt, cnt);
+      gather_data_batch(p->rows->dsr, p->rows->dsi, p, d0, dsel, tt, cnt);
       const unsigned *ph = NULL;          /* lanes are pairs: each its own row's phase */
       if(p->bph){
         for(int l = 0; l < AP_MAX_LANES; l++) lph[l] = l < cnt ? p->bph[d0+dsel[tt+l]] : 0u;
         ph = lph;
       }
-      if(ap_binmax_prod_batch_lanes_peaks(p->fft, p->dsr, p->dsi, Tr, Ti, cnt,
-                                          binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+      if(ap_binmax_prod_batch_lanes_peaks(p->fft, p->rows->dsr, p->rows->dsi, Tr, Ti, cnt,
+                                          binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                           ph)<0)
         return -1;
     }
@@ -2235,7 +2324,7 @@ static int run_pairs_pooled_pb(ap_mf_plan *p, int d0,
       const size_t row = (size_t)d * nt + t;
       int c = 0;
       for(size_t j = 0; j < nb; j++){
-        const ap_peak pk = p->pkbuf[(size_t)l * nb + j];
+        const ap_peak pk = p->rows->pkbuf[(size_t)l * nb + j];
         peaks[row * nb + j] = pk;
         if(pk.index >= 0) c++;
       }
@@ -2259,7 +2348,7 @@ int ap_mf_run_pairs_pooled(ap_mf_plan *p, int d0,
   }
   if(end > p->n) end = p->n;
   if(start >= end) return 0;
-  if(p->pb && p->dsr && p->tsr){
+  if(p->pb && p->rows->dsr && p->rows->tsr){
     return run_pairs_pooled_pb(p, d0, dsel, tsel, npairs, t0, binsize, threshold,
                                peaks, counts, start, end, nt);
   }
@@ -2291,7 +2380,7 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
   if(end > p->n) end = p->n;
   if(start >= end) return 0;
   const size_t n = p->n, nb = ap_bin_count(binsize, start, end, 0u);
-  if(!(p->pb && p->dsr && p->tsr)){
+  if(!(p->pb && p->rows->dsr && p->rows->tsr)){
     const unsigned *saved = p->bph;
     p->bph = NULL;
     for(int j = 0; j < npairs; j++){
@@ -2306,15 +2395,15 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
   }
   const int W = p->pb;
   mf_ensure_tm(p);
-  if(p->pkcap < (size_t)W * nb){
-    ap_free(p->pkbuf);
-    p->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
-    if(!p->pkbuf){ p->pkcap = 0; return -1; }
-    p->pkcap = (size_t)W * nb;
+  if(p->rows->pkcap < (size_t)W * nb){
+    ap_free(p->rows->pkbuf);
+    p->rows->pkbuf = ap_alloc64((size_t)W * nb * sizeof(ap_peak));
+    if(!p->rows->pkbuf){ p->rows->pkcap = 0; return -1; }
+    p->rows->pkcap = (size_t)W * nb;
   }
   for(int tt = 0; tt < npairs; tt += W){
     const int cnt = (npairs - tt < W) ? npairs - tt : W;
-    int same_data = !p->ebr;
+    int same_data = !p->rows->ebr;
     const int base = t0 + tsel[tt];
     int packed_templates = (p->tre != NULL) && base % W == 0;
     for(int l = 1; l < cnt; l++){
@@ -2327,12 +2416,12 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
         Tr = p->tre + (size_t)(base / W) * n * W;
         Ti = p->tim + (size_t)(base / W) * n * W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, tsel, tt, cnt);
-        Tr = p->tsr; Ti = p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, tsel, tt, cnt);
+        Tr = p->rows->tsr; Ti = p->rows->tsi;
       }
       const size_t off = (size_t)(d0 + dsel[tt]) * n;
-      if(ap_binmax_prod_batch_peaks(p->fft, p->dre + off, p->dim + off, Tr, Ti, cnt,
-                                    binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+      if(ap_binmax_prod_batch_peaks(p->fft, p->rows->dre + off, p->rows->dim + off, Tr, Ti, cnt,
+                                    binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                     NULL) < 0)
         return -1;
     } else if(p->tmre && (!packed_templates || n >= 128)){
@@ -2341,11 +2430,11 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
       for(int l = 0; l < cnt; l++){
         const size_t doff = (size_t)(d0 + dsel[tt + l]) * n;
         const size_t toff = (size_t)(t0 + tsel[tt + l]) * n;
-        drp[l] = p->dre + doff; dip[l] = p->dim + doff;
+        drp[l] = p->rows->dre + doff; dip[l] = p->rows->dim + doff;
         trp[l] = p->tmre + toff; tip[l] = p->tmim + toff;
       }
       if(ap_binmax_prod_gather_lanes_peaks(p->fft, drp, dip, trp, tip, cnt,
-                                           binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+                                           binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                            NULL) < 0)
         return -1;
     } else {
@@ -2354,16 +2443,16 @@ int ap_mf_run_pairs_packed(ap_mf_plan *p, int d0,
         Tr = p->tre + (size_t)(base / W) * n * W;
         Ti = p->tim + (size_t)(base / W) * n * W;
       } else {
-        gather_template_batch(p->tsr, p->tsi, p, t0, tsel, tt, cnt);
-        Tr = p->tsr; Ti = p->tsi;
+        gather_template_batch(p->rows->tsr, p->rows->tsi, p, t0, tsel, tt, cnt);
+        Tr = p->rows->tsr; Ti = p->rows->tsi;
       }
-      gather_data_batch(p->dsr, p->dsi, p, d0, dsel, tt, cnt);
-      if(ap_binmax_prod_batch_lanes_peaks(p->fft, p->dsr, p->dsi, Tr, Ti, cnt,
-                                          binsize, threshold, p->pkbuf, AP_BACKWARD, start, end,
+      gather_data_batch(p->rows->dsr, p->rows->dsi, p, d0, dsel, tt, cnt);
+      if(ap_binmax_prod_batch_lanes_peaks(p->fft, p->rows->dsr, p->rows->dsi, Tr, Ti, cnt,
+                                          binsize, threshold, p->rows->pkbuf, AP_BACKWARD, start, end,
                                           NULL) < 0)
         return -1;
     }
-    memcpy(peaks + (size_t)tt * nb, p->pkbuf, (size_t)cnt * nb * sizeof(ap_peak));
+    memcpy(peaks + (size_t)tt * nb, p->rows->pkbuf, (size_t)cnt * nb * sizeof(ap_peak));
   }
   return 1;
 }
@@ -2400,13 +2489,7 @@ static int q15_prepare_common(ap_mf_plan *p){
   if(qw<=0) return -1;
   const size_t n=p->n;
   p->qts=calloc((size_t)p->nt,sizeof(float));
-  p->qds=calloc((size_t)p->nd,sizeof(float));
-  p->qscr=ap_alloc64((size_t)ap_q15_block_tile(n,qw)*ap_q15_scratch_bytes(n,qw));
-  if(!p->qts||!p->qds||!p->qscr){
-    ap_free(p->qts);ap_free(p->qds);ap_free(p->qscr);
-    p->qts=NULL;p->qds=NULL;p->qscr=NULL;
-    return -1;
-  }
+  if(!p->qts) return -1;
   p->qw=qw;
   p->qtail=ap_q15_has_tile(p->fft);
   {
@@ -2416,18 +2499,35 @@ static int q15_prepare_common(ap_mf_plan *p){
   return 0;
 }
 
+/* The data side of the Q15 kernels in plan p's rows, where it has them now (a borrower outside
+   a call has none): the scales and scratch, and the interleaved or the padded copies. */
+static int q15_prepare_rows(const ap_mf_plan *p,int gather){
+  mf_rows *r=p->rows;
+  if(!r) return 0;
+  const size_t n=p->n;
+  if(!r->qds) r->qds=calloc((size_t)p->nd,sizeof(float));
+  if(!r->qscr) r->qscr=ap_alloc64((size_t)ap_q15_block_tile(n,p->qw)*ap_q15_scratch_bytes(n,p->qw));
+  if(!r->qds||!r->qscr) return -1;
+  if(gather){
+    if(!r->qdm) r->qdm=ap_alloc64((size_t)p->nd*(2*n+32)*sizeof(int16_t));
+    if(!r->qdmok) r->qdmok=calloc((size_t)p->nd,1);
+    return r->qdm && r->qdmok ? 0 : -1;
+  }
+  if(!r->qd) r->qd=ap_alloc64((size_t)p->nd*n*3*sizeof(int16_t));
+  if(!r->qdok) r->qdok=calloc((size_t)p->nd,1);
+  return r->qd && r->qdok ? 0 : -1;
+}
+
 static int q15_prepare(ap_mf_plan *p){
-  if(q15_prepare_common(p)) return -1;
+  if(q15_prepare_common(p) || q15_prepare_rows(p,0)) return -1;
   if(p->qtr) return 0;
   const size_t n=p->n, qw=(size_t)p->qw, ng=((size_t)p->nt+qw-1)/qw;
   p->qtr=ap_alloc64(ng*n*qw*sizeof(int16_t));
   p->qti=ap_alloc64(ng*n*qw*sizeof(int16_t));
   p->qtok=calloc((size_t)p->nt,1);
-  p->qd=ap_alloc64((size_t)p->nd*n*3*sizeof(int16_t));
-  p->qdok=calloc((size_t)p->nd,1);
-  if(!p->qtr||!p->qti||!p->qtok||!p->qd||!p->qdok){
-    ap_free(p->qtr);ap_free(p->qti);ap_free(p->qtok);ap_free(p->qd);ap_free(p->qdok);
-    p->qtr=p->qti=NULL;p->qtok=NULL;p->qd=NULL;p->qdok=NULL;
+  if(!p->qtr||!p->qti||!p->qtok){
+    ap_free(p->qtr);ap_free(p->qti);ap_free(p->qtok);
+    p->qtr=p->qti=NULL;p->qtok=NULL;
     return -1;
   }
   /* padding lanes of the last group stay zero */
@@ -2437,21 +2537,28 @@ static int q15_prepare(ap_mf_plan *p){
 }
 
 static int q15_prepare_gather(ap_mf_plan *p){
-  if(q15_prepare_common(p)) return -1;
-  if(p->qdm) return 0;
+  if(q15_prepare_common(p) || q15_prepare_rows(p,1)) return -1;
+  if(p->qtm) return 0;
   /* +32 int16 (64 B) row padding makes every row stride an odd multiple of 64 B,
      preventing 4 KB L1D/L2 set-conflict aliasing across gathered rows at n = 1024. */
-  const size_t stride=2*p->n+32;
-  p->qdm=ap_alloc64((size_t)p->nd*stride*sizeof(int16_t));
-  p->qdmok=calloc((size_t)p->nd,1);
-  p->qtm=ap_alloc64((size_t)p->nt*stride*sizeof(int16_t));
+  p->qtm=ap_alloc64((size_t)p->nt*(2*p->n+32)*sizeof(int16_t));
   p->qtmok=calloc((size_t)p->nt,1);
-  if(!p->qdm||!p->qdmok||!p->qtm||!p->qtmok){
-    ap_free(p->qdm);ap_free(p->qdmok);ap_free(p->qtm);ap_free(p->qtmok);
-    p->qdm=p->qtm=NULL;p->qdmok=p->qtmok=NULL;
+  if(!p->qtm||!p->qtmok){
+    ap_free(p->qtm);ap_free(p->qtmok);
+    p->qtm=NULL;p->qtmok=NULL;
     return -1;
   }
   return 0;
+}
+
+ap_mf_q15_band *ap_mf_q15_band_rows(ap_mf_plan *p,int lanes){
+  mf_rows *r=p->rows;
+  if(!r) return NULL;
+  const size_t bytes=(size_t)p->nd*(2*p->n+32)*sizeof(int16_t);
+  if(!r->band.rows){ r->band.rows=ap_alloc64(bytes); if(r->band.rows) memset(r->band.rows,0,bytes); }
+  if(!r->band.scale) r->band.scale=calloc((size_t)p->nd,sizeof(float));
+  if(!r->band.scratch) r->band.scratch=ap_alloc64(ap_q15_scratch_bytes(p->n,lanes));
+  return r->band.rows && r->band.scale && r->band.scratch ? &r->band : NULL;
 }
 
 /* Allocate now what this plan's runs of the given kinds (AP_MF_RESERVE_*) allocate on first
@@ -2472,9 +2579,9 @@ int ap_mf_reserve(ap_mf_plan *p,unsigned kinds){
   if(kinds & (AP_MF_RESERVE_SERIES|AP_MF_RESERVE_SERIES_REAL)){
     const int real=(kinds & AP_MF_RESERVE_SERIES_REAL)!=0;
     if(real && p->n>=4 && ap_supported(p->n/2) && mf_real_setup(p)) return -1;
-    if(p->pb && !p->corrbuf){
-      p->corrbuf=ap_alloc64(2*(size_t)p->pb*p->n*sizeof(float));
-      if(!p->corrbuf) return -1;
+    if(p->pb && p->rows && !p->rows->corrbuf){
+      p->rows->corrbuf=ap_alloc64(2*(size_t)p->pb*p->n*sizeof(float));
+      if(!p->rows->corrbuf) return -1;
     }
     ensure_fwd_batch(p,real);           /* NULL where the size has none, as on a run */
   }
@@ -2544,7 +2651,7 @@ static inline int q15_popcnt64(uint64_t v){
 /* Block d's quantisation scale: |d_q|_2 = D (below), from the plan's float copy. */
 static inline __attribute__((always_inline)) double q15_data_scale(const ap_mf_plan *p,int d){
   const size_t n=p->n;
-  const float *re=p->dre+(size_t)d*n, *im=p->dim+(size_t)d*n;
+  const float *re=p->rows->dre+(size_t)d*n, *im=p->rows->dim+(size_t)d*n;
   double ss=0;
   if(ap_q15_sumsq(p->fft,re,im,&ss)){
     /* Sum of squares is invariant to group-major element permutation. */
@@ -2562,10 +2669,10 @@ static inline __attribute__((always_inline)) double q15_data_scale(const ap_mf_p
 
 static inline __attribute__((always_inline)) void q15_data(ap_mf_plan *p,int d){
   const size_t n=p->n;
-  const float *re=p->dre+(size_t)d*n, *im=p->dim+(size_t)d*n;
-  int16_t *q=p->qd+(size_t)d*n*3;
-  if(!ap_q15_data(p->fft,re,im,p->gmajor?p->n1:0,p->n2,p->w,q,&p->qds[d])){
-    p->qdok[d]=1;
+  const float *re=p->rows->dre+(size_t)d*n, *im=p->rows->dim+(size_t)d*n;
+  int16_t *q=p->rows->qd+(size_t)d*n*3;
+  if(!ap_q15_data(p->fft,re,im,p->gmajor?p->n1:0,p->n2,p->w,q,&p->rows->qds[d])){
+    p->rows->qdok[d]=1;
     return;
   }
   const double sc=q15_data_scale(p,d);
@@ -2584,8 +2691,8 @@ static inline __attribute__((always_inline)) void q15_data(ap_mf_plan *p,int d){
       q[3*k]=(int16_t)r; q[3*k+1]=(int16_t)i; q[3*k+2]=(int16_t)-i;
     }
   }
-  p->qds[d]=(float)sc;
-  p->qdok[d]=1;
+  p->rows->qds[d]=(float)sc;
+  p->rows->qdok[d]=1;
 }
 
 /* One lane's int16 threshold from its data and template scales.  Without the margin
@@ -2623,7 +2730,7 @@ static __attribute__((noinline)) int q15_tail_group(ap_mf_plan *p, int d0, int f
   float qds_lane[64], qts_lane[64];
   int16_t lanethr[64], lanemax[64];
   int total=0;
-  for(int d=d0;d<first;d++) if(!p->qdok[d]) q15_data(p,d);
+  for(int d=d0;d<first;d++) if(!p->rows->qdok[d]) q15_data(p,d);
   for(int off=0;off<l1;){
     /* tiles of qw/4 or qw/2 templates, repeated for 4 or 2 blocks */
     const int width=(l1-off<=qw/4 || max_width<=qw/4) ? qw/4 : qw/2;
@@ -2635,7 +2742,7 @@ static __attribute__((noinline)) int q15_tail_group(ap_mf_plan *p, int d0, int f
     const uint64_t act_mask=((uint64_t)1<<active)-1u;
     for(int d=d0;d<first;d+=blocks){
       for(int b=0;b<blocks;b++){
-        const float ds=p->qds[d+b];
+        const float ds=p->rows->qds[d+b];
         for(int l=0;l<width;l++) qds_lane[b*width+l]=ds;
       }
       if(ap_q15_lanethr(p->fft,threshold,qds_lane,1,qts_lane,margin,p->qnomargin,lanethr)){
@@ -2643,8 +2750,8 @@ static __attribute__((noinline)) int q15_tail_group(ap_mf_plan *p, int d0, int f
           lanethr[l]=q15_lanethr(threshold,qds_lane[l],qts_lane[l],margin,p->qnomargin);
       }
       uint64_t bits=0;
-      if(ap_q15_screen_tile(p->fft,width,p->qd+(size_t)d*n*3,tr+off,ti+off,
-                            start,end,lanethr,&bits,stat?lanemax:NULL,p->qscr)) return -1;
+      if(ap_q15_screen_tile(p->fft,width,p->rows->qd+(size_t)d*n*3,tr+off,ti+off,
+                            start,end,lanethr,&bits,stat?lanemax:NULL,p->rows->qscr)) return -1;
       if(!bits && !stat){
         for(int b=0;b<blocks;b++)
           memset(pass+(size_t)(d+b-d0)*nt+(size_t)(g*qw+off-t0),0,(size_t)active);
@@ -2661,7 +2768,7 @@ static __attribute__((noinline)) int q15_tail_group(ap_mf_plan *p, int d0, int f
         }
         if(stat){
           for(int l=0;l<active;l++)
-            stat[row+l]=q15_stat_val(p->qds[d+b],bl[off+l],lanemax[b*width+l]);
+            stat[row+l]=q15_stat_val(p->rows->qds[d+b],bl[off+l],lanemax[b*width+l]);
         }
       }
     }
@@ -2712,30 +2819,30 @@ int ap_mf_q15_screen(ap_mf_plan *p,int d0,int nd,int t0,int nt,float threshold,
     }
     const int nlanes=l1-l0;
     if(!stat && first<d0+nd){
-      for(int d=first;d<d0+nd;d++) if(!p->qdok[d]) q15_data(p,d);
+      for(int d=first;d<d0+nd;d++) if(!p->rows->qdok[d]) q15_data(p,d);
       const int rb=ap_q15_screen_blocks(
-          p->fft, p->qd+(size_t)first*n*3, p->qds+first, d0+nd-first,
+          p->fft, p->rows->qd+(size_t)first*n*3, p->rows->qds+first, d0+nd-first,
           tr, ti, bl, l0, nlanes, threshold, margin, p->qnomargin,
           start, end, pass+(size_t)(first-d0)*nt+(size_t)(g*qw+l0-t0),
-          (size_t)nt, p->qscr);
+          (size_t)nt, p->rows->qscr);
       if(rb>=0){ total+=rb; continue; }
     }
     const uint64_t act_mask=((uint64_t)1<<nlanes)-1u;
     for(int d=first;d<d0+nd;d++){
-      if(!p->qdok[d]) q15_data(p,d);
+      if(!p->rows->qdok[d]) q15_data(p,d);
       /* Lane l's int16 maximum m satisfies m >= |z_q|^2/2^15 - 1, and
          z_q = z * sd*st/2^15 to within EQ (ap_q15_margin).  So the float
          maximum can reach `threshold` only if m >= q^2/2^15 - 1 with
          q = threshold*sd*st/2^15 - EQ.  A lane with q <= 0, or with a
          non-finite scale, always passes.  The 1e-4 covers the float
          tier's own rounding (~1e-6 relative). */
-      if(ap_q15_lanethr(p->fft,threshold,&p->qds[d],0,bl,margin,p->qnomargin,lanethr)){
+      if(ap_q15_lanethr(p->fft,threshold,&p->rows->qds[d],0,bl,margin,p->qnomargin,lanethr)){
         for(int l=0;l<qw;l++)
-          lanethr[l] = q15_lanethr(threshold,p->qds[d],bl[l],margin,p->qnomargin);
+          lanethr[l] = q15_lanethr(threshold,p->rows->qds[d],bl[l],margin,p->qnomargin);
       }
       uint64_t bits=0;
-      if(ap_q15_screen(p->fft,p->qd+(size_t)d*n*3,tr,ti,start,end,lanethr,&bits,
-                       stat?lanemax:NULL,p->qscr)) return -1;
+      if(ap_q15_screen(p->fft,p->rows->qd+(size_t)d*n*3,tr,ti,start,end,lanethr,&bits,
+                       stat?lanemax:NULL,p->rows->qscr)) return -1;
       /* lanes l0..l1 are templates g*qw+l0-t0 .. in the caller's rows */
       unsigned char *row=pass+(size_t)(d-d0)*nt+(size_t)(g*qw+l0-t0);
       if(!bits){
@@ -2752,7 +2859,7 @@ int ap_mf_q15_screen(ap_mf_plan *p,int d0,int nd,int t0,int nt,float threshold,
       }
       if(stat){
         float *srow=stat+(size_t)(d-d0)*nt+(size_t)(g*qw+l0-t0);
-        for(int l=l0;l<l1;l++) srow[l-l0]=q15_stat_val(p->qds[d],bl[l],lanemax[l]);
+        for(int l=l0;l<l1;l++) srow[l-l0]=q15_stat_val(p->rows->qds[d],bl[l],lanemax[l]);
       }
     }
   }
@@ -2814,10 +2921,10 @@ static void q15_template_contig(ap_mf_plan *p,int t){
 
 static void q15_data_row(ap_mf_plan *p,int d){
   const size_t n=p->n, stride=2*n+32;
-  const float *re=p->dre+(size_t)d*n, *im=p->dim+(size_t)d*n;
-  int16_t *qdr=p->qdm+(size_t)d*stride, *qdi=qdr+n;
-  if(!ap_q15_data_contig(p->fft,re,im,p->gmajor?p->n1:0,p->n2,p->w,qdr,qdi,&p->qds[d])){
-    p->qdmok[d]=1;
+  const float *re=p->rows->dre+(size_t)d*n, *im=p->rows->dim+(size_t)d*n;
+  int16_t *qdr=p->rows->qdm+(size_t)d*stride, *qdi=qdr+n;
+  if(!ap_q15_data_contig(p->fft,re,im,p->gmajor?p->n1:0,p->n2,p->w,qdr,qdi,&p->rows->qds[d])){
+    p->rows->qdmok[d]=1;
     return;
   }
   const double sc=q15_data_scale(p,d);
@@ -2836,8 +2943,8 @@ static void q15_data_row(ap_mf_plan *p,int d){
       qdi[k]=(int16_t)lrintf(im[k]*scf);
     }
   }
-  p->qds[d]=(float)sc;
-  p->qdmok[d]=1;
+  p->rows->qds[d]=(float)sc;
+  p->rows->qdmok[d]=1;
 }
 
 int ap_mf_q15_pairs_lag(ap_mf_plan *p,int d0,const int *dsel,const int *tsel,int npairs,int t0,
@@ -2861,13 +2968,13 @@ int ap_mf_q15_pairs_lag(ap_mf_plan *p,int d0,const int *dsel,const int *tsel,int
     const int cnt=npairs-i0<qw ? npairs-i0 : qw;
     for(int l=0;l<cnt;l++){
       const int d=d0+dsel[i0+l], t=t0+tsel[i0+l];
-      if(!p->qdmok[d]) q15_data_row(p,d);
+      if(!p->rows->qdmok[d]) q15_data_row(p,d);
       if(!p->qtmok[t]) q15_template_contig(p,t);
-      const int16_t *dq=p->qdm+(size_t)d*stride;
+      const int16_t *dq=p->rows->qdm+(size_t)d*stride;
       const int16_t *tq=p->qtm+(size_t)t*stride;
       drp[l]=dq; dip[l]=dq+n;
       trp[l]=tq; tip[l]=tq+n;
-      qds_lane[l]=p->qds[d]; qts_lane[l]=p->qts[t];
+      qds_lane[l]=p->rows->qds[d]; qts_lane[l]=p->qts[t];
     }
     for(int l=cnt;l<qw;l++){
       qds_lane[l]=0.f; qts_lane[l]=0.f;
@@ -2880,7 +2987,7 @@ int ap_mf_q15_pairs_lag(ap_mf_plan *p,int d0,const int *dsel,const int *tsel,int
     }
     uint64_t bits=0;
     if(ap_q15_screen_gather(p->fft,drp,dip,trp,tip,cnt,start,end,lanethr,&bits,
-                            stat?lanemax:NULL,lag_idx?laneidx:NULL,p->qscr)) return -1;
+                            stat?lanemax:NULL,lag_idx?laneidx:NULL,p->rows->qscr)) return -1;
     if(!bits && !stat && !lag_idx){
       memset(pass+i0,0,(size_t)cnt);
       continue;
