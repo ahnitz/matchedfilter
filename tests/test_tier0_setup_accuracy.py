@@ -560,8 +560,9 @@ def test_taps_slab_direct_refine_and_sharing(monkeypatch, cplx):
     np.testing.assert_allclose(abs(complex(got_l1["value"][wb_b, 9, bb_b])), float(wb[wb_b, bb_b]), rtol=2e-3, atol=2e-3)
 
 
-def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
-    """TimeDomainFilterBank backs large group_taps via _core.Block and releases unused tiers eagerly."""
+def test_eager_tier_release_and_one_copy_of_the_taps(monkeypatch):
+    """A bank's group, its filter and its plan hold one Taps, and unused tiers are released
+    when the bank is built."""
     monkeypatch.setenv("MF_GATE16", "0")
     monkeypatch.setenv("MF_AUTOTUNE", "0")
     n, nt, cnt = 2048, 200, 200  # 200 * 200 * 4 = 160 KB >= _MAP_MIN (128 KiB)
@@ -586,10 +587,8 @@ def test_eager_tier_release_and_mapped_group_taps(monkeypatch):
     )
     bank.set_reference(power, delta_f=2048.0 / n)
     grp = bank._groups[0]
-    base = grp._group_taps
-    while isinstance(base.base, np.ndarray):
-        base = base.base
-    assert isinstance(base.base, _core.Block)
+    assert isinstance(grp.taps, _core.Taps)
+    assert grp.plan._taps[0] is grp.taps
     assert grp.plan._mf.tier0_cluster_count() > 0
     assert "tier0" in grp.plan._mf.released()
 
@@ -1155,7 +1154,7 @@ def test_sparse_only_pairbatch_tier1_accuracy_and_direct_refine(monkeypatch, use
     pl.set_template_batch(0, specs)
     if use_q15 and not pl.set_q15(True):
         pytest.skip("no Q15 screen for this target")
-    pl.set_taps(taps, 96, counts, True)
+    pl.set_taps(_core.Taps(taps, counts))
     pl.set_direct(True, 4)
     pl.set_thresholds([1.0, 1.5])
 

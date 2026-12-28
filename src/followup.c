@@ -342,30 +342,6 @@ static int cmp_ngroup(const void *a, const void *b){
   return x->job_idx < y->job_idx ? -1 : (x->job_idx > y->job_idx ? 1 : 0);
 }
 
-static void td_roll_taps(float *in_buf, const float *tr, const float *ti, int tr_cplx,
-                         int L, size_t n){
-  memset(in_buf, 0, 2 * n * sizeof(float));
-  if(L <= 0) return;
-  const size_t cnt = (size_t)L <= n ? (size_t)L : n;
-  const size_t half = cnt / 2;
-  if(tr_cplx){
-    memcpy(in_buf, tr + 2 * half, 2 * (cnt - half) * sizeof(float));
-    if(half) memcpy(in_buf + 2 * (n - half), tr, 2 * half * sizeof(float));
-  } else if(ti){
-    for(size_t i = 0; i < cnt - half; i++){
-      in_buf[2 * i] = tr[half + i];
-      in_buf[2 * i + 1] = -ti[half + i];
-    }
-    for(size_t i = 0; i < half; i++){
-      in_buf[2 * (n - half + i)] = tr[i];
-      in_buf[2 * (n - half + i) + 1] = -ti[i];
-    }
-  } else {
-    for(size_t i = 0; i < cnt - half; i++) in_buf[2 * i] = tr[half + i];
-    for(size_t i = 0; i < half; i++) in_buf[2 * (n - half + i)] = tr[i];
-  }
-}
-
 static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
                           const size_t *jidx, size_t nj, TdBlk *blks, ap_peak *all_peaks){
   const size_t n = fp->n;
@@ -376,17 +352,6 @@ static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
     TdJob *jb = &jobs[jidx[jj]];
     if(!jb->mode_td || jb->nblocks == 0) continue;
     if(td_fp_reserve_floats(&fp->td_out, &fp->td_out_cap, 2 * (size_t)jb->total_lags) < 0) return -1;
-    const float *tr_td = jb->tr;
-    const float *ti_td = jb->ti;
-    if(jb->tr_cplx){
-      for(int k = 0; k < jb->L; k++){
-        fp->pr[k] = jb->tr[2 * k];
-        fp->pi[k] = -jb->tr[2 * k + 1];
-      }
-      tr_td = fp->pr;
-      ti_td = fp->pi;
-    }
-
     size_t lag_cursor = 0;
     size_t b_cursor = jb->blk0;
     for(size_t w = 0; w < jb->nw; w++){
@@ -409,21 +374,21 @@ static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
         float *dout = fp->td_out + 2 * lag_cursor;
         if(jb->s_kind == 0){
           if(have == need){
-            ap_td_corr_ex_on(fp->fft, jb->ser_f + 2 * x0, 0, tr_td, ti_td, jb->L, nlag, dout);
+            ap_td_corr_ex_on(fp->fft, jb->ser_f + 2 * x0, 0, jb->tr, jb->ti, jb->L, nlag, dout);
           } else {
             if(td_fp_reserve_floats(&fp->td_x, &fp->td_x_cap, 2 * need) < 0) return -1;
             if(have) memcpy(fp->td_x, jb->ser_f + 2 * x0, 2 * have * sizeof(float));
             memset(fp->td_x + 2 * have, 0, 2 * (need - have) * sizeof(float));
-            ap_td_corr_ex_on(fp->fft, fp->td_x, 0, tr_td, ti_td, jb->L, nlag, dout);
+            ap_td_corr_ex_on(fp->fft, fp->td_x, 0, jb->tr, jb->ti, jb->L, nlag, dout);
           }
         } else if(jb->s_kind == 1 && have == need){
-          ap_td_corr_ex_on(fp->fft, jb->ser_f + x0, 1, tr_td, ti_td, jb->L, nlag, dout);
+          ap_td_corr_ex_on(fp->fft, jb->ser_f + x0, 1, jb->tr, jb->ti, jb->L, nlag, dout);
         } else {
           if(td_fp_reserve_floats(&fp->td_x, &fp->td_x_cap, need) < 0) return -1;
           const size_t st = jb->s_kind == 2 ? 2u : 1u;
           ap_scale_load_on(fp->fft, fp->td_x, have ? jb->ser_f + x0 * st : jb->ser_f,
                            have, need, st, 1.0f);
-          ap_td_corr_ex_on(fp->fft, fp->td_x, 1, tr_td, ti_td, jb->L, nlag, dout);
+          ap_td_corr_ex_on(fp->fft, fp->td_x, 1, jb->tr, jb->ti, jb->L, nlag, dout);
         }
       }
       const float t2 = jb->thr > 0.f ? jb->thr * jb->thr : 0.f;
@@ -526,7 +491,7 @@ static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
       for(int l = 0; l < bcnt; l++){
         const TdJob *jb = &jobs[u_first[u0 + (size_t)l]];
         float *in_b = fp->bprod + (size_t)l * 2 * n;
-        td_roll_taps(in_b, jb->tr, jb->ti, jb->tr_cplx, jb->L, n);
+        ap_taps_block(jb->tr, jb->ti, jb->L, n, in_b);
         srcs[l] = in_b;
         haves_n[l] = n;
         outs[l] = jb->spec;
@@ -546,7 +511,7 @@ static int td_run_n_group(TdFollowupPlan *fp, TdBatchScratch *ws, TdJob *jobs,
     }
     for(; u0 < n_unready; u0++){
       const TdJob *jb = &jobs[u_first[u0]];
-      td_roll_taps(fp->sfwd, jb->tr, jb->ti, jb->tr_cplx, jb->L, n);
+      ap_taps_block(jb->tr, jb->ti, jb->L, n, fp->sfwd);
       ap_fft(fp->fft, fp->sfwd, jb->spec, AP_FORWARD);
       for(size_t s = 0; s < t_cursor; s++){
         if(seen_specs[s] == jb->spec){

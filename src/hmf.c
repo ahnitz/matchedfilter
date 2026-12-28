@@ -11,6 +11,7 @@
 #include "alloc.h"
 #include "env.h"
 #include "threadstore.h"
+#include "taps.h"
 #include "matchedfilter.h"
 #include "transform.h"
 #include "q15.h"
@@ -106,12 +107,11 @@ struct ap_hmf_plan {
   /* Template storage shared with another plan of the same templates (ap_hmf_create_chain_shared):
      shared_from is the owner plan (nchildren tracks active children so owner only drops
      when unshared); full_user tracks which plan's data rows owner->full holds (hmf_claim_full);
-     taps_shared == 1 means taps/taps_slab/tap_len alias owner; DIF plans allocate tmpls_half
+     DIF plans allocate tmpls_half
      lazily on set_hermitian(1). Owner must outlive shared children, and calls run sequentially. */
   struct ap_hmf_plan *shared_from;
   int nchildren;
   const struct ap_hmf_plan *full_user;
-  int taps_shared;
   /* Q15 screen as the first tier's gate (ap_hmf_set_q15) */
   int q15;
   unsigned char *qpass;           /* [nd*nt] transient pointers into thread workspace */
@@ -123,10 +123,7 @@ struct ap_hmf_plan {
   /* Direct refine (ap_hmf_set_taps, ap_hmf_set_direct): a survivor is refined only at the
      lags around its last tier's firing coarse lags, by direct correlation with its real
      taps, where that is priced cheaper than the whole-block transform. */
-  float **taps;                   /* [nt] 64-byte aligned pointers into taps_slab (split tr, ti if tap_cplx) */
-  float *taps_slab;               /* contiguous mapped/aligned backing slab for all template taps */
-  int *tap_len;                   /* [nt] */
-  int tap_cplx;                   /* 1 = complex conjugated taps, 0 = real taps */
+  ap_taps *taps;                  /* a reference: the bank's taps, held once (taps.h), or NULL */
   int direct, dir_hw;             /* on; half-width of a window, in last-tier coarse samples */
   const float **dtime;            /* [nd] the block's complex samples (run_series only) */
   size_t *dhave;                  /* [nd] samples present (the rest are zero) */
@@ -539,7 +536,7 @@ void ap_hmf_destroy(ap_hmf_plan *p){
     ap_free(p->tmpls_half);
   if(p->prod_scratch) ap_free(p->prod_scratch);
   if(p->dump) fclose(p->dump);
-  if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
+  ap_taps_release(p->taps);
   ap_free(p->dtime); ap_free(p->dhave); ap_free(p->dx); ap_free(p->dout);
   ap_free(p);
 }
@@ -563,9 +560,6 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
   } else if(p->tmpls_half && p->tmpls_half!=p->shared_from->tmpls_half){
     total+=ap_block_bytes(p->tmpls_half);
   }
-  if(!p->taps_shared){
-    total+=ap_block_bytes(p->taps_slab)+ap_block_bytes(p->taps)+ap_block_bytes(p->tap_len);
-  }
   for(int i=0;i<p->ntiers;i++){
     const hmf_tier *tr=&p->tier[i];
     const void *tb[]={tr->scratch,tr->fpow,tr->pending,
@@ -578,93 +572,18 @@ size_t ap_hmf_nbytes(const ap_hmf_plan *p){
   return total;
 }
 
-static inline size_t tap_imag_offset(int L){
-  return ((size_t)L + 15u) & ~(size_t)15u;
-}
-
-static inline size_t tap_slot_floats(int L,int cplx){
-  const size_t nfl=cplx ? tap_imag_offset(L)+(size_t)L : (size_t)L;
-  return (nfl + 15u) & ~(size_t)15u;
-}
-
-static int set_taps_impl(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts,
-                         int cplx){
-  if(!p||!taps||!counts) return -1;
-  for(int t=0;t<p->nt;t++) if(counts[t]<1||(size_t)counts[t]>stride||(size_t)counts[t]>p->n) return -1;
-  if(p->shared_from && p->shared_from->taps && p->shared_from->tap_cplx==(cplx?1:0)
-     && (!p->taps || p->taps_shared)){
-    /* the same templates' taps, held by the plan the templates are shared from */
-    int same=1;
-    for(int t=0;t<p->nt && same;t++) same = p->shared_from->tap_len[t]==(int)counts[t];
-    if(same){
-      if(!p->dx){
-        p->dx=ap_alloc64(2*p->n*sizeof(float));
-        p->dout=ap_alloc64(2*p->n*sizeof(float));
-        if(!p->dx||!p->dout){ ap_free(p->dx); p->dx=NULL; ap_free(p->dout); p->dout=NULL; return -1; }
-      }
-      p->taps=p->shared_from->taps; p->taps_slab=p->shared_from->taps_slab;
-      p->tap_len=p->shared_from->tap_len; p->taps_shared=1;
-      p->tap_cplx=cplx?1:0; p->dx_d=-1; p->dir_lagtap=0;
-      return 0;
-    }
-  }
-  if(p->taps_shared){ p->taps=NULL; p->taps_slab=NULL; p->tap_len=NULL; p->taps_shared=0; }
-  float *slab=NULL;
-  if(!p->taps){
-    p->taps=calloc((size_t)p->nt,sizeof(*p->taps));
-    p->tap_len=calloc((size_t)p->nt,sizeof(int));
-    if(!p->dx) p->dx=ap_alloc64(2*p->n*sizeof(float));
-    if(!p->dout) p->dout=ap_alloc64(2*p->n*sizeof(float));
-    if(!p->taps||!p->tap_len||!p->dx||!p->dout) goto fail;
-  }
-  size_t total_floats=0;
-  for(int t=0;t<p->nt;t++) total_floats+=tap_slot_floats((int)counts[t],cplx);
-  slab=ap_zalloc64(total_floats*sizeof(float));
-  if(!slab) goto fail;
-  ap_free(p->taps_slab);
-  p->taps_slab=slab;
-  slab=NULL;
-  size_t pos=0;
-  for(int t=0;t<p->nt;t++){
-    const int L=(int)counts[t];
-    float *slot=p->taps_slab+pos;
-    p->taps[t]=slot;
-    if(cplx){
-      const size_t ioff=tap_imag_offset(L);
-      const float *src=taps+2*(size_t)t*stride;
-      float *tr=slot, *ti=slot+ioff;
-      for(int k=0;k<L;k++){ tr[k]=src[2*k]; ti[k]=-src[2*k+1]; }
-    } else {
-      memcpy(slot,taps+(size_t)t*stride,(size_t)L*sizeof(float));
-    }
-    p->tap_len[t]=L;
-    pos+=tap_slot_floats(L,cplx);
-  }
-  p->tap_cplx=cplx?1:0;
+int ap_hmf_set_taps(ap_hmf_plan *p,ap_taps *taps){
+  if(!p || !taps || taps->nt!=p->nt) return -1;
+  for(int t=0;t<p->nt;t++) if(taps->len[t]<1 || (size_t)taps->len[t]>p->n) return -1;
+  if(!p->dx) p->dx=ap_alloc64(2*p->n*sizeof(float));
+  if(!p->dout) p->dout=ap_alloc64(2*p->n*sizeof(float));
+  if(!p->dx || !p->dout) return -1;
+  ap_taps_retain(taps);
+  ap_taps_release(p->taps);
+  p->taps=taps;
   p->dx_d=-1;
   p->dir_lagtap=0;
   return 0;
-fail:
-  ap_free(slab);
-  if(!p->taps_shared){ ap_free(p->taps_slab); ap_free(p->taps); ap_free(p->tap_len); }
-  p->taps_slab=NULL; p->taps=NULL; p->tap_len=NULL; p->taps_shared=0;
-  ap_free(p->dx); p->dx=NULL;
-  ap_free(p->dout); p->dout=NULL;
-  p->tap_cplx=0;
-  return -1;
-}
-
-/* Each template's real FIR taps: row t holds counts[t] valid taps (stride floats per row),
-   centre tap counts[t]/2 at lag 0 -- the filter whose spectrum ap_hmf_set_template holds
-   (time_domain._tap_spectra, rate ratio 1). */
-int ap_hmf_set_taps(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts){
-  return set_taps_impl(p,taps,stride,counts,0);
-}
-
-/* Complex FIR taps: stride complex64 elements per row; conjugated at ingest so conj(taps[k])
-   is stored as (tr[k], ti[k]). */
-int ap_hmf_set_taps_complex(ap_hmf_plan *p,const float *taps,size_t stride,const int64_t *counts){
-  return set_taps_impl(p,taps,stride,counts,1);
 }
 
 /* A direct correlation to time (price_corr): ap_td_corr_ex_on on fft (NULL: the process's
@@ -774,7 +693,8 @@ static void price_direct(ap_hmf_plan *p){
   const int L=256, nl=32, nslot=4;
   float *x=ap_scratch64(2*(size_t)(nl+L)*sizeof(float));
   float *tr=ap_scratch64((size_t)L*sizeof(float));
-  float *ti=p->tap_cplx ? ap_scratch64((size_t)L*sizeof(float)) : NULL;
+  const int cplx=p->taps && p->taps->cplx;
+  float *ti=cplx ? ap_scratch64((size_t)L*sizeof(float)) : NULL;
   float *dout=ap_scratch64(2*(size_t)nl*sizeof(float));
   float *spec=ap_scratch64((size_t)nslot*2*n*sizeof(float));
   float *dr=ap_scratch64((size_t)nslot*n*sizeof(float));
@@ -783,7 +703,7 @@ static void price_direct(ap_hmf_plan *p){
   float *ti_s=ap_scratch64((size_t)nslot*n*sizeof(float));
   float *prod=ap_scratch64(2*n*sizeof(float));
   ap_peak pk[4];
-  if(!x||!tr||(p->tap_cplx&&!ti)||!dout||!spec||!dr||!di||!tr_s||!ti_s||!prod){
+  if(!x||!tr||(cplx&&!ti)||!dout||!spec||!dr||!di||!tr_s||!ti_s||!prod){
     ap_free(x); ap_free(tr); ap_free(ti); ap_free(dout); ap_free(spec);
     ap_free(dr); ap_free(di); ap_free(tr_s); ap_free(ti_s); ap_free(prod);
     return;
@@ -1601,16 +1521,16 @@ static int hmf_valid_partition(int nt,int nc,const int *offsets,const int *membe
 }
 
 /* The coarse plans of a screener bank at band m: a pair-batched FP32 plan where nc fills a
-   vector and m is within the pair-batch limit (as hmf_create_tier sizes a tier's), else a
-   plain one, and the FP16 gate where this build has it. Every screener spectrum is loaded. */
-static int hmf_cluster_plans(ap_hmf_plan *p,size_t m,int nc,const float *specs,
+   vector and m is within the pair-batch limit (as hmf_create_tier sizes a tier's; Tier 1 runs
+   on listed pairs only, so holds the template-major rows alone: kind), else a plain one, and the FP16 gate where this build has it. Every screener spectrum is loaded. */
+static int hmf_cluster_plans(ap_hmf_plan *p,size_t m,int nc,const float *specs,int kind,
                              ap_mf_plan **out_mf,void **out_g16){
   const long pbmax=ap_env_int("MF_PBMAX",-1);
   const int lw=ap_lane_width();
   const size_t pblim=pbmax>=0 ? (size_t)pbmax : (lw>=16 ? 1024u : 512u);
   const size_t min_ntmpl=(lw>0) ? (size_t)lw : 16u;
   ap_mf_plan *cmf=NULL;
-  if((size_t)nc>=min_ntmpl && m<=pblim) cmf=ap_mf_create_borrowing(m,p->nd,nc,AP_MF_PAIRBATCH);
+  if((size_t)nc>=min_ntmpl && m<=pblim) cmf=ap_mf_create_borrowing(m,p->nd,nc,kind);
   if(!cmf) cmf=ap_mf_create_borrowing(m,p->nd,nc,AP_MF_PLAIN);
   void *cg16=ap_gate16_available() ? ap_gate16_create(m,p->nd,nc) : NULL;
   int ok = cmf && (!ap_gate16_available() || cg16);
@@ -1639,7 +1559,7 @@ int ap_hmf_set_tier0_clusters(ap_hmf_plan *p,int nc,const float *specs,
 
   ap_mf_plan *cmf=NULL;
   void *cg16=NULL;
-  if(hmf_cluster_plans(p,p->tier[0].m,nc,specs,&cmf,&cg16)) return -1;
+  if(hmf_cluster_plans(p,p->tier[0].m,nc,specs,AP_MF_PAIRBATCH,&cmf,&cg16)) return -1;
   int *coff=malloc((size_t)(nc+1)*sizeof(int));
   int *cmem=malloc((size_t)p->nt*sizeof(int));
   unsigned char *cpend=calloc((size_t)p->nd,1);
@@ -1688,7 +1608,7 @@ int ap_hmf_set_tier1_clusters(ap_hmf_plan *p,int nc,const float *specs,
   const size_t m1=p->tier[1].m;
   ap_mf_plan *cmf=NULL;
   void *cg16=NULL;
-  if(hmf_cluster_plans(p,m1,nc,specs,&cmf,&cg16)) return -1;
+  if(hmf_cluster_plans(p,m1,nc,specs,AP_MF_PAIRBATCH_SPARSE,&cmf,&cg16)) return -1;
   const int want_q15=ap_mf_q15_lanes(cmf)>0;
   int16_t *cqtm=want_q15 ? ap_alloc64((size_t)nc*(2*m1+32)*sizeof(int16_t)) : NULL;
   float *cqts=want_q15 ? calloc((size_t)nc,sizeof(float)) : NULL;
@@ -2514,7 +2434,7 @@ static int refine_direct_pair(ap_hmf_plan *p,int d,int t,const ap_peak *loc,size
                               size_t R,size_t binsize,size_t rem,float threshold,
                               ap_peak *out,size_t nb,size_t start,size_t end){
   const size_t n=p->n;
-  const int L=p->tap_len[t], c=L/2;
+  const int L=p->taps->len[t], c=L/2;
   const long hw=(long)p->dir_hw*(long)R;
   /* Build, sort, and merge touching or overlapping lag windows. */
   long rlo[64], rhi[64]; int nr=0;
@@ -2599,8 +2519,7 @@ static int refine_direct_pair(ap_hmf_plan *p,int d,int t,const ap_peak *loc,size
       x=p->dx;
     }
   }
-  const float *tr=p->taps[t];
-  const float *ti=p->tap_cplx ? tr+tap_imag_offset(L) : NULL;
+  const float *tr=ap_taps_re(p->taps,t), *ti=ap_taps_im(p->taps,t);
   const float t2=threshold>0.f ? threshold*threshold : 0.f;
   for(size_t b=0;b<nb;b++) out[b]=(ap_peak){-1,0.f,0.f,t2};
   for(int w=0;w<nw;w++){
@@ -2648,7 +2567,7 @@ static int survivor_needs_sub(const ap_hmf_plan *p,const hmf_tier *tr,
   long a0=(long)ce.index*(long)R-hw, b0=(long)ce.index*(long)R+hw+1;
   if(a0<(long)start) a0=(long)start;
   if(b0>(long)hi) b0=(long)hi;
-  return b0>a0 && p->dir_lagtap*(double)(b0-a0)*p->tap_len[gt] < p->dir_fftpair;
+  return b0>a0 && p->dir_lagtap*(double)(b0-a0)*p->taps->len[gt] < p->dir_fftpair;
 }
 
 static int hmf_refine(ap_hmf_plan *p, hmf_ws *ws, const int *fire_d, const int *fire_t,

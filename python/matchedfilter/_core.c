@@ -377,6 +377,106 @@ typedef struct { PyObject_HEAD ap_mf_plan *p; Py_ssize_t n; int nd,nt; ap_peak *
                  PyObject *kept; /* list of the series whose block spectra the plan keeps
                                     (keep_series), held so their memory stays theirs */ } MFObject;
 
+/* Taps(rows, counts): a bank's FIR taps (taps.h), held once and shared by the plans that refine
+   with them, the follow-up steps and whatever makes their spectra. Never written, so a call may
+   read them with the GIL released while others do. */
+typedef struct { PyObject_HEAD ap_taps *t; } TapsObject;
+static PyTypeObject TapsType;
+static void Taps_dealloc(TapsObject *self){
+  ap_taps_release(self->t);
+  Py_TYPE(self)->tp_free((PyObject*)self);
+}
+static PyObject *Taps_new(PyTypeObject *type,PyObject *args,PyObject *kw){
+  PyObject *rows; Py_buffer b,bc;
+  if(kw && PyDict_Size(kw)){ PyErr_SetString(PyExc_TypeError,"Taps takes no keywords"); return NULL; }
+  if(!PyArg_ParseTuple(args,"Oy*",&rows,&bc)) return NULL;
+  if(PyObject_GetBuffer(rows,&b,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0){ PyBuffer_Release(&bc); return NULL; }
+  const char *f=b.format ? b.format : "B";
+  if(*f=='<' || *f=='=' || *f=='@') f++;
+  const int cplx=!strcmp(f,"Zf");
+  ap_taps *t=NULL;
+  if(b.ndim!=2 || !(cplx || !strcmp(f,"f")) || b.shape[0]<1 || b.shape[0]>INT_MAX || b.shape[1]<1
+     || bc.len!=b.shape[0]*(Py_ssize_t)sizeof(int64_t))
+    PyErr_SetString(PyExc_ValueError,"Taps: need (templates, taps) float32 or complex64 rows and "
+                    "one int64 count each");
+  else {
+    const int64_t *c=bc.buf; int ok=1;
+    for(Py_ssize_t i=0;i<b.shape[0];i++) if(c[i]<0 || c[i]>b.shape[1]) ok=0;
+    if(!ok) PyErr_SetString(PyExc_ValueError,"Taps: a count is outside its row");
+    else if(!(t=ap_taps_create(b.buf,(size_t)b.shape[1],c,(int)b.shape[0],cplx))) PyErr_NoMemory();
+  }
+  PyBuffer_Release(&b); PyBuffer_Release(&bc);
+  if(!t) return NULL;
+  TapsObject *self=(TapsObject*)type->tp_alloc(type,0);
+  if(!self){ ap_taps_release(t); return NULL; }
+  self->t=t;
+  return (PyObject*)self;
+}
+/* The rows argument of a method: None (every template) or a contiguous int64 array of them.
+   0, or -1 with the exception set; *view is held when *rows is not NULL. */
+static int taps_rows_arg(const ap_taps *t,PyObject *o,Py_buffer *view,const int64_t **rows,int *count){
+  *rows=NULL; *count=t->nt;
+  if(o==Py_None) return 0;
+  if(PyObject_GetBuffer(o,view,PyBUF_C_CONTIGUOUS)<0) return -1;
+  const Py_ssize_t k=view->len/(Py_ssize_t)sizeof(int64_t); const int64_t *r=view->buf;
+  int ok=view->itemsize==(Py_ssize_t)sizeof(int64_t) && k<=INT_MAX;
+  for(Py_ssize_t i=0;ok && i<k;i++) if(r[i]<0 || r[i]>=t->nt) ok=0;
+  if(!ok){ PyBuffer_Release(view); PyErr_SetString(PyExc_ValueError,"Taps: rows must be int64 indices of its templates"); return -1; }
+  *rows=r; *count=(int)k;
+  return 0;
+}
+/* read_into(rows, out): the taps of those templates as they were given, zero-padded, in out
+   (rows, m) of the taps' type. spectra_into(rows, out): their spectra on out's block length,
+   (rows, n) complex64, centre tap at lag 0, not conjugated. */
+static PyObject *taps_into(TapsObject *self,PyObject *args,int spectra){
+  PyObject *o; Py_buffer out,view; const int64_t *rows; int count,r=-1;
+  if(!PyArg_ParseTuple(args,"Ow*",&o,&out)) return NULL;
+  if(taps_rows_arg(self->t,o,&view,&rows,&count)<0){ PyBuffer_Release(&out); return NULL; }
+  const Py_ssize_t item=(spectra||self->t->cplx?2:1)*(Py_ssize_t)sizeof(float);
+  const Py_ssize_t width=count ? out.len/(item*count) : 0;
+  if(!count) r=0;
+  else if(out.len!=width*item*count || width<1 || (spectra && !ap_supported((size_t)width)))
+    PyErr_SetString(PyExc_ValueError,"Taps: out does not hold one row per template asked for, of "
+                    "a length a transform has");
+  else {
+    Py_BEGIN_ALLOW_THREADS
+    if(spectra) r=ap_taps_spectra(self->t,rows,count,(size_t)width,out.buf);
+    else { ap_taps_rows(self->t,rows,count,(size_t)width,out.buf); r=0; }
+    Py_END_ALLOW_THREADS
+    if(r<0) PyErr_NoMemory();
+  }
+  if(rows) PyBuffer_Release(&view);
+  PyBuffer_Release(&out);
+  if(r<0) return NULL;
+  Py_RETURN_NONE;
+}
+static PyObject *Taps_read_into(TapsObject *self,PyObject *args){ return taps_into(self,args,0); }
+static PyObject *Taps_spectra_into(TapsObject *self,PyObject *args){ return taps_into(self,args,1); }
+static PyObject *Taps_get_nbytes(TapsObject *self,void *closure){
+  (void)closure; return PyLong_FromSize_t(ap_taps_nbytes(self->t));
+}
+static PyObject *Taps_get_complex(TapsObject *self,void *closure){
+  (void)closure; return PyBool_FromLong(self->t->cplx);
+}
+static Py_ssize_t Taps_len(TapsObject *self){ return self->t->nt; }
+static PyMethodDef Taps_methods[]={
+  {"read_into",(PyCFunction)Taps_read_into,METH_VARARGS,"read_into(rows, out): the taps of templates rows (int64, or None for all) as given, zero-padded, into out (rows, m)"},
+  {"spectra_into",(PyCFunction)Taps_spectra_into,METH_VARARGS,"spectra_into(rows, out): their spectra on n-sample blocks (centre tap at lag 0, not conjugated) into out (rows, n) complex64"},
+  {NULL,NULL,0,NULL}};
+static PyGetSetDef Taps_getset[]={
+  {"nbytes",(getter)Taps_get_nbytes,NULL,"heap bytes of the taps and their tables",NULL},
+  {"complex",(getter)Taps_get_complex,NULL,"whether the taps are complex",NULL},
+  {NULL,NULL,NULL,NULL,NULL}};
+static PySequenceMethods Taps_sequence={.sq_length=(lenfunc)Taps_len};
+static PyTypeObject TapsType={
+  PyVarObject_HEAD_INIT(NULL,0)
+  .tp_name="matchedfilter._core.Taps", .tp_basicsize=sizeof(TapsObject),
+  .tp_flags=Py_TPFLAGS_DEFAULT, .tp_new=Taps_new, .tp_dealloc=(destructor)Taps_dealloc,
+  .tp_methods=Taps_methods, .tp_getset=Taps_getset, .tp_as_sequence=&Taps_sequence,
+  .tp_doc="Taps(rows, counts): a bank's FIR taps, (templates, taps) float32 or complex64 with "
+          "counts int64 of each row used, held once in the layout the kernels read",
+};
+
 /* One filter object per thread. Methods release the GIL while the kernels run, and a
    plan's buffers are not safe for two calls at once: a second thread calling into the
    same object would corrupt them. GUARDED wraps a method so that a call while another is
@@ -1066,17 +1166,11 @@ static PyObject *HMF_set_thresholds(HMFObject *self,PyObject *args){
 /* set_taps(taps, stride, counts, complex=False): taps float32 or complex64 (nt, stride),
    counts int64 (nt,). */
 static PyObject *HMF_set_taps(HMFObject *self,PyObject *args){
-  Py_buffer bt,bc; Py_ssize_t stride; int cplx=0;
-  if(!PyArg_ParseTuple(args,"y*ny*|p",&bt,&stride,&bc,&cplx)) return NULL;
-  int r=-1;
-  const Py_ssize_t elem=cplx ? 2*(Py_ssize_t)sizeof(float) : (Py_ssize_t)sizeof(float);
-  if(stride>0 && buf_holds(bt.len,self->nt,stride,elem)
-     && bc.len>=(Py_ssize_t)self->nt*(Py_ssize_t)sizeof(int64_t))
-    r = cplx ? ap_hmf_set_taps_complex(self->p,(const float*)bt.buf,(size_t)stride,(const int64_t*)bc.buf)
-             : ap_hmf_set_taps(self->p,(const float*)bt.buf,(size_t)stride,(const int64_t*)bc.buf);
-  PyBuffer_Release(&bt); PyBuffer_Release(&bc);
-  if(r<0){ PyErr_SetString(PyExc_ValueError,"matchedfilter: bad taps (need nt rows of float32 "
-                           "or complex64 taps, int64 counts in [1, min(stride, n)])"); return NULL; }
+  PyObject *taps;
+  if(!PyArg_ParseTuple(args,"O!",&TapsType,&taps)) return NULL;
+  if(ap_hmf_set_taps(self->p,((TapsObject*)taps)->t)<0){
+    PyErr_SetString(PyExc_ValueError,"matchedfilter: bad taps (need one row per template, each "
+                    "of 1 to n taps)"); return NULL; }
   Py_RETURN_NONE;
 }
 /* set_real_series(on) -> True if run_series now reads real float32 series. */
@@ -1287,7 +1381,7 @@ GUARDED(HMFObject,HMF_tier_stats)
 GUARDED(HMFObject,HMF_tier_inputs)
 static PyMethodDef HMF_methods[]={
   {"series_group",(PyCFunction)HMF_series_group_g,METH_NOARGS,"actual series block group"},
-  {"set_taps",(PyCFunction)HMF_set_taps_g,METH_VARARGS,"set_taps(taps float32 (nt, stride), stride, counts int64 (nt,)): each template's real FIR taps"},
+  {"set_taps",(PyCFunction)HMF_set_taps_g,METH_VARARGS,"set_taps(taps): each template's FIR taps, a Taps the plan keeps a reference to"},
   {"set_real_series",(PyCFunction)HMF_set_real_series_g,METH_VARARGS,"set_real_series(on, stride=1) -> True if run_series now reads real float32 series (half-size block transforms); stride 2 reads one lane of a complex series"},
   {"set_direct",(PyCFunction)HMF_set_direct_g,METH_VARARGS,"set_direct(on, halfwidth=1) -> True if survivors are now refined by direct correlation where cheaper"},
   {"direct_stats",(PyCFunction)HMF_direct_stats_g,METH_NOARGS,"direct refine counters and prices"},
@@ -1552,12 +1646,12 @@ static PyTypeObject BlockType={
    the others are made from their taps when a run needs them, into a slot of the group's
    store (SpectrumStore). The arrays are the group's, held as views, not copied. */
 typedef struct {
-  Py_buffer taps, counts, spectra, spectrum_rows, tmap_view;
-  int held;                      /* the views held: 1 taps, 2 counts, 4 spectra, 8 rows, 16 tmap */
+  ap_taps *taps;                 /* a reference, or NULL */
+  Py_buffer spectra, spectrum_rows, tmap_view;
+  int held;                      /* the views held: 4 spectra, 8 rows, 16 tmap */
   SpectrumStoreObject *store;    /* a reference, or NULL */
-  int nt, tr_cplx;
+  int nt;
   size_t n; int64_t step, c_bad;
-  Py_ssize_t row_floats;         /* floats per row of taps */
   const int64_t *tmap;           /* [nt] bank template index of each row (tmap_view) */
 } hmf_single;
 typedef struct {
@@ -1579,8 +1673,7 @@ static void hmf_table_free_contents(HMFTableObject *self){
   if(self->singles){
     for(int i=0;i<self->nsingles;i++){
       hmf_single *g=&self->singles[i];
-      if(g->held&1) PyBuffer_Release(&g->taps);
-      if(g->held&2) PyBuffer_Release(&g->counts);
+      ap_taps_release(g->taps);
       if(g->held&4) PyBuffer_Release(&g->spectra);
       if(g->held&8) PyBuffer_Release(&g->spectrum_rows);
       if(g->held&16) PyBuffer_Release(&g->tmap_view);
@@ -1653,14 +1746,13 @@ static void *hmf_table_copy(PyObject *o,Py_ssize_t count,Py_ssize_t item,int all
   PyBuffer_Release(&b);
   return out;
 }
-/* A single-template step from its tuple (n, step, c_bad, tmap, taps|None, counts|None,
-   spectra|None, spectrum_rows|None, store|None); see hmf_single. 0, or -1 with the
+/* A single-template step from its tuple (n, step, c_bad, tmap, taps|None, spectra|None,
+   spectrum_rows|None, store|None); see hmf_single. 0, or -1 with the
    exception set. */
 static int hmf_single_init(hmf_single *g,PyObject *item){
-  Py_ssize_t n,step,c_bad; PyObject *tmap,*taps,*counts,*spectra,*rows,*store;
+  Py_ssize_t n,step,c_bad; PyObject *tmap,*taps,*spectra,*rows,*store;
   memset(g,0,sizeof(*g));
-  if(!PyArg_ParseTuple(item,"nnnOOOOOO",&n,&step,&c_bad,&tmap,&taps,&counts,&spectra,&rows,
-                       &store)) return -1;
+  if(!PyArg_ParseTuple(item,"nnnOOOOO",&n,&step,&c_bad,&tmap,&taps,&spectra,&rows,&store)) return -1;
   if(n<16 || (n&(n-1)) || !ap_supported((size_t)n) || step<1 || c_bad<0){
     PyErr_SetString(PyExc_ValueError,"HMFTable: a single-template step's block geometry is invalid");
     return -1;
@@ -1683,29 +1775,20 @@ static int hmf_single_init(hmf_single *g,PyObject *item){
       if(r[i]>=ns || (r[i]<0 && taps==Py_None)){ PyErr_SetString(PyExc_ValueError,bad); return -1; }
   }
   if(taps!=Py_None){
-    if(PyObject_GetBuffer(taps,&g->taps,PyBUF_C_CONTIGUOUS|PyBUF_FORMAT)<0) return -1;
-    g->held|=1;
-    const char *f=g->taps.format?g->taps.format:"B";
-    if(*f=='<' || *f=='=' || *f=='@') f++;
-    if(g->taps.ndim!=2 || g->taps.shape[0]!=nt || !(( !strcmp(f,"f") && g->taps.itemsize==4)
-                                                      || (!strcmp(f,"Zf") && g->taps.itemsize==8))){
-      PyErr_SetString(PyExc_ValueError,"HMFTable: taps must be (templates, taps) float32 or complex64");
+    if(!PyObject_TypeCheck(taps,&TapsType) || ((TapsObject*)taps)->t->nt!=nt){
+      PyErr_SetString(PyExc_ValueError,"HMFTable: taps must be a Taps with one row per template");
       return -1;
     }
-    g->tr_cplx=g->taps.itemsize==8;
-    g->row_floats=g->taps.shape[1]*(g->taps.itemsize/4);
-    if(PyObject_GetBuffer(counts,&g->counts,PyBUF_C_CONTIGUOUS)<0) return -1;
-    g->held|=2;
+    g->taps=ap_taps_retain(((TapsObject*)taps)->t);
     if(!PyObject_TypeCheck(store,&SpectrumStoreType) || !((SpectrumStoreObject*)store)->spec
        || ((SpectrumStoreObject*)store)->n!=(size_t)n){
       PyErr_SetString(PyExc_ValueError,"HMFTable: a step with taps needs its group's SpectrumStore of n bins");
       return -1;
     }
     Py_INCREF(store); g->store=(SpectrumStoreObject*)store;
-    if(g->counts.len!=nt*8){ PyErr_SetString(PyExc_ValueError,bad); return -1; }
-    const int64_t *c=g->counts.buf, *r=(g->held&8)?g->spectrum_rows.buf:NULL;
+    const int *len=g->taps->len; const int64_t *r=(g->held&8)?g->spectrum_rows.buf:NULL;
     for(Py_ssize_t i=0;i<nt;i++)
-      if((!r || r[i]<0) && (c[i]<1 || c[i]>n || c[i]>g->taps.shape[1])){ PyErr_SetString(PyExc_ValueError,bad); return -1; }
+      if((!r || r[i]<0) && (len[i]<1 || len[i]>n)){ PyErr_SetString(PyExc_ValueError,bad); return -1; }
   } else if(spectra==Py_None){
     PyErr_SetString(PyExc_ValueError,bad); return -1;
   }
@@ -2284,8 +2367,8 @@ static int hmf_run_singles(HMFTableObject *self,PyObject *calls_arg,hmf_single_o
     if(given>=0){
       jb->spec=(float*)g->spectra.buf+(size_t)given*2*g->n; jb->spec_ready=1;
     } else {
-      jb->rate_one=1; jb->L=(int)((const int64_t*)g->counts.buf)[row]; jb->tr_cplx=g->tr_cplx;
-      jb->tr=(const float*)g->taps.buf+(size_t)row*(size_t)g->row_floats;
+      jb->rate_one=1; jb->L=g->taps->len[row];
+      jb->tr=ap_taps_re(g->taps,row); jb->ti=ap_taps_im(g->taps,row);
     }
   }
   /* the spectra made from taps: a slot of the group's store (least recently used first; a
@@ -5910,6 +5993,7 @@ PyMODINIT_FUNC PyInit__core(void){
   if(PyType_Ready(&RootType)<0) return NULL;
   if(PyType_Ready(&HMFTableType)<0) return NULL;
   if(PyType_Ready(&SpectrumStoreType)<0) return NULL;
+  if(PyType_Ready(&TapsType)<0) return NULL;
   if(PyType_Ready(&BlockType)<0) return NULL;
   PyObject *m=PyModule_Create(&mod);
   if(!m) return NULL;
@@ -5918,6 +6002,7 @@ PyMODINIT_FUNC PyInit__core(void){
   Py_INCREF(&RootType); PyModule_AddObject(m,"Root",(PyObject*)&RootType);
   Py_INCREF(&HMFTableType); PyModule_AddObject(m,"HMFTable",(PyObject*)&HMFTableType);
   Py_INCREF(&SpectrumStoreType); PyModule_AddObject(m,"SpectrumStore",(PyObject*)&SpectrumStoreType);
+  Py_INCREF(&TapsType); PyModule_AddObject(m,"Taps",(PyObject*)&TapsType);
   Py_INCREF(&BlockType); PyModule_AddObject(m,"Block",(PyObject*)&BlockType);
   return m;
 }

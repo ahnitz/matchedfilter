@@ -18,6 +18,7 @@ from ._choice import _AUTOTUNE_LOCK, _autotune_enabled, _log_autotune
 from ._filter import MatchedFilter, _from_any
 from ._gatedraws import _BEFF_MIN
 from ._shared import shared_view
+from ._taps import tap_rows
 
 
 def _detach(res):
@@ -408,7 +409,10 @@ class HierarchicalFilter(MatchedFilter):
         screeners."""
         super()._count_held(tally)
         d = self.__dict__
-        tally.arrays(d.get("_taps"))
+        taps = d.get("_taps")
+        if taps is not None:
+            tally.compiled(taps[0])
+            tally.arrays(taps[1])
         tally.arrays([v.cluster for v in d.get("_tier0_donors", {}).values()])
         tally.compiled(d.get("_template_owner"))
         states = [d] + list(d.get("_profiles", {}).values())
@@ -464,7 +468,7 @@ class HierarchicalFilter(MatchedFilter):
             self._q15 = False
         taps = getattr(self, "_taps", None)
         if taps is not None:
-            plan.set_taps(taps[0], taps[0].shape[1], taps[1], bool(taps[2]))
+            plan.set_taps(taps[0])
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------
@@ -1749,22 +1753,32 @@ class HierarchicalFilter(MatchedFilter):
 
         Parameters
         ----------
-        taps : ndarray
+        taps : ndarray or _core.Taps
             (ntemplates, m) float32 or complex64. Row t's centre tap, ``counts[t] // 2``, is at
-            lag 0.
+            lag 0. A bank hands its own :class:`_core.Taps`, which is kept, not copied.
         counts : array_like of int, optional
             Valid taps per row. Default None: all m.
         """
-        arr = np.asarray(taps)
-        cplx = np.iscomplexobj(arr)
-        taps = np.ascontiguousarray(arr, dtype=np.complex64 if cplx else np.float32)
-        if taps.ndim != 2 or taps.shape[0] != self.ntemplates:
-            raise ValueError("taps must be (ntemplates, m) = (%d, m)" % self.ntemplates)
+        held = isinstance(taps, _core.Taps)
+        if held:
+            width = self.n
+            if len(taps) != self.ntemplates or counts is None:
+                raise ValueError("a Taps needs a row per template (%d) and its counts"
+                                 % self.ntemplates)
+        else:
+            taps = np.asarray(taps)
+            taps = np.ascontiguousarray(taps, dtype=np.complex64 if np.iscomplexobj(taps)
+                                        else np.float32)
+            if taps.ndim != 2 or taps.shape[0] != self.ntemplates:
+                raise ValueError("taps must be (ntemplates, m) = (%d, m)" % self.ntemplates)
+            width = min(taps.shape[1], self.n)
         counts = (np.full(self.ntemplates, taps.shape[1], np.int64) if counts is None
                   else np.ascontiguousarray(counts, dtype=np.int64))
-        if counts.shape != (self.ntemplates,) or counts.min() < 1 or counts.max() > min(taps.shape[1], self.n):
+        if counts.shape != (self.ntemplates,) or counts.min() < 1 or counts.max() > width:
             raise ValueError("counts must be (ntemplates,) in [1, min(m, n)]")
-        self._taps = (taps, counts, cplx)
+        if not held:
+            taps = _core.Taps(taps, counts)
+        self._taps = (taps, counts, taps.complex)
         self._recalibrate_other_profiles()
         self._gtaps_info = None
         self.__dict__.pop("_call_plans", None)
@@ -1774,7 +1788,7 @@ class HierarchicalFilter(MatchedFilter):
             self._chain, self._mf, self._resolved = None, None, None
             self.__dict__.pop("_template_owner", None)
         elif self._mf is not None:
-            self._mf.set_taps(taps, taps.shape[1], counts, cplx)
+            self._mf.set_taps(taps)
             self._resolved = None               # the direct window is part of the resolved plan
         else:
             self._resolved = None
@@ -1944,7 +1958,7 @@ class HierarchicalFilter(MatchedFilter):
             tap_stride = (int(counts.max()) + 3) & ~3
             row_words = 4 + (2 * tap_stride if cplx else tap_stride)
             buf = self._gpu.empty_shared((self.ntemplates, row_words), dtype=np.uint32)
-            _pack_tap_table(buf, arr_taps, counts, cplx, tap_stride)
+            _pack_tap_table(buf, tap_rows(arr_taps, int(counts.max())), counts, cplx, tap_stride)
             view = shared_view(buf, self._gpu)
             if self._gpu.props.managed_inputs and view is not None:
                 self._gpu._x_prefetch(view, 0, buf.nbytes, None)

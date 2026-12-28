@@ -17,6 +17,7 @@ from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (publi
 from ._windows import MAX_BINSIZE, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
+from ._taps import tap_rows, tap_spectra
 from . import _core
 from . import _held
 # The bank's joint trial and its batches' device trials live in _banktrial.
@@ -362,7 +363,7 @@ class _TemplateGroup:
 
     def __init__(self, plan, n, template_indices, c_bad, n_valid, orig_taps_max, device=None,
                  plan_factory=None, kind=None, spectra_source=None, row_source=None,
-                 stored_bins=None, group_taps=None, group_counts=None):
+                 stored_bins=None, taps=None):
         # A hierarchical plan is made up front (references and templates load into it); a flat or
         # correlation plan only when something first filters with it, so a bank kept for its
         # spectra and layout alone costs no plan memory.
@@ -372,8 +373,7 @@ class _TemplateGroup:
         self.kind = kind
         self._spectra_source = spectra_source
         self._row_source = row_source
-        self._group_taps = group_taps
-        self._group_counts = group_counts
+        self.taps = taps
         self.n = int(n)
         self._stored_bins = int(n if stored_bins is None else stored_bins)
         self.template_indices = np.asarray(template_indices, dtype=np.int64)
@@ -390,17 +390,18 @@ class _TemplateGroup:
 
     #: Attributes holding arrays, or containers of them: the group's taps and indices, its
     #: block layouts, bin phases and correlation window layouts, and its fast-call records.
-    _HELD_ARRAYS = ("_group_taps", "_group_counts", "template_indices", "_cached_layout",
+    _HELD_ARRAYS = ("template_indices", "_cached_layout",
                     "_cached_single_layout", "_phase_memo", "_windows_layouts", "_fast_calls")
     #: Attributes holding the group's plans.
     _HELD_PLANS = ("_plan", "_flat_plan", "_corr_plan", "_single_gpu_plan")
 
     def _count_held(self, tally):
-        """Add to tally (_held.Tally) what this group holds: the arrays of _HELD_ARRAYS, its
-        plans (each counts its own), and its follow-up step: the arrays it names and the
+        """Add to tally (_held.Tally) what this group holds: its taps, the arrays of
+        _HELD_ARRAYS, its plans (each counts its own), and its follow-up step: the arrays it names and the
         spectra store (_followup_cpu._single_step). The CPU single-template plans every group
         of one block length shares are the process's (_SINGLE_CPU_PLANS), not the group's."""
         d = self.__dict__
+        tally.compiled(self.taps)
         for name in self._HELD_ARRAYS:
             tally.arrays(d.get(name))
         for name in self._HELD_PLANS:
@@ -519,13 +520,18 @@ class _TemplateGroup:
 
 
 def _group_spectra(taps, counts, n, rate_ratio, analytic, rows=None, pack=False):
-    """Spectra of a group's taps on n-sample blocks (T or len(rows), n), not conjugated; with
-    pack, Hermitian-packed to n/2 bins with the Nyquist bin in DC's imaginary part (real taps)."""
+    """Spectra of a group's taps (_core.Taps) on n-sample blocks (T or len(rows), n), not
+    conjugated; with pack, Hermitian-packed to n/2 bins with the Nyquist bin in DC's imaginary
+    part (real taps)."""
     if rows is not None:
-        taps, counts = taps[rows], counts[rows]
-    spectra = np.zeros((len(counts), n), dtype=np.complex64)
-    _tap_spectra(np.ascontiguousarray(taps), np.ascontiguousarray(counts), n, rate_ratio,
-                 analytic, spectra)
+        rows = np.ascontiguousarray(np.arange(len(counts), dtype=np.int64)[rows])
+        counts = np.ascontiguousarray(counts[rows])
+    if rate_ratio == 1.0:
+        spectra = tap_spectra(taps, n, rows)
+    else:
+        spectra = np.empty((len(counts), n), dtype=np.complex64)
+        _tap_spectra(tap_rows(taps, max(int(counts.max(initial=1)), 1), rows), counts, n,
+                     rate_ratio, analytic, spectra)
     if not pack:
         return spectra
     K = n // 2
@@ -1106,8 +1112,11 @@ class TimeDomainFilterBank:
                         group_taps[r, :cnt] = self._taps_list[g_idx][:cnt]
                     elif donor is not None:
                         dg, dti = donor[int(g_idx)]
-                        group_taps[r, :cnt] = dg._group_taps[dti, :cnt]
+                        group_taps[r, :cnt] = tap_rows(dg.taps, cnt, np.array([dti]))[0]
             group_counts = np.ascontiguousarray(self.tap_counts[tmpl_indices], dtype=np.int64)
+            # The group's taps, once: its plan refines with them, its follow-ups filter with
+            # them, and its spectra are made from them.
+            group_taps = _core.Taps(group_taps, group_counts)
             self._block_lengths_arr[tmpl_indices] = chosen_N
 
             # Create matchedfilter plan
@@ -1183,8 +1192,7 @@ class TimeDomainFilterBank:
                 spectra_source=lambda s=src, p=pack: _group_spectra(pack=p, **s),
                 row_source=lambda rows, s=src: _group_spectra(rows=rows, **s),
                 stored_bins=chosen_N // 2 if pack else chosen_N,
-                group_taps=group_taps,
-                group_counts=group_counts,
+                taps=group_taps,
             )
             grp.templates_loaded = False
             self._built.append(grp)

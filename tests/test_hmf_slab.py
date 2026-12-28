@@ -173,7 +173,7 @@ def test_direct_refine_dx_cache_across_same_block_survivors(target, tap_complex,
         assert p.set_real_series(True, 2)
         p.set_reference(np.ones(n, dtype=np.float32))
         p.set_template_batch(0, specs)
-        p.set_taps(taps, L_max, tap_counts, tap_complex)
+        p.set_taps(_core.Taps(taps, tap_counts))
         p.set_thresholds([1.5, 1.8])
         assert p.set_direct(True, 2)
         assert p.set_direct_prices(1e-9, 1e9)

@@ -436,7 +436,7 @@ def test_listed_q15_tier1_sorted_and_direct_lag_parity(target, chain, use_direct
     if not p.set_q15(True):
         pytest.skip("Q15 unavailable on selected target")
     if use_direct:
-        p.set_taps(taps, tap_len, counts_tap, True)
+        p.set_taps(_core.Taps(taps, counts_tap))
         p.set_direct_prices(1e-4, 1e6)
         p.set_direct(True, 2)
 
@@ -802,7 +802,7 @@ def test_gate16_sparse_later_tiers_and_calibration_key(monkeypatch):
         p.set_thresholds([2.0, 2.8, 3.4])
         p.set_q15(False)
         if use_direct:
-            p.set_taps(taps, tap_len, counts_tap, False)
+            p.set_taps(_core.Taps(taps, counts_tap))
             p.set_direct_prices(1e-4, 1e6)
             p.set_direct(True, 2)
         res_raw = _core.HMF.run_series_batch_sparse(
@@ -1041,11 +1041,11 @@ def test_complex_series_half_prefix_and_fft_refine_completion(target, n, mode):
         p.set_thresholds([1.8, 2.2])
         p.set_q15(True)
         if mode == "direct":
-            p.set_taps(taps, tap_len, counts_tap, True)
+            p.set_taps(_core.Taps(taps, counts_tap))
             p.set_direct_prices(1e-4, 1e6)
             p.set_direct(True, 2)
         elif mode == "direct_fallback_and_peer" and p_idx == 0:
-            p.set_taps(taps, tap_len, counts_tap, True)
+            p.set_taps(_core.Taps(taps, counts_tap))
             p.set_direct_prices(1e6, 1.0)
             p.set_direct(True, 2)
         plans.append(p)

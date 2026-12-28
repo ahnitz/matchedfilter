@@ -23,12 +23,22 @@ def test_a_q15_screen_range_that_overflows_is_refused():
     assert (passed == 7).all()
 
 
-def test_a_tap_stride_that_overflows_the_size_check_is_refused():
+def test_taps_that_do_not_fit_their_rows_or_their_plan_are_refused():
     h = _core.HMF(2048, 1, 4, [256, 512])
-    taps = np.zeros(16, np.float32)
-    counts = np.full(4, 3, np.int64)
+    rows, counts = np.zeros((4, 5), np.float32), np.full(4, 3, np.int64)
+    for bad in (counts[:3], np.array([3, 3, 6, 3]), np.array([3, -1, 3, 3])):
+        with pytest.raises(ValueError):
+            _core.Taps(rows, bad)
     with pytest.raises(ValueError, match="bad taps"):
-        h.set_taps(taps, 2**62, counts)
+        h.set_taps(_core.Taps(rows[:3], counts[:3]))                 # a row short
+    with pytest.raises(ValueError, match="bad taps"):
+        h.set_taps(_core.Taps(rows, np.array([3, 0, 3, 3])))         # a template with no taps
+    taps = _core.Taps(rows, counts)
+    for bad in (np.array([0, 4]), np.array([-1])):
+        with pytest.raises(ValueError, match="rows"):
+            taps.read_into(bad, np.zeros((2, 5), np.float32))
+    with pytest.raises(ValueError, match="length a transform has"):
+        taps.spectra_into(None, np.zeros((4, 100), np.complex64))
 
 
 def test_taps_to_spectra_refuses_an_output_size_that_overflows():

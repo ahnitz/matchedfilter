@@ -51,26 +51,19 @@ def _single_step(bank, g):
     Returns
     -------
     tuple
-        ``(n, step, c_bad, template indices, taps, counts, spectra, spectrum rows, store)``:
+        ``(n, step, c_bad, template indices, taps, spectra, spectrum rows, store)``:
         the group's block geometry and its templates' indices in the bank's input; its taps
-        and their counts (or None); the spectra given (or None) and per template its row in
+        (_core.Taps, or None); the spectra given (or None) and per template its row in
         them (-1: made from taps); the group's SpectrumStore (or None).
     """
     step = g.__dict__.get("_single_step")
     if step is not None:
         return step
     nt = len(g.template_indices)
-    src = (g._row_source.__defaults__[0]
-           if getattr(g._row_source, "__defaults__", None) else None)
-    taps = counts = spectra = spectrum_rows = store = None
+    taps = spectra = spectrum_rows = store = None
     given = np.arange(nt)
-    if (bank.rate_ratio == 1.0 and isinstance(src, dict) and "taps" in src
-            and "counts" in src):
-        counts = np.ascontiguousarray(src["counts"], dtype=np.int64)
-        taps = src["taps"]
-        if taps.dtype not in (np.float32, np.complex64) or not taps.flags.c_contiguous:
-            taps = np.ascontiguousarray(
-                taps, dtype=np.complex64 if np.iscomplexobj(taps) else np.float32)
+    if bank.rate_ratio == 1.0:
+        counts, taps = bank.tap_counts[g.template_indices], g.taps
         # a template whose taps do not fit a block has its spectrum given
         given = np.flatnonzero((counts < 1) | (counts > g.n))
         store = _core.SpectrumStore(min(nt, 256), g.n)
@@ -80,7 +73,7 @@ def _single_step(bank, g):
         spectrum_rows[given] = np.arange(given.size)
     step = g._single_step = (g.n, g.n_valid, g.c_bad,
                              np.ascontiguousarray(g.template_indices, dtype=np.int64), taps,
-                             counts, spectra, spectrum_rows, store)
+                             spectra, spectrum_rows, store)
     return step
 
 

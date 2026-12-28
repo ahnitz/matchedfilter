@@ -27,8 +27,7 @@ typedef struct {
   uint32_t thr_bits;
   int rate_one;
   int L;
-  int tr_cplx;
-  const float *tr;
+  const float *tr;             /* its taps, split and conjugated (taps.h); ti NULL when real */
   const float *ti;
   float *spec;
   int spec_ready;

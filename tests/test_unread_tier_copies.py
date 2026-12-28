@@ -175,7 +175,7 @@ def test_a_direct_refine_turned_on_after_the_release_gets_the_same_peaks():
         h.set_reference(np.ones(N, dtype=np.float32))
         h.set_template_batch(0, templates)
         h.set_thresholds([1.6])
-        h.set_taps(taps, taps.shape[1], np.full(NT, taps.shape[1], np.int64), True)
+        h.set_taps(_core.Taps(taps, np.full(NT, taps.shape[1], np.int64)))
         assert h.set_tier0_clusters(s0, OFF0, MEMBERS, 0)
         _run_series(h)
         return h
@@ -226,7 +226,7 @@ def test_a_direct_refine_on_the_last_tier_keeps_its_copies():
     h.set_thresholds([2.0])
     assert h.set_tier0_clusters(s0, OFF0, MEMBERS, 0)
     taps = np.fft.ifft(templates, axis=1)[:, :64].astype(np.complex64)
-    h.set_taps(taps, 64, np.full(NT, 64, np.int64), True)
+    h.set_taps(_core.Taps(taps, np.full(NT, 64, np.int64)))
     assert h.set_direct(True, 2)
     h.release_unused()
     assert h.released() == ()

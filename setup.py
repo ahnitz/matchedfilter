@@ -129,7 +129,7 @@ SOURCES = (
     + [(s, CXX + ARCH, DEFS) for s in HWY_SRC]   # same baseline, or the
                                                  # dispatch tables disagree
     + [(s, BASE + ARCH, []) for s in ("src/alloc.c", "src/matchfilt.c", "src/hmf.c", "src/dispatch.c",
-                                      "src/simulate.c", "src/followup.c",
+                                      "src/simulate.c", "src/followup.c", "src/taps.c",
                                       "python/matchedfilter/_core.c")]
 )
 
