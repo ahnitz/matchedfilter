@@ -1194,8 +1194,9 @@ class HierarchicalFilter(MatchedFilter):
         Parameters
         ----------
         value : float, sequence of float or None
-            One threshold per tier of the pinned chain (a bare number for a one-tier chain).
-            None returns to the model.
+            One threshold per tier of the pinned chain (a bare number for a one-tier chain), or
+            of a bank's ``coarse_band_hz``, whose plans then run those tiers as they are, with
+            no screen or shared screeners. None returns to the model.
 
         Raises
         ------
@@ -1206,18 +1207,39 @@ class HierarchicalFilter(MatchedFilter):
         if value is None:
             self._cal_thr = None
             self._resolved = None
+            if self._bands is not None:
+                self._pin(None)
             return
         vals = (value,) if np.isscalar(value) else tuple(value)
         vals = tuple(float(v) for v in vals)
         for v in vals:
             if not np.isfinite(v) or v < 0 or v > float(np.finfo(np.float32).max):
                 raise ValueError("coarse thresholds must be finite nonnegative float32, or None")
-        if self._pinned is None:
+        chain = self._pinned or self._bands
+        if chain is None:
             raise ValueError("explicit thresholds require an explicit band (a pinned chain)")
-        if len(vals) != len(self._pinned):
-            raise ValueError("chain %s needs %d thresholds" % (self._pinned, len(self._pinned)))
+        if len(vals) != len(chain):
+            raise ValueError("chain %s needs %d thresholds" % (chain, len(chain)))
         self._cal_thr = vals
         self._resolved = None
+        self._pin(chain)
+
+    def _pin(self, chain):
+        """Run chain as it stands, or (None) the chain chosen again on next use, in every
+        profile. The plan is rebuilt then and replays its reference, templates and data."""
+        if self._pinned == chain:
+            return
+        self._pinned = chain
+
+        def one():
+            self._chain, self._mf, self._q15 = chain, None, False
+            self._tier0_clusters, self._tier1_clusters = {}, {}
+            self._synced_t0 = self._synced_t1 = None
+            if self._gpu is not None:
+                self._tdirty = True
+        self._each_profile(one)
+        self.__dict__.pop("_template_owner", None)
+        self.__dict__.pop("_call_plans", None)
 
     def set_first_stage(self, snr):
         """Calibrate the gates at another signal strength than the constructor's.

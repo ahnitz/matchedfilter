@@ -388,7 +388,8 @@ while True:
   called again once its bank is built.
 - **Input blocks.** `BlockInput.valid` is the span searched: the new samples. The root's
   transform is of the whole input block whatever that span, so with short updates it is most
-  of the work.
+  of the work. Divide the block's spectrum by the noise spectrum once and pass that, rather
+  than `psds`, which has every root divide it again.
 
 Measured on one core of a busy Zen 5 desktop: 12 roots of an Einstein Telescope bank
 (1024 s blocks, 49,372 templates of 297 complex taps on average, in leaves of 86; 1024-sample

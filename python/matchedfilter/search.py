@@ -397,7 +397,7 @@ class PeaksContext:
         search = self._search
         node = search._parent[id(self.leaf)] if node is None else node
         if not self._settled:
-            search._settle()
+            search._settle(self.root)
             self._settled = True
         ser = self._node_series(channel, node)
         if span is not None:
@@ -985,6 +985,7 @@ class HierarchicalSearch:
         self._trial_run = None           # the leaf banks' joint trials of a run under a budget
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
         #                                  block's end, the allowance over the budget)
+        self._root_leaves = {}           # root -> the ids of the leaves below it
         self._place = {}                 # inner-holding node -> its place in its root's walk
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
         self.root_counts = {}
@@ -1158,9 +1159,9 @@ class HierarchicalSearch:
         gatechain.release_plans()
         _core.trim_caches()
 
-    def _settle(self):
-        """Wait for inner rows still being written on a device: a host reader follows."""
-        for batch in self._inner.values():
+    def _settle(self, root):
+        """Wait for root's inner rows still being written on a device: a host reader follows."""
+        for batch in self._root_batches(root):
             if batch.in_flight:
                 batch.bank.wait()
                 batch.in_flight = False
@@ -1753,6 +1754,17 @@ class HierarchicalSearch:
             if keep_before:
                 _core.map_keep(keep_before)
 
+    def _root_banks(self, root):
+        """The leaf banks below root built so far: all that a chunk of root runs. (A search
+        over many roots holds thousands of others; nothing done per root may visit them.)"""
+        ids = self._root_leaves.get(id(root))
+        if ids is None:
+            ids = self._root_leaves[id(root)] = {id(lf) for lf in self._leaves_below(root)}
+        banks = self._leaf_banks
+        if self._bank_per_profile:
+            return [bank for key, bank in banks.items() if key[0] in ids]
+        return [banks[key] for key in ids if key in banks]
+
     def _root_batches(self, root):
         """The inner batches of root's tree made so far, in walk order."""
         return [self._inner[id(node)] for node in self._inner_below(root)
@@ -2054,10 +2066,10 @@ class HierarchicalSearch:
             # A bank of the round that decided its trial takes the winner at its next call,
             # which a leaf with no window left never makes: take it here, before the chunk,
             # when the last chunk's hooks have run (on any device).
-            for b in self._leaf_banks.values():
+            for b in self._root_banks(root):
                 _banktrial.take_lock(b)
         return ok and not playing() and not any(
-            getattr(b, "_in_trial", False) for b in self._leaf_banks.values())
+            getattr(b, "_in_trial", False) for b in self._root_banks(root))
 
     def _inner_below(self, node):
         """node and the inner nodes below it that have inner children (a batch)."""
@@ -2290,7 +2302,7 @@ class HierarchicalSearch:
             t0 = time.perf_counter()
             compute0 = _steps.STEP_COMPUTE_SECONDS
             # the leaf banks stay as these peaks were made while the hooks read them
-            with _banktrial.reading(self._leaf_banks.values()):
+            with _banktrial.reading(self._root_banks(step.root)):
                 for lf, peaks, scales in found:
                     step.on_peaks(PeaksContext(self, step.root, lf, step.chunk, step.active,
                                                step.tags, peaks, step.held, scales,

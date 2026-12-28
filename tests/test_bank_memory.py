@@ -375,3 +375,31 @@ def test_a_nested_run_over_several_roots_is_refused():
     with pytest.raises(RuntimeError, match="several roots"):
         search.run(inputs, on_peaks=lambda ctx: search.run(inputs))
     search.run(inputs)
+
+
+def test_a_root_visits_its_own_banks_only():
+    """The work of a run over many roots is each root's own: what is asked of the leaf banks
+    before a chunk is asked of the running root's."""
+    roots = [_root(np.random.default_rng(21 + i), 2, "r%d" % i) for i in range(3)]
+    search = HierarchicalSearch(roots, 3.0, leaf_options=dict(fft_lengths=(N,), binsize=2048))
+    search.run(_noise_inputs(np.random.default_rng(24)))
+    for root in roots:
+        want = {id(search.leaf_bank(root, leaf, "A")) for m in root.children for leaf in m.children}
+        assert len(want) == 2 and {id(b) for b in search._root_banks(root)} == want
+
+
+def test_thresholds_set_by_hand_on_pinned_bands():
+    """A bank's plans with coarse_band_hz take thresholds set directly, as a pinned chain does,
+    and go back to the model's."""
+    rng = np.random.default_rng(25)
+    taps, counts = _chirps(rng, 48)
+    x = _series(rng, taps, counts)
+    bank = _bank(taps, counts, coarse_band_hz=(256.0,))
+    want = _peaks(bank.filter_series(x))
+    plan = bank._groups[0].plan
+    plan.set_coarse_threshold(1e30)
+    assert len(bank.filter_series(x).template_indices) == 0
+    plan.set_coarse_threshold(0.0)
+    assert set(zip(*want[:2])) <= set(zip(*_peaks(bank.filter_series(x))[:2]))
+    plan.set_coarse_threshold(None)
+    _assert_same_peaks(_peaks(bank.filter_series(x)), want)
