@@ -308,9 +308,9 @@ def test_a_search_with_kept_chunks_frees_its_banks_without_the_collector(build, 
     refs = [weakref.ref(b) for b in search._leaf_banks.values()]
     refs += [weakref.ref(b.bank) for b in search._inner.values()]
     held = [a for b in search._inner.values() for st in b._chan.values()
-            for a in (st["slots"], st["lane"]) if a is not None]
+            for a in (st["rows"].slots, st["rows"].lane) if a is not None]
     if build is _nested_search:
-        assert any(st["lane"] is not None for b in search._inner.values()
+        assert any(st["rows"].lane is not None for b in search._inner.values()
                    for st in b._chan.values())
     refs += [weakref.ref(a) for a in held]
     del held

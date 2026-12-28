@@ -483,6 +483,26 @@ def _clip(spans, lo, hi):
     return [(max(lo, a), min(hi, b)) for a, b in spans if min(hi, b) > max(lo, a)]
 
 
+class _Rows:
+    """A channel's row slots and lane buffer, and where each may be nonzero: what an inner batch
+    writes its outputs into. On the CPU the batches in one place of every root's tree use one
+    (HierarchicalSearch._batches): roots run one after another, and whoever writes a slot next
+    clears what it finds there."""
+
+    __slots__ = ("slots", "support", "lane", "lane_support", "key")
+
+    def __init__(self):
+        self.slots = None           # (rows, length) complex64
+        self.support = []           # per slot, the spans it was computed for: zero elsewhere
+        self.lane = None            # (length,) float32
+        self.lane_support = []
+        self.key = None             # these, as a key (set_key)
+
+    def set_key(self):
+        self.key = (id(self.slots), tuple(tuple(w) for w in self.support),
+                    tuple(self.lane_support))
+
+
 class _InnerBatch:
     """The inner children of one node, filtered over the node's output.
 
@@ -503,11 +523,14 @@ class _InnerBatch:
     parent's spans and the spans the buffer held before, so that it equals the lane
     everywhere. The buffer remembers those spans as the slots remember theirs.
 
+    rows: channel -> the _Rows its outputs go in, made where missing (default None: the
+    batch's own).
+
     device: the device the rows are correlated on and stored in -- on a GPU search the
     leaves', so a leaf reads its parent's row (or its lane of a packed row) where the
     correlation wrote it, with no host round trip."""
 
-    def __init__(self, children, length, real_input, device=None):
+    def __init__(self, children, length, real_input, device=None, rows=None):
         self.children = children
         self.length = int(length)
         counts = np.array([c.count for c in children], dtype=np.int64)
@@ -547,7 +570,8 @@ class _InnerBatch:
                 plan._continuous_plan().reserve_series(self.real_input)
         # An output depends on input within its filter's tap reach (centre tap to either end).
         self.tap_reach = int(rows_counts.max()) // 2
-        self._chan = {}                          # channel -> slots, series and regions
+        self._chan = {}                          # channel -> rows, series and regions
+        self._rows = {} if rows is None else rows
         self.in_flight = False                   # rows written on the device, not yet waited for
         self.reallocated = False                 # a channel's slots were replaced (prepare_job)
         self._alloc = self.bank.empty_shared if device is not None else None
@@ -557,8 +581,8 @@ class _InnerBatch:
         row slots and lane buffer. The series it is given are their writers'."""
         tally.owned(self.bank)
         for state in self._chan.values():
-            tally.array(state["slots"])
-            tally.array(state["lane"])
+            tally.array(state["rows"].slots)
+            tally.array(state["rows"].lane)
 
     def prepare(self, channel, series, regions, source=None):
         """Set channel's series and the merged (start, stop) spans its rows must hold this
@@ -585,9 +609,10 @@ class _InnerBatch:
         """
         if len(series) != self.length:
             raise ValueError("an inner batch's input length changed between chunks")
-        state = self._chan.setdefault(channel, {"slots": None, "support": [], "key": None,
-                                                "lane": None, "lane_support": [],
-                                                "lane_copy": None})
+        state = self._chan.get(channel)
+        if state is None:
+            state = self._chan[channel] = {"rows": self._rows.setdefault(channel, _Rows())}
+        held = state["rows"]
         dt = np.float32 if self.real_input else np.complex64
         state["lane_copy"] = None
         # On a device a parent's row -- or its lane of a packed row (stride 2) -- is read
@@ -599,13 +624,13 @@ class _InnerBatch:
             # the parent's row is written later in the table: its lane is copied there, over
             # the parent's spans and those the buffer held (zero elsewhere in both)
             parent, slot, part = source
-            if state["lane"] is None:
-                state["lane"] = _mapped_zeros((self.length,), dtype=np.float32)
+            if held.lane is None:
+                held.lane = _mapped_zeros((self.length,), dtype=np.float32)
             parent_regions = parent._chan[channel]["regions"]
-            runs = _merge(list(parent_regions) + list(state["lane_support"]))
+            runs = _merge(list(parent_regions) + list(held.lane_support))
             state["lane_copy"] = (parent, slot, 0 if part is None else part,
                                   np.array(runs, dtype=np.int64).reshape(-1, 2), parent_regions)
-            series = state["lane"]
+            series = held.lane
         elif not lane:
             _settle_device_writes()
             # A real filter's output (_real_output: real taps on a real series) is the real
@@ -633,39 +658,34 @@ class _InnerBatch:
         k = len(rows)
         sel = None if k == self.n_rows else rows
         states = [self._chan[c] for c in channels]
-        supports = [_merge([w for j in range(k) for w in st["support"][j]]) for st in states]
+        supports = [_merge([w for j in range(k) for w in st["rows"].support[j]])
+                    for st in states]
         self.bank.correlate_series_channels(
             [st["series"] for st in states], [st["regions"] for st in states],
-            [st["slots"][:k] for st in states], supports, templates=sel, wait=not on_device)
+            [st["rows"].slots[:k] for st in states], supports, templates=sel, wait=not on_device)
         self.in_flight = self.in_flight or on_device
         for st in states:
-            for j in range(k):
-                st["support"][j] = st["regions"]
-            st["key"] = self._slots_key(st)
+            st["rows"].support[:k] = [st["regions"]] * k
+            st["rows"].set_key()
         return {c: {r: j for j, r in enumerate(rows)} for c in channels}
 
     def _slots(self, channel, k):
-        """Make channel's slots hold at least k rows."""
-        state = self._chan[channel]
-        if state["slots"] is None or state["slots"].shape[0] < k:
+        """Make channel's slots hold at least k rows; returns its _Rows."""
+        held = self._chan[channel]["rows"]
+        if held.slots is None or held.slots.shape[0] < k:
             if self._alloc is None:
-                state["slots"] = _mapped_zeros((k, self.length), dtype=np.complex64)
-                state["support"] = [[] for _ in range(k)]  # where each slot may be nonzero
+                held.slots = _mapped_zeros((k, self.length), dtype=np.complex64)
+                held.support = [[] for _ in range(k)]
             else:
                 # Device rows may hold anything (a recycled allocation): every sample is
                 # support, so the bank clears what its windows do not write on the device.
                 # A host fill of the rows wrote ~80 MB of device-visible memory per channel
                 # for each search, 0.67 s of a pycbc job's 64 top templates.
-                state["slots"] = self._alloc((k, self.length))
-                state["support"] = [[(0, self.length)] for _ in range(k)]
-            state["key"] = self._slots_key(state)
-
-    @staticmethod
-    def _slots_key(state):
-        """A channel state's key (support_key): its slots' array, each slot's spans and the
-        spans its lane buffer holds."""
-        return (id(state["slots"]), tuple(tuple(w) for w in state["support"]),
-                tuple(state["lane_support"]))
+                held.slots = self._alloc((k, self.length))
+                held.support = [[(0, self.length)] for _ in range(k)]
+            held.set_key()
+            self.reallocated = True
+        return held
 
     def support_key(self, channel):
         """What channel's slots and lane buffer hold, as a key: the slots' array, each slot's
@@ -673,7 +693,7 @@ class _InnerBatch:
         correlation steps clear by it (out_support) and its lane copies copy by it, so a
         search's compiled chunk is kept under it."""
         state = self._chan.get(channel)
-        return None if state is None else state["key"]
+        return None if state is None else state["rows"].key
 
     def prepare_job(self, channel, rows):
         """Prepare channel's first len(rows) slots and return (slot_of, (corr_job, self,
@@ -681,20 +701,15 @@ class _InnerBatch:
         slots; commit(channel, k) records it once it ran."""
         state = self._chan[channel]
         k = len(rows)
-        if state["slots"] is None or state["slots"].shape[0] < k:
-            state["slots"] = _mapped_zeros((k, self.length), dtype=np.complex64)
-            state["support"] = [[] for _ in range(k)]
-            state["key"] = self._slots_key(state)
-            self.reallocated = True
-        support = state["support"]
+        held = self._slots(channel, k)
         regions = state["regions"]
         sel = None if k == self.n_rows else rows
-        out_support = _merge([w for j in range(k) for w in support[j]])
+        out_support = _merge([w for j in range(k) for w in held.support[j]])
 
         job = (self.bank, state["series"], dict(
             windows=regions,
             templates=sel,
-            out=state["slots"][:k],
+            out=held.slots[:k],
             out_support=out_support,
         ))
         return {r: j for j, r in enumerate(rows)}, (job, self, channel, k)
@@ -704,18 +719,21 @@ class _InnerBatch:
         correlation job of prepare_job wrote, and that its lane buffer holds its parent's
         spans where the table copied a lane into it (lane_copy)."""
         state = self._chan[channel]
-        regions = state["regions"]
-        support = state["support"]
-        for j in range(k):
-            support[j] = regions
+        held = state["rows"]
+        held.support[:k] = [state["regions"]] * k
         if state["lane_copy"] is not None:
-            state["lane_support"] = state["lane_copy"][4]
+            held.lane_support = state["lane_copy"][4]
             state["lane_copy"] = None
-        state["key"] = self._slots_key(state)
+        held.set_key()
+
+    def drop_rows(self):
+        """Give back the batch's own slots and lane buffers; its next chunk makes them again."""
+        self._chan.clear()
+        self._rows.clear()
 
     def view(self, channel, slot, pos):
         """Child pos's series in the slot its row was computed into."""
-        row = self._chan[channel]["slots"][slot]
+        row = self._chan[channel]["rows"].slots[slot]
         lane = self.row_of[pos][1]
         if lane is None:
             return row
@@ -755,7 +773,7 @@ class _ChunkPlan(NamedTuple):
     lengths: list       # per leaf call, its series' length
     held: dict          # channel -> inner node id -> its series
     support: dict       # channel -> inner node id -> its computed spans
-    commits: list       # (slot state, slots written, their spans, the spans its lane buffer
+    commits: list       # (_Rows, slots written, their spans, the spans its lane buffer
     #                     holds after or None where the chunk copies no lane into it, the slot
     #                     state's key after)
 
@@ -920,6 +938,9 @@ class HierarchicalSearch:
                 raise ValueError("memory_budget runs on the CPU only; this search's leaves "
                                  "run on %s" % (self._device,))
         self.memory_budget = memory_budget
+        # Roots run one after another. On the CPU they write the same rows and root outputs; on
+        # a GPU both are the device pool's or a bank's, and a budget counts each root's own.
+        self._shares_rows = self._device.kind == "cpu" and memory_budget is None
         # a GPU plan holds one calibration: there each profile has a leaf bank of its own
         self._bank_per_profile = self._device.kind == "gpu"
         self._parent = {}
@@ -929,7 +950,9 @@ class HierarchicalSearch:
         self._ready_banks = {}           # (leaf, channel) -> its bank, built and referenced
         self._references = {}            # (root, its profile's name) -> (w, delta_f) as its banks get it
         self._inner = {}
-        self._chunk_plans = OrderedDict()   # a CPU chunk's key -> its _ChunkPlan
+        self._chunk_plans = {}           # root -> its CPU chunks' keys -> _ChunkPlan, latest last
+        self._rows = {}                  # a batch's place in its root's tree, and its length ->
+        #                                  the _Rows every root's batch there writes (CPU)
         self._chunk_roots = {}              # root -> whether its chunks run as one table
         self._root_outs = {}             # (root, channel, n, parity) -> output buffer
         self._root_psd_buf = None        # reusable host scratch for BlockInput(..., psds=...)
@@ -944,12 +967,15 @@ class HierarchicalSearch:
         self._trial_run = None           # the leaf banks' joint trials of a run under a budget
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
         #                                  block's end, the allowance over the budget)
+        self._place = {}                 # inner-holding node -> its place in its root's walk
         #: The root's work done so far, {n: [blocks, band bins]}: _roofline.root_work's count.
         self.root_counts = {}
         for root in self.roots:
             if not isinstance(root, Root):
                 raise TypeError("roots must be Root nodes")
             self._index(root)
+            for place, node in enumerate(self._inner_below(root)):
+                self._place[id(node)] = place
 
     def _index(self, node):
         if id(node) in self._kids:
@@ -1085,14 +1111,18 @@ class HierarchicalSearch:
     def _batches(self, node, length, below=None):
         """Build the inner batches of node's subtree for series of length samples (once).
         On a GPU search their rows live in the leaf banks' device memory (the search's leaf
-        device). below: the inner children of node whose subtrees' batches are built too
+        device). On a CPU search without a memory budget a batch writes the rows of its place
+        in the tree, which it has to itself while its root runs, so a search over thousands of
+        roots holds one root's rows, not every root's. below: the inner children of node whose subtrees' batches are built too
         (default None: every one)."""
         inner = self._kids[id(node)][0]
         if inner and id(node) not in self._inner:
             t0 = time.perf_counter()
             self._inner[id(node)] = _InnerBatch(
                 inner, length, self._real_output(node),
-                device=self._device if self._device.kind == "gpu" else None)
+                device=self._device if self._device.kind == "gpu" else None,
+                rows=(self._rows.setdefault((self._place[id(node)], length), {})
+                      if self._shares_rows else None))
             self.timings["setup"] += time.perf_counter() - t0
         for c in (inner if below is None else below):
             self._batches(c, length)
@@ -1114,12 +1144,12 @@ class HierarchicalSearch:
         taken from the device's pool for the run (_gpuroot.DeviceRoot.take_output), so the
         search a caller builds for its next root writes the same ones, and whether the host
         or the device computes a root changes no buffer the middle stage reads. Elsewhere a
-        host array of the search's own.
+        host array of the search's own, the same for every root without a memory budget.
 
         Under a memory budget (a CPU search), ``slot`` selects either the chunk index for a
         cached host array across blocks or ``"transient"`` for a single reusable buffer."""
         which = (chunk if self.memory_budget is not None else chunk % 2) if slot is None else slot
-        key = (id(root), channel, n, which)
+        key = (None if self._shares_rows else id(root), channel, n, which)
         out = self._root_outs.get(key)
         if out is None:
             dev = self._device_root(root)
@@ -1619,12 +1649,12 @@ class HierarchicalSearch:
                                  - root_batch.bank.kept_series_bytes)
                     tally = _held.Tally()
                     for state in root_batch._chan.values():
-                        tally.array(state["slots"])
+                        tally.array(state["rows"].slots)
                     slots = tally.total
                     # Re-enable mapping reuse (bounded by remaining budget headroom) before
                     # releasing the block's slots, unused middle groups, and leaf banks.
                     _core.map_keep(max(0, int(self.memory_budget) - _root_mem()))
-                    root_batch._chan.clear()
+                    root_batch.drop_rows()
                     later_rows = [unit_row[u] for u in range(stop, len(units))
                                   if unit_row[u] is not None]
                     root_batch.bank.release_series(keep_templates=later_rows)
@@ -1673,7 +1703,7 @@ class HierarchicalSearch:
                 del self._root_outs[key]
             if id(root) in self._inner:
                 self._inner[id(root)].bank.release_series()
-                self._inner[id(root)]._chan.clear()
+                self._inner[id(root)].drop_rows()
             self._chunk_plans.clear()
             self._block_nodes = set()
             self._trial_run = None
@@ -1681,6 +1711,11 @@ class HierarchicalSearch:
             _core.trim_caches()
             if keep_before:
                 _core.map_keep(keep_before)
+
+    def _root_batches(self, root):
+        """The inner batches of root's tree made so far, in walk order."""
+        return [self._inner[id(node)] for node in self._inner_below(root)
+                if id(node) in self._inner]
 
     def _inner_nodes(self, node):
         """node (an Inner) and every inner node below it."""
@@ -1765,7 +1800,7 @@ class HierarchicalSearch:
             key = (id(root), len(held[active[0]][id(root)]), tuple(active),
                    tuple(step.pads.values()), tuple(tuple(w) for w in step.win.values()),
                    tuple((kn, tuple(w)) for kn, w in step.need.items()),
-                   tuple(b.support_key(c) for b in self._inner.values() for c in active))
+                   tuple(b.support_key(c) for b in self._root_batches(root) for c in active))
             return self._cpu_chunk(step, key)
         self._walk(root, step)
         return self._submit_leaves(step)
@@ -1995,7 +2030,7 @@ class HierarchicalSearch:
         """Run a CPU chunk's inner correlations, at every level, and its leaf searches as the
         steps of one table, in one C call (_steps._run_steps): compiled from the chunk's walk
         (every correlation deferred) the first time its key is seen (_batches._chunk_steps)
-        and kept, the eight most recent, by the search. An inner node's correlation reads its
+        and kept, the eight most recent of each root, by the search. An inner node's correlation reads its
         parent's row in place where it is complex, and a real lane of it through its lane
         buffer, which a lane copy of the table fills after the parent's row is written.
         Returns what _submit_leaves returns. A chunk the table does not run (a job the steps
@@ -2005,7 +2040,9 @@ class HierarchicalSearch:
         A plan holds the inner nodes' slots and lane buffers it writes and reads; a chunk that
         replaces a node's slots (more rows than before) drops every kept plan."""
         t0 = time.perf_counter()
-        plan = self._chunk_plans.get(key)
+        plans = self._chunk_plans.setdefault(id(step.root), OrderedDict())
+        batches = self._root_batches(step.root)
+        plan = plans.get(key)
         if plan is _DECLINED:
             self._walk(step.root, step)
             return self._submit_leaves(step)
@@ -2015,10 +2052,11 @@ class HierarchicalSearch:
         if plan is None:
             self._walk(step.root, step, defer=True)
             built = self._leaf_jobs(step)
-            reallocated = any(b.reallocated for b in self._inner.values())
+            reallocated = any(b.reallocated for b in batches)
             if reallocated:
-                self._chunk_plans.clear()
-                for b in self._inner.values():
+                self._chunk_plans = {id(step.root): plans}
+                plans.clear()
+                for b in batches:
                     b.reallocated = False
             corr_jobs = [cj[0] for cj in step.corr_jobs]
             # the lane copies: a job whose series is its lane buffer reads a lane of the row
@@ -2034,9 +2072,9 @@ class HierarchicalSearch:
             compiled = _batches._chunk_steps(corr_jobs, built[1], lanes) if built[1] else None
             if compiled is None:
                 # a shape the table does not run: not compiled again
-                self._chunk_plans[key] = _DECLINED
-                while len(self._chunk_plans) > 8:
-                    self._chunk_plans.popitem(last=False)
+                plans[key] = _DECLINED
+                while len(plans) > 8:
+                    plans.popitem(last=False)
                 if any(node_id in self._inner for node_id, _ in step.sources):
                     # a child's correlation reads a row no job has written yet: the walk
                     # again, correlating parents before their children read them
@@ -2061,11 +2099,11 @@ class HierarchicalSearch:
             series = [step.held[step.active[src]][id(step.root)] if type(src) is int else src
                       for src in plan.sources]
             results, corr_seconds = _steps._run_steps(plan.steps, series, plan.outs)
-            for state, k, regions, lane_support, after in plan.commits:
-                state["support"][:k] = [regions] * k
+            for held, k, regions, lane_support, after in plan.commits:
+                held.support[:k] = [regions] * k
                 if lane_support is not None:
-                    state["lane_support"] = lane_support
-                state["key"] = after
+                    held.lane_support = lane_support
+                held.key = after
             leaves, lengths, where = plan.leaves, plan.lengths, plan.where
         else:
             steps, series, outs = compiled
@@ -2076,16 +2114,17 @@ class HierarchicalSearch:
                 state = batch._chan[c]
                 copied = state["lane_copy"] is not None
                 batch.commit(c, k)
-                commits.append((state, k, state["regions"],
-                                state["lane_support"] if copied else None, state["key"]))
+                held = state["rows"]
+                commits.append((held, k, state["regions"],
+                                held.lane_support if copied else None, held.key))
             leaves, jobs, where = built
             lengths = [len(series) for _, series, _ in jobs]
             # A series slot is a channel's root output, or a view of an inner node's slots or
             # lane buffer that the plan can keep; any other (a copy made for this call) is not
             # kept.
             roots = [step.held[c][id(step.root)] for c in step.active]
-            slot_arrays = [a for b in self._inner.values() for state in b._chan.values()
-                           for a in (state["slots"], state["lane"]) if a is not None]
+            slot_arrays = [a for b in batches for state in b._chan.values()
+                           for a in (state["rows"].slots, state["rows"].lane) if a is not None]
             sources = []
             for a in series:
                 src = next((i for i, r in enumerate(roots)
@@ -2099,15 +2138,15 @@ class HierarchicalSearch:
             if all(src is not None for src in sources) and not reallocated:
                 inner_ids = {id(ch) for node in self._inner_below(step.root)
                              for ch in self._kids[id(node)][0]}
-                self._chunk_plans[key] = _ChunkPlan(
+                plans[key] = _ChunkPlan(
                     steps, sources, outs, leaves, where, lengths,
                     {c: {nid: v for nid, v in step.held[c].items() if nid in inner_ids}
                      for c in step.active},
                     {c: {nid: v for nid, v in step.support[c].items() if nid in inner_ids}
                      for c in step.active},
                     commits)
-                while len(self._chunk_plans) > 8:
-                    self._chunk_plans.popitem(last=False)
+                while len(plans) > 8:
+                    plans.popitem(last=False)
         # the correlation steps' seconds are the inner stage's, the rest the leaves'
         wall = time.perf_counter() - t0
         self.timings["inner"] += corr_seconds

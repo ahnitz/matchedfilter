@@ -42,8 +42,8 @@ def test_a_device_batch_correlates_its_channels_in_one_submission(monkeypatch):
     both.bank.wait()
     assert calls[2:] == [2]
     for ch in regions:
-        np.testing.assert_array_equal(np.asarray(both._chan[ch]["slots"][:2]),
-                                      np.asarray(one._chan[ch]["slots"][:2]))
+        np.testing.assert_array_equal(np.asarray(both._chan[ch]["rows"].slots[:2]),
+                                      np.asarray(one._chan[ch]["rows"].slots[:2]))
 
 
 def _page_aligned(shape, dtype, page):
