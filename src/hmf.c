@@ -84,9 +84,7 @@ struct ap_hmf_plan {
   const unsigned *bph;
   int is_dif;
   int hermitian;
-  /* The plan holds no full-resolution spectra, nor the FP32 rows of a tier that has Q15 ones
-     (ap_hmf_set_hold_spectra): what a survivor needs of them is made from its taps. */
-  int lean;
+  int lean;                   /* what it holds of its templates (AP_HMF_HOLD_*): 0 their spectra */
   int rows_slot;              /* the slot whose rows its plans are bound to, -1 outside a call */
   int nd,nt,dgroup;
   int ntiers;
@@ -787,6 +785,7 @@ int ap_hmf_direct_stats(const ap_hmf_plan *p,long *pairs,long *lags,long *fft,
 
 int ap_hmf_set_q15(ap_hmf_plan *p,int on){
   if(!p) return -1;
+  if(!on && p->tier0_mf && !ap_mf_holds_templates(p->tier0_mf)) return -1;  /* Q15 rows only */
   if(!on){
     p->q15=0;
     for(int i=0;i<p->ntiers;i++) p->tier[i].q15=0;
@@ -1111,13 +1110,13 @@ static int load_tier(ap_hmf_plan *p,hmf_tier *tr,int t,const float *spec,int wit
     tr->qts[t]=hmf_q15_template_row(tr->scratch,tr->m,tr->qtm+(size_t)t*(2*tr->m+32));
   return 0;
 }
-/* A plan that holds no spectra holds nothing of a later tier that screens in Q15: the rows its
-   survivors need are made from their taps (hmf_make_rows). */
+/* What a plan that holds no spectra keeps of a later tier that screens in Q15: its Q15 rows, or
+   (AP_HMF_HOLD_TAPS) nothing, and hmf_make_rows makes those its survivors need. */
 static void tier_drop_later(ap_hmf_plan *p,int i){
   hmf_tier *tr=&p->tier[i];
   if(!p->lean || i==0 || !tr->mf || !tr->qrows) return;
   ap_mf_drop_templates(tr->mf);
-  ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL;
+  if(p->lean==AP_HMF_HOLD_TAPS){ ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL; }
 }
 /* Materialize tier i's own mf/g16/qtm/qts when it can no longer borrow owner->tier[j]. */
 static int hmf_unshare_tier(ap_hmf_plan *p,int i){
@@ -1200,13 +1199,14 @@ static int hmf_read_template(const ap_hmf_plan *p,int t,float *spec){
   const int64_t row=t;
   return p->lean ? ap_taps_spectra(p->taps,&row,1,p->n,spec) : ap_mf_get_template(p->full,t,spec);
 }
-int ap_hmf_set_hold_spectra(ap_hmf_plan *p,int hold){
-  if(!p) return -1;
-  if((hold==0)==p->lean) return 0;
+int ap_hmf_set_hold(ap_hmf_plan *p,int what){
+  if(!p || what<AP_HMF_HOLD_SPECTRA || what>AP_HMF_HOLD_TAPS) return -1;
+  if(what==p->lean) return 0;
   /* Only before any template is loaded: what a plan holds of one is settled when it is. */
   for(int t=0;t<p->nt;t++) if(p->tready[t]) return -1;
-  if(hold || !p->taps || p->is_dif || (p->shared_from && !p->shared_from->lean)) return -1;
-  p->lean=1;
+  if(!what || p->lean || !p->taps || p->is_dif || (p->shared_from && p->shared_from->lean!=what))
+    return -1;
+  p->lean=what;
   if(!p->shared_from) ap_mf_drop_templates(p->full);
   for(int i=0;i<p->ntiers;i++) tier_drop_later(p,i);
   return 0;
@@ -1223,7 +1223,7 @@ static int hmf_tier_restore(ap_hmf_plan *p,int i){
     hmf_tier *dummy=NULL;
     return hmf_resolve_tier_exec(p,i,&dummy,NULL);
   }
-  if(p->lean && i>0 && tr->qrows){ tr->dropped=0; return 0; }
+  if(p->lean==AP_HMF_HOLD_TAPS && i>0 && tr->qrows){ tr->dropped=0; return 0; }
   if(ap_mf_hold_templates(tr->mf)) return -1;
   if(tr->qrows && !tr->qtm){
     tr->qtm=ap_alloc64((size_t)p->nt*(2*tr->m+32)*sizeof(int16_t));
@@ -1248,6 +1248,7 @@ static int hmf_tier_restore(ap_hmf_plan *p,int i){
   ap_free(row);
   if(rc) return -1;
   tr->dropped=0;
+  tier_drop_later(p,i);
   return 0;
 }
 
@@ -1266,6 +1267,9 @@ int ap_hmf_release_unused(ap_hmf_plan *p){
     if(tr->dropped || hmf_tier_reads_own(p,i)) continue;
     hmf_tier_drop_own(tr);
   }
+  /* the shared screeners in the one form their tier runs */
+  if(p->lean && p->q15 && p->tier0_clustered && ap_mf_holds_templates(p->tier0_mf))
+    (void)ap_mf_keep_q15_only(p->tier0_mf);
   return 0;
 }
 
@@ -2922,7 +2926,7 @@ static const ap_mf_q15_made *hmf_make_rows(ap_hmf_plan *p,int i,const int *ts,in
   unsigned char *made=out[i].m->made;
   const float *srcs[AP_MAX_LANES]; float *outs[AP_MAX_LANES]; size_t haves[AP_MAX_LANES];
   for(int l=0;l<w;l++){ srcs[l]=blocks+(size_t)l*2*n; outs[l]=spectra+(size_t)l*2*n; haves[l]=n; }
-  int t[AP_MAX_LANES], cnt=0;
+  int t[AP_MAX_LANES], held[AP_MAX_LANES]={0}, cnt=0, begun=0;
   for(int j=0;j<=npairs;j++){
     if(j<npairs){
       const int gt=t0+ts[j];
@@ -2932,9 +2936,10 @@ static const ap_mf_q15_made *hmf_make_rows(ap_hmf_plan *p,int i,const int *ts,in
     }
     if(cnt<w && (j<npairs || !cnt)) continue;
     if(fft){
+      if(!begun){ memset(blocks,0,(size_t)w*2*n*sizeof(float)); begun=1; }
       for(int l=0;l<cnt;l++)
-        ap_taps_block(ap_taps_re(p->taps,t[l]),ap_taps_im(p->taps,t[l]),p->taps->len[t[l]],n,
-                      blocks+(size_t)l*2*n);
+        ap_taps_block_over(ap_taps_re(p->taps,t[l]),ap_taps_im(p->taps,t[l]),p->taps->len[t[l]],n,
+                           blocks+(size_t)l*2*n,&held[l]);
       if(ap_fft_forward_batch_prefix(fft,srcs,haves,cnt,1.0f,bins,outs)<0) goto fail;
     } else {
       const int64_t row=t[0];

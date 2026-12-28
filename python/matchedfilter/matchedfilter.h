@@ -369,15 +369,18 @@ int ap_hmf_set_sparse(ap_hmf_plan *p, int on);
    timed on this core when turned on); the rest, and every ap_hmf_run call, refine by transform
    as before. */
 int ap_hmf_set_taps(ap_hmf_plan *p, ap_taps *taps);
-/* hold 0: keep nothing of the templates but their taps and the first tier's screeners. What a
-   survivor of that tier needs is made from its taps as the call reaches it: a later tier's Q15
-   rows, a vector of templates to a transform and kept while this plan runs on the thread; a
-   full-resolution spectrum for a survivor the direct refine leaves to the whole-block
-   transform; an FP32 row for one whose coarse lag is elected again per output bin. A later
-   tier without Q15 rows (no int16 screen at its size on this target) holds its own. After
-   ap_hmf_set_taps and before any template: -1 otherwise, for a plan that filters in two halves
-   (DIF), or for one that shares another's templates and would hold them differently. */
-int ap_hmf_set_hold_spectra(ap_hmf_plan *p, int hold);
+/* What a plan holds of its templates.
+   SPECTRA: every full-resolution spectrum and every tier's rows.
+   SCREENERS: their taps and the rows the gates screen with, in the one form they read (Q15 where
+   the target has an int16 screen at the size). A survivor that needs its spectrum (one the direct
+   refine leaves to the whole-block transform) or an FP32 row (one whose coarse lag is elected
+   again per output bin) has it made from its taps.
+   TAPS: their taps and the first tier's screeners. The later tiers' Q15 rows are made too, a
+   vector of templates to a transform, for each template that survives the first tier.
+   After ap_hmf_set_taps and before any template: -1 otherwise, for a plan that filters in two
+   halves (DIF), or for one that shares another's templates and would hold them differently. */
+enum { AP_HMF_HOLD_SPECTRA, AP_HMF_HOLD_SCREENERS, AP_HMF_HOLD_TAPS };
+int ap_hmf_set_hold(ap_hmf_plan *p, int what);
 int ap_hmf_set_direct(ap_hmf_plan *p, int on, int halfwidth);
 /* Ticks per lag x tap of the direct correlation on this core (< 0 on failure). */
 double ap_hmf_price_direct(void);

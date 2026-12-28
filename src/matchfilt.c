@@ -72,7 +72,6 @@ typedef struct {
   int16_t *qdm;               /* [nd][2*n+32] contiguous padded rows for gather */
   unsigned char *qdmok;       /* [nd] qdm's row is current */
   ap_mf_q15_band band;        /* a hierarchical plan's own band-sliced rows */
-  ap_mf_q15_made made;        /* Q15 template rows made for a plan that holds none */
   float *gre,*gim;            /* [ngst][n] template rows for a plan that holds none (guests) */
   int ngst;
 } mf_rows;
@@ -189,8 +188,7 @@ static void rows_destroy(mf_rows *r){
   if(!r) return;
   void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,r->dsi,
                   r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                  r->band.rows,r->band.scale,r->band.scratch,r->made.rows,r->made.scale,
-                  r->made.made,r->gre,r->gim,r};
+                  r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) ap_free(blocks[i]);
 }
 
@@ -198,8 +196,7 @@ static size_t rows_nbytes(const mf_rows *r){
   if(!r) return 0;
   const void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,
                         r->dsi,r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                        r->band.rows,r->band.scale,r->band.scratch,r->made.rows,r->made.scale,
-                  r->made.made,r->gre,r->gim,r};
+                        r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
   size_t total=0;
   for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
   return total;
@@ -262,14 +259,9 @@ int ap_mf_bind_rows(ap_mf_plan *p,int slot){
   r->user=p->serial;
   if(r->qdok) memset(r->qdok,0,(size_t)r->nd);
   if(r->qdmok) memset(r->qdmok,0,(size_t)r->nd);
-  if(r->made.made) memset(r->made.made,0,(size_t)r->made.nt);
   return 1;
 }
 
-void ap_mf_trim_rows(void){
-  rows_store *s=rows_store_peek();
-  if(s) rows_store_release(s);
-}
 
 static void end_guests(ap_mf_plan *p){
   if(!p->guests) return;
@@ -2519,6 +2511,7 @@ int ap_mf_q15_lanes(const ap_mf_plan *p){
   return ap_q15_lanes(p->fft);
 }
 
+static void q15_template(ap_mf_plan *p,int t);
 static int q15_prepare_common(ap_mf_plan *p){
   if(p->qw) return 0;
   const int qw=ap_mf_q15_lanes(p);
@@ -2587,18 +2580,64 @@ static int q15_prepare_gather(ap_mf_plan *p){
   return 0;
 }
 
-ap_mf_q15_made *ap_mf_q15_made_rows(ap_mf_plan *p){
-  mf_rows *r=p->rows;
-  if(!r) return NULL;
-  ap_mf_q15_made *m=&r->made;
-  if(m->nt<p->nt){
-    ap_free(m->rows); ap_free(m->scale); ap_free(m->made);
-    m->rows=ap_alloc64((size_t)p->nt*(2*p->n+32)*sizeof(int16_t));
-    m->scale=ap_alloc64((size_t)p->nt*sizeof(float));
-    m->made=calloc((size_t)p->nt,1);
-    m->nt=m->rows && m->scale && m->made ? p->nt : 0;
+int ap_mf_keep_q15_only(ap_mf_plan *p){
+  if(!p || !p->tre || p->guests || q15_prepare(p)) return -1;
+  for(int t=0;t<p->nt;t++) if(!p->qtok[t]) q15_template(p,t);
+  ap_free(p->tre); ap_free(p->tim); ap_free(p->tmre); ap_free(p->tmim);
+  p->tre=p->tim=p->tmre=p->tmim=NULL;
+  return 0;
+}
+
+/* The rows made for the plans this thread ran last, by plan: banks of one block run in turns
+   (paired lanes, detectors), each on many slabs of blocks, and each makes its rows once. */
+enum { MADE_PLANS = 12 };
+typedef struct {
+  struct { ap_mf_q15_made m; size_t cap; uint64_t user, used; } plan[MADE_PLANS];
+  uint64_t clock;
+} made_store;
+static void made_store_release(made_store *s){
+  for(int i=0;i<MADE_PLANS;i++){
+    ap_free(s->plan[i].m.rows); ap_free(s->plan[i].m.scale); ap_free(s->plan[i].m.made);
   }
-  return m->nt ? m : NULL;
+  memset(s,0,sizeof(*s));
+}
+AP_THREAD_STORE(made_store, made_store, made_store_release)
+
+ap_mf_q15_made *ap_mf_q15_made_rows(ap_mf_plan *p){
+  made_store *s=made_store_get();
+  if(!s) return NULL;
+  int k=0;
+  for(int i=0;i<MADE_PLANS;i++){
+    if(s->plan[i].user==p->serial){ k=i; break; }
+    if(s->plan[i].used<s->plan[k].used) k=i;
+  }
+  ap_mf_q15_made *m=&s->plan[k].m;
+  s->plan[k].used=++s->clock;
+  if(s->plan[k].user==p->serial) return m;
+  const size_t want=(size_t)p->nt*(2*p->n+32);
+  s->plan[k].user=0;
+  if(s->plan[k].cap<want || m->nt<p->nt){
+    ap_free(m->rows); ap_free(m->scale); ap_free(m->made);
+    m->rows=ap_alloc64(want*sizeof(int16_t));
+    m->scale=ap_alloc64((size_t)p->nt*sizeof(float));
+    m->made=ap_alloc64((size_t)p->nt);
+    s->plan[k].cap=want; m->nt=p->nt;
+    if(!m->rows || !m->scale || !m->made){
+      ap_free(m->rows); ap_free(m->scale); ap_free(m->made);
+      memset(&s->plan[k],0,sizeof(s->plan[k]));
+      return NULL;
+    }
+  }
+  memset(m->made,0,(size_t)p->nt);
+  s->plan[k].user=p->serial;
+  return m;
+}
+
+void ap_mf_trim_rows(void){
+  rows_store *s=rows_store_peek();
+  if(s) rows_store_release(s);
+  made_store *m=made_store_peek();
+  if(m) made_store_release(m);
 }
 
 /* A new name: rows that hold what was made under the old one are another plan's. */
@@ -2836,7 +2875,7 @@ int ap_mf_q15_screen(ap_mf_plan *p,int d0,int nd,int t0,int nt,float threshold,
                      size_t start,size_t end,unsigned char *pass,float *stat){
   if(!p||nd<1||nt<1) return 0;
   if(!ap_range_ok(d0,nd,p->nd)||!ap_range_ok(t0,nt,p->nt)) return -1;
-  if(!p->tre) return -1;               /* templates dropped (ap_mf_drop_templates) */
+  if(!p->tre && !p->qtr) return -1;     /* templates dropped (ap_mf_drop_templates) */
   if(end>p->n) end=p->n;
   if(start>=end) return 0;
   if(q15_prepare(p)) return -1;

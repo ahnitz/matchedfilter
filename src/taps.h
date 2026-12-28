@@ -33,6 +33,10 @@ static inline const float *ap_taps_im(const ap_taps *t, int i){
 /* A split filter's first min(len, n) taps as given (not conjugated), interleaved in an n-sample
    block, centre tap at sample 0: what its spectrum is the transform of. ti NULL: real. */
 void ap_taps_block(const float *tr, const float *ti, int len, size_t n, float *block);
+/* The same into a block that is zero but for what the last such call left there, a filter of
+   *held taps (0: nothing), which it clears: a short filter then costs its length, not n. */
+void ap_taps_block_over(const float *tr, const float *ti, int len, size_t n, float *block,
+                        int *held);
 
 /* Templates rows[0..count) (NULL: 0..count) written out: their taps as given, zero-padded to
    stride and interleaved where complex; or their n-point spectra [count][2n], not conjugated.

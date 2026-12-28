@@ -1555,13 +1555,15 @@ static HWY_NOINLINE MF_Q15PREP_SECTION int q15_template_band(
   const double ss = q15_sumsq(N, re_buf, im_buf);
   double sc = !isfinite(ss) ? -1.0 : ss > 0.0 ? AP_Q15_TNORM(N) / sqrt(ss) : 0.0;
   if(sc > 0.0){
-    float amax = 0.f;
-    for(size_t k = 0; k < N; k++){
-      const float r = fabsf(re_buf[k]), i = fabsf(im_buf[k]);
-      amax = r > amax ? r : amax;
-      amax = i > amax ? i : amax;
-      im_buf[k] = -im_buf[k];
+    /* N is a multiple of the lanes: 64 or more, a power of two */
+    const vf sg = V_SIGNMASK();
+    vf m = V_ZERO();
+    for(size_t k = 0; k < N; k += (size_t)AP_W){
+      const vf r = V_LOADU(re_buf + k), i = V_LOADU(im_buf + k);
+      m = V_MAX(m, V_MAX(V_MUL(r, r), V_MUL(i, i)));
+      V_STOREU(im_buf + k, V_XOR(i, sg));
     }
+    const double amax = sqrt((double)v_reduce_max(m));
     if(sc * amax > 32767.0) sc = 32767.0 / amax;
   }
   *scale_out = (float)sc;

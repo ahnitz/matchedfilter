@@ -6,10 +6,10 @@ Alpha releases may change the API. Pin a version for reproducible work.
 
 ### Added
 
-- `TimeDomainFilterBank(hold_spectra=False)`, and the same key in a search's
-  `leaf_options`: a CPU bank that keeps its taps and coarse screeners but no full-resolution
-  spectra, about a third of the memory of one that does. A survivor that needs a spectrum has
-  it made from its taps; most are refined from the taps directly.
+- `TimeDomainFilterBank(hold=...)`, and the same key in a search's `leaf_options`: what a CPU
+  bank keeps of its templates. `"spectra"` (the default) keeps everything; `"screeners"` their
+  taps and the rows the gates screen with, a quarter of the memory; `"taps"` their taps and the
+  first gate's screeners, a sixth. What a survivor needs beyond that is made from its taps.
 - `HierarchicalSearch.release_setup()` frees what only building and calibrating banks reads,
   for a process that then runs for a long time.
 - `HierarchicalSearch(inner_options=dict(fft_lengths=...))` sets the block sizes of the

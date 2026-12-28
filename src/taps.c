@@ -53,17 +53,27 @@ size_t ap_taps_nbytes(const ap_taps *t){
            : 0;
 }
 
-void ap_taps_block(const float *tr, const float *ti, int len, size_t n, float *block){
-  memset(block,0,2*n*sizeof(float));
-  const size_t cnt=(size_t)len<n ? (size_t)len : n, half=cnt/2;
-  float *late=block+2*(n-half);         /* the taps before the centre, at negative lags */
+void ap_taps_block_over(const float *tr, const float *ti, int len, size_t n, float *block,
+                        int *held){
+  const size_t cnt=(size_t)len<n ? (size_t)len : n, half=cnt/2, was=(size_t)*held, wh=was/2;
+  /* the taps from the centre on lie at 0.., those before it at the block's end */
+  float * restrict on=block, * restrict before=block+2*(n-half);
+  if(was-wh>cnt-half) memset(on+2*(cnt-half),0,2*((was-wh)-(cnt-half))*sizeof(float));
+  if(wh>half) memset(block+2*(n-wh),0,2*(wh-half)*sizeof(float));
   if(ti){
-    for(size_t i=half;i<cnt;i++){ block[2*(i-half)]=tr[i]; block[2*(i-half)+1]=-ti[i]; }
-    for(size_t i=0;i<half;i++){ late[2*i]=tr[i]; late[2*i+1]=-ti[i]; }
+    for(size_t i=0;i<cnt-half;i++){ on[2*i]=tr[half+i]; on[2*i+1]=-ti[half+i]; }
+    for(size_t i=0;i<half;i++){ before[2*i]=tr[i]; before[2*i+1]=-ti[i]; }
   } else {
-    for(size_t i=half;i<cnt;i++) block[2*(i-half)]=tr[i];
-    for(size_t i=0;i<half;i++) late[2*i]=tr[i];
+    for(size_t i=0;i<cnt-half;i++) on[2*i]=tr[half+i];
+    for(size_t i=0;i<half;i++) before[2*i]=tr[i];
   }
+  *held=(int)cnt;
+}
+
+void ap_taps_block(const float *tr, const float *ti, int len, size_t n, float *block){
+  int held=0;
+  memset(block,0,2*n*sizeof(float));
+  ap_taps_block_over(tr,ti,len,n,block,&held);
 }
 
 void ap_taps_rows(const ap_taps *t, const int64_t *rows, int count, size_t stride, float *out){
@@ -83,9 +93,11 @@ int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n, 
   ap_plan *fft=ap_create(n);
   float *block=ap_scratch64(2*n*sizeof(float));
   const int ok = fft && block;
+  int held=0;
+  if(ok) memset(block,0,2*n*sizeof(float));
   for(int j=0;ok && j<count;j++){
     const int i=rows ? (int)rows[j] : j;
-    ap_taps_block(ap_taps_re(t,i),ap_taps_im(t,i),t->len[i],n,block);
+    ap_taps_block_over(ap_taps_re(t,i),ap_taps_im(t,i),t->len[i],n,block,&held);
     ap_fft(fft,block,out+(size_t)j*2*n,AP_FORWARD);
   }
   ap_free(block);

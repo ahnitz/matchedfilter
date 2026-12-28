@@ -56,6 +56,7 @@ typedef __m256 vm;     /* all-ones / all-zeros lanes, as vcmpps writes them */
 #define V_ADD(a, b)     _mm256_add_ps((a), (b))
 #define V_SUB(a, b)     _mm256_sub_ps((a), (b))
 #define V_MUL(a, b)     _mm256_mul_ps((a), (b))
+#define V_MAX(a, b)     _mm256_max_ps((a), (b))
 #define V_SIGNMASK()    _mm256_castsi256_ps(_mm256_set1_epi32((int32_t)0x80000000))
 #define V_XOR(a, b)     _mm256_xor_ps((a), (b))
 #define V_FMADD(a,b,c)  _mm256_add_ps(_mm256_mul_ps((a), (b)), (c))           /*  a*b + c */

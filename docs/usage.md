@@ -366,7 +366,7 @@ and call `run` for each update:
 search = HierarchicalSearch(
     roots, threshold=6.0,
     leaf_options=dict(binsize=2048, fft_lengths=(1024,), coarse_band_hz=(128, 256, 512),
-                      hold_spectra=False),
+                      hold="screeners"),
     inner_options=dict(fft_lengths=(16384,)))
 search.run(first_block)        # builds and calibrates every bank
 search.release_setup()         # frees what only that needed
@@ -381,8 +381,9 @@ while True:
   `bank.chosen_layout`. Two gate bands hold about 1 KB a template less than three.
   `inner_options` does the same for the middle filters, whose spectra are held on their
   blocks: the shortest size that suits their taps.
-- **`hold_spectra=False`** keeps each template's taps and coarse screeners and makes its
-  full-resolution spectrum from the taps when a survivor needs it.
+- **`hold`** says what a bank keeps of its templates. `"screeners"` keeps their taps and what
+  the gates screen with, and makes a full-resolution spectrum from the taps when a survivor
+  needs one. `"taps"` keeps the taps and the first gate's screeners only.
 - **One search, many roots.** Roots run one after another and share the memory their series
   are computed in, so it does not grow with their number.
 - **Per-root arrays are the caller's.** A profile on a 0.5 Hz grid calibrates blocks of up to

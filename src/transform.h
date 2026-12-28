@@ -64,10 +64,14 @@ void ap_mf_trim_rows(void);
 int  ap_mf_holds_templates(const ap_mf_plan *p);
 int  ap_mf_guest_templates(ap_mf_plan *p);
 
-/* The bound rows' space for Q15 template rows of a plan that holds none: [nt][2n+32] rows, a
-   scale each, and which are made. They last while the plan is the rows' user, so a bank's calls
-   in a row make each once; ap_mf_forget_made has them made again (its templates changed).
-   NULL when it cannot be allocated. */
+/* Quantise every template for the Q15 screen (ap_mf_q15_screen) and free the FP32 rows: the plan
+   then runs that screen and nothing else. 0, or -1 where it has no such screen. */
+int  ap_mf_keep_q15_only(ap_mf_plan *p);
+
+/* The thread's space for Q15 template rows of a plan that holds none: [nt][2n+32] rows, a scale
+   each, and which are made. A few plans' last, the least recently run giving way;
+   ap_mf_forget_made has a plan's made again (its templates changed). NULL when it cannot be
+   allocated. */
 typedef struct { int16_t *rows; float *scale; unsigned char *made; int nt; } ap_mf_q15_made;
 ap_mf_q15_made *ap_mf_q15_made_rows(ap_mf_plan *p);
 void ap_mf_forget_made(ap_mf_plan *p);

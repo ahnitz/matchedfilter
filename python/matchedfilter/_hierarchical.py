@@ -41,6 +41,10 @@ def _uncovered_message(n, snr, fd):
     )
 
 
+#: What a bank may hold of its templates, as _core.HMF.hold numbers it.
+HOLDS = ("spectra", "screeners", "taps")
+
+
 def _normalize_chain(chain, n):
     """A chain as a tuple of strictly increasing power-of-two bands in [64, n)."""
     if isinstance(chain, (int, np.integer)):
@@ -308,7 +312,7 @@ class HierarchicalFilter(MatchedFilter):
         self._tier0_cand_cache = {}
         self._tier0_donors = {}
         self._tier1_clusters = {}
-        self._hold_spectra = True       # whether the CPU plan keeps full-resolution spectra
+        self._holds = 0                 # what the CPU plan keeps of its templates (HOLDS)
         self._bands = None              # the only chain _choose_chain may choose (a bank's)
         self._clusters_allowed = False
         self._live_templates = None
@@ -471,8 +475,8 @@ class HierarchicalFilter(MatchedFilter):
         taps = getattr(self, "_taps", None)
         if taps is not None:
             plan.set_taps(taps[0])
-            if not self._hold_spectra:
-                plan.hold_spectra(False)
+            if self._holds:
+                plan.hold(self._holds)
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------
@@ -585,7 +589,7 @@ class HierarchicalFilter(MatchedFilter):
         depends on the joint trial's arms, which change the screen and the block size, not
         the chain or the screeners."""
         self._tier0_cand_cache = {}
-        if not self._hold_spectra:
+        if self._holds:
             self._tier0_donors = {}
         if self._gpu is None and hasattr(plan, "release_unused"):
             plan.release_unused()
@@ -839,9 +843,9 @@ class HierarchicalFilter(MatchedFilter):
         """Whether Tier-1 sub-screeners may run on `chain`: a CPU plan of at least two tiers,
         except where Tier 1 is the last tier and a direct refine may apply (the direct refine
         elects each survivor's own last-tier lag, which a shared screener cannot give; the C
-        plan runs that tier unclustered then, ap_hmf_run), or the plan holds no spectra (its
-        later tiers' rows are made from each template's taps)."""
-        if not self._hold_spectra:
+        plan runs that tier unclustered then, ap_hmf_run), or the plan holds no spectra (which
+        would hold those as well as each template's own)."""
+        if self._holds:
             return False
         if self.device.kind != "cpu" or self._gpu is not None or chain is None or len(chain) < 2:
             return False
