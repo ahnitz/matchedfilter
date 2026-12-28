@@ -3694,7 +3694,8 @@ const ap_backend *Backend(void){
     q15_data_band, q15_pairs_batch,
     fft_forward_batch_prefix,
     q15_screen_blocks,
-    nbytes
+    nbytes,
+    q15_template_band
   };
   return &be;
 }

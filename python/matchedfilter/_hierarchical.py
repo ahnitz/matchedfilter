@@ -839,7 +839,10 @@ class HierarchicalFilter(MatchedFilter):
         """Whether Tier-1 sub-screeners may run on `chain`: a CPU plan of at least two tiers,
         except where Tier 1 is the last tier and a direct refine may apply (the direct refine
         elects each survivor's own last-tier lag, which a shared screener cannot give; the C
-        plan runs that tier unclustered then, ap_hmf_run)."""
+        plan runs that tier unclustered then, ap_hmf_run), or the plan holds no spectra (its
+        later tiers' rows are made from each template's taps)."""
+        if not self._hold_spectra:
+            return False
         if self.device.kind != "cpu" or self._gpu is not None or chain is None or len(chain) < 2:
             return False
         if len(chain) == 2 and (getattr(self, "_taps", None) is not None

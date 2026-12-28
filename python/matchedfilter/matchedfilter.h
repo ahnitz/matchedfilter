@@ -369,13 +369,14 @@ int ap_hmf_set_sparse(ap_hmf_plan *p, int on);
    timed on this core when turned on); the rest, and every ap_hmf_run call, refine by transform
    as before. */
 int ap_hmf_set_taps(ap_hmf_plan *p, ap_taps *taps);
-/* hold 0: keep no full-resolution spectra, and no FP32 rows of a gate tier that has Q15 ones.
-   A plan then holds its taps and its screeners, a fraction of the memory; a survivor that
-   needs a spectrum (one the direct refine leaves to the whole-block transform, or one whose
-   coarse lag is elected again per output bin) has it made from its taps, and a tier with Q15
-   rows screens however few pairs reach it with them. After ap_hmf_set_taps and before any
-   template: -1 otherwise, for a plan that filters in two halves (DIF), or for one that shares
-   another's templates and would hold them differently. */
+/* hold 0: keep nothing of the templates but their taps and the first tier's screeners. What a
+   survivor of that tier needs is made from its taps as the call reaches it: a later tier's Q15
+   rows, a vector of templates to a transform and kept while this plan runs on the thread; a
+   full-resolution spectrum for a survivor the direct refine leaves to the whole-block
+   transform; an FP32 row for one whose coarse lag is elected again per output bin. A later
+   tier without Q15 rows (no int16 screen at its size on this target) holds its own. After
+   ap_hmf_set_taps and before any template: -1 otherwise, for a plan that filters in two halves
+   (DIF), or for one that shares another's templates and would hold them differently. */
 int ap_hmf_set_hold_spectra(ap_hmf_plan *p, int hold);
 int ap_hmf_set_direct(ap_hmf_plan *p, int on, int halfwidth);
 /* Ticks per lag x tap of the direct correlation on this core (< 0 on failure). */
