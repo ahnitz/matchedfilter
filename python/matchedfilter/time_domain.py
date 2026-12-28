@@ -797,8 +797,10 @@ class TimeDomainFilterBank:
     first_stage_snr : float, optional
         SNR the gates are calibrated at, if not ``threshold`` (default 0: ``threshold``).
     coarse_band_hz : float or tuple of float, optional
-        Pins the gate chain: one first band, or every band, in Hz. Default None: the cost
-        model chooses the chain.
+        The gate chain's bands in Hz, one or several, each tier's in turn. The bank runs that
+        chain as it would its own choice: thresholds from the reference, the 16-bit screen
+        where the cost model wants it, shared screeners. Default None: the cost model chooses
+        the chain. With one ``fft_lengths`` size as well, nothing is left to a timed trial.
     device : str, optional
         Where the bank runs, as :meth:`matchedfilter.device.Device.parse` takes it.
         Default None: ``MF_DEVICE``, else the CPU.
@@ -1106,6 +1108,7 @@ class TimeDomainFilterBank:
     def _build(self, raw_groups, order) -> None:
         """Groups, spectra and plans for one partition of the bank."""
         from . import MatchedFilter, HierarchicalFilter
+        from ._hierarchical import _normalize_chain
         n_templates = self.n_templates
         self._built = []
         self._built_layout = list(raw_groups)
@@ -1161,7 +1164,7 @@ class TimeDomainFilterBank:
                 plan = HierarchicalFilter(
                     chosen_N, ndata=1, ntemplates=T,
                     snr=self.threshold, fd=self.false_dismissal,
-                    chain=chain, device=self.device,
+                    device=self.device,
                     # the lags each block's peak search covers: noise passes are priced over these.
                     # Rounded outward to n/32: the window only enters the cost model's noise pass
                     # rates (dismissal is set by the signal draws), it over-counts lags by <= ~3%,
@@ -1171,6 +1174,11 @@ class TimeDomainFilterBank:
                 # the bank's joint trial governs the plan (_use_arm, _lock_arm)
                 plan._governed, plan._arm = True, getattr(self, '_bank_arm', _trial.DEFAULT)
                 plan._hold_spectra = self.hold_spectra
+                if chain is not None:
+                    plan._bands = _normalize_chain(chain, chosen_N)
+                    if len(plan._bands) > plan._MAX_TIERS[plan.device.kind]:
+                        raise ValueError("coarse_band_hz gives %d gate tiers; the device runs %d"
+                                         % (len(plan._bands), plan._MAX_TIERS[plan.device.kind]))
                 if self.first_stage_snr > 0:
                     plan.set_first_stage(self.first_stage_snr)
                 if self.rate_ratio == 1.0 and hasattr(plan, "set_taps"):

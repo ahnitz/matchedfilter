@@ -1325,13 +1325,13 @@ def test_hierarchical_filter_skip_tier0_and_search_cache_guard(monkeypatch):
                                float(want_abs[w_b, b_b]), rtol=2e-3, atol=2e-3)
 
     # Exercise HierarchicalSearch cache-thrash guard across non-final multi-unit blocks.
-    from test_memory_budget import _roomy_tree, _inputs, _search
+    from test_memory_budget import _roomy_budget, _roomy_tree, _inputs, _search
 
     root_rng = np.random.default_rng(17)
     root = _roomy_tree(root_rng, ("A", "B"), three_levels=False)
     inputs = _inputs(root_rng, ("A", "B"))
-    for bud_mb in (12, 13):
-        search = _search(root, bud_mb << 20)
+    for spare in (0, 1 << 20):
+        search = _search(root, _roomy_budget(root, inputs) + spare)
         kept = []
         search.run(inputs, on_peaks=lambda ctx, s=search, r=root, k=kept: k.append(
             (len(s._blocks[id(r)]), s._inner[id(r)].bank.kept_series_bytes)
@@ -1471,8 +1471,10 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
 
     # A3: ap_mf_correlate_series_continuous must not segfault on sparse_only plans (no tre/tmre NULL deref).
     lib = ctypes.CDLL(_core.__file__)
-    lib.ap_mf_create_pairbatch_sparse.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int]
-    lib.ap_mf_create_pairbatch_sparse.restype = ctypes.c_void_p
+    lib.ap_mf_create_borrowing.argtypes = [ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.ap_mf_create_borrowing.restype = ctypes.c_void_p
+    lib.ap_mf_bind_rows.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.ap_mf_unbind_rows.argtypes = [ctypes.c_void_p]
     lib.ap_mf_destroy.argtypes = [ctypes.c_void_p]
     lib.ap_mf_set_template.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     lib.ap_mf_set_template.restype = ctypes.c_int
@@ -1482,8 +1484,9 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
         ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.ap_mf_correlate_series_continuous.restype = ctypes.c_int
-    sp_plan = lib.ap_mf_create_pairbatch_sparse(256, 2, 16)
-    assert sp_plan
+    sparse = 2                      # AP_MF_PAIRBATCH_SPARSE (src/transform.h)
+    sp_plan = lib.ap_mf_create_borrowing(256, 2, 16, sparse)
+    assert sp_plan and lib.ap_mf_bind_rows(sp_plan, 0) == 1
     try:
         tmpls_sp = np.ones((16, 256), dtype=np.complex64)
         for ti in range(16):
@@ -1497,6 +1500,7 @@ def test_audit_regression_sparse_ws_recal_map_stats_and_nan(monkeypatch):
         )
         assert rc_sp == 0
     finally:
+        lib.ap_mf_unbind_rows(sp_plan)
         lib.ap_mf_destroy(sp_plan)
 
     # A4: _recalibrate_other_profiles() releases _ep_real compiled HMF plan references.

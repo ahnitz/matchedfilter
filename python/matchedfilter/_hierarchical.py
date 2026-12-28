@@ -307,7 +307,9 @@ class HierarchicalFilter(MatchedFilter):
         self._tier0_clusters = {}
         self._tier0_cand_cache = {}
         self._tier0_donors = {}
+        self._tier1_clusters = {}
         self._hold_spectra = True       # whether the CPU plan keeps full-resolution spectra
+        self._bands = None              # the only chain _choose_chain may choose (a bank's)
         self._clusters_allowed = False
         self._live_templates = None
         self._chosen_csig = ()
@@ -1541,8 +1543,10 @@ class HierarchicalFilter(MatchedFilter):
 
     def _choose_chain(self):
         """The chain this plan runs: the model's choice, which prices every chain for this
-        plan's reference (cached per reference profile, _chains._CHAIN_CHOICE), or
-        MF_CHAIN_FORCE's for measurement. Records the model's screen setting for every priced
+        plan's reference (cached per reference profile, _chains._CHAIN_CHOICE), or the one
+        asked for: the bank's (_bands, TimeDomainFilterBank's coarse_band_hz) or
+        MF_CHAIN_FORCE's for measurement. A chain asked for is run as a chosen one is, with
+        its screen, shared screeners and model thresholds. Records the model's screen setting for every priced
         chain (_chains._Q15_MODEL), which the joint trial's screen arms start from.
         """
         if self._profile_class.uncovered:
@@ -1559,7 +1563,7 @@ class HierarchicalFilter(MatchedFilter):
         snr = self._fs_snr or self.snr
         tiers = min(self.max_tiers, self._MAX_TIERS[self.device.kind])
         forced = _config.get("MF_CHAIN_FORCE")
-        forced_want = None
+        forced_want = self._bands
         if forced:
             for part in forced.split(";"):
                 pn, _, bands_str = part.rpartition(":")

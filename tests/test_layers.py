@@ -24,7 +24,7 @@ LAYERS = (
                 "_screeners"}),
     ("gpu host", {"_gpuhost", "_gpuhier", "_gpuexec"}),
     ("backends", {"_vkcompute", "_cudacompute", "_mtlcompute"}),
-    ("workloads", {"time_domain", "_batches", "_steps", "_followup_cpu", "search", "_roofline",
+    ("workloads", {"time_domain", "_batches", "_steps", "_followup_cpu", "_taps", "search", "_roofline",
                    "__init__", "_layout", "_filter", "_hierarchical", "_calibration", "_gpuroot",
                    "_banktrial"}),
     ("applications", {"benchmark", "tutorial", "demo", "precision"}),

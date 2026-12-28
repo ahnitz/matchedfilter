@@ -54,7 +54,7 @@ import; its allowlist (`UPWARD`) has been empty since 2026-10-22. From the botto
 | models | `gatemodel` (the two-tier gate), `_gatedraws` (the draws a plan rests on), `_costmodel` (the cost model), `gatechain` (chain planning), `_screeners` (shared screeners), `_signal_law`, `_chains`, `_prices`, `_trial` |
 | gpu host | `_gpuhost`, `_gpuhier`, `_gpuexec` |
 | backends | `_vkcompute`, `_cudacompute`, `_mtlcompute` |
-| workloads | `_filter`, `_hierarchical`, `time_domain` (the bank), `_batches` (several banks' calls as one), `_steps` (the step tables they run), `_followup_cpu` (single-template CPU calls), `_layout`, `_calibration`, `search`, `_roofline`, `__init__` |
+| workloads | `_filter`, `_hierarchical`, `time_domain` (the bank), `_batches` (several banks' calls as one), `_steps` (the step tables they run), `_followup_cpu` (single-template CPU calls), `_taps` (a bank's taps, held once), `_layout`, `_calibration`, `search`, `_roofline`, `__init__` |
 | applications | `benchmark`, `tutorial`, `demo`, `precision` |
 
 The cost calibrations run hierarchical plans, so they live in `_calibration` (workloads),

@@ -296,7 +296,7 @@ class _CountingRoot:
 def _roomy_tree(rng, channels, three_levels=False):
     """A two- or three-level tree with enough leaf mass per unit that a budget leaving
     headroom for every chunk's root outputs and kept spectra still splits into multiple blocks."""
-    counts = np.linspace(301, 701, 24, dtype=np.int64)
+    counts = np.linspace(301, 701, 48, dtype=np.int64)
     big_leaf = lambda nid: Leaf(_complex_taps(rng, counts), counts,
                                 lags=rng.integers(0, 30, len(counts)), node_id=nid)
     if three_levels:
@@ -460,14 +460,14 @@ def _pair_bytes(root, inputs):
 
 def _identical_blocks(pairs_that_fit=3):
     """The block sizes of identical middles under a budget that fits pairs_that_fit pairs
-    and a quarter at the bytes a pair holds at a block's end, run twice on one search and
-    once on another. (A pair holds about a fifth less when built, so the run's first block,
-    sized before any block measured its calls' growth, also holds pairs_that_fit: half a
-    pair spare would put that block on the edge of a fourth.)"""
+    and two fifths at the bytes a pair holds at a block's end, run twice on one search and
+    once on another. (A pair holds about a tenth less when built, so the run's first block,
+    sized before any block measured its calls' growth, also holds pairs_that_fit: a fourth
+    would need 0.65 of a pair more.)"""
     root = _identical_middles()
     inputs = _inputs(np.random.default_rng(44), ("A",), nblocks=1)
     pair, fixed = _pair_bytes(root, inputs)
-    budget = fixed + (pairs_that_fit + 0.25) * pair
+    budget = fixed + (pairs_that_fit + 0.4) * pair
     out = []
     for search in (_search(root, budget), _search(root, budget)):
         for _ in range(2 if not out else 1):

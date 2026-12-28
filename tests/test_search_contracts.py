@@ -148,6 +148,7 @@ def test_signal_injection_recovery(engine):
 
 def test_lazy_template_load_has_one_generation_and_native_ingestion(monkeypatch):
     """A newly built source-backed plan consumes its supplied batch once."""
+    from matchedfilter import _core
     from matchedfilter.time_domain import _TemplateGroup, _group_spectra
 
     n, nt = 256, 3
@@ -174,7 +175,7 @@ def test_lazy_template_load_has_one_generation_and_native_ingestion(monkeypatch)
 
     def source():
         metrics["spectrum_generations"] += 1
-        return _group_spectra(taps, counts, n, 1.0, False)
+        return _group_spectra(_core.Taps(taps, counts), counts, n, 1.0, False)
 
     group = _TemplateGroup(hf, n, np.arange(nt), 0, n, 9, spectra_source=source)
     group.load_templates(hf)
