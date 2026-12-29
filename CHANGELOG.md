@@ -20,10 +20,11 @@ Alpha releases may change the API. Pin a version for reproducible work.
 ### Changed
 
 - Banks hold less than half of what they did on banks of many small leaves (46.5 to 19 KB a
-  template on an Einstein Telescope bank), with no result changed by sharing the working memory, and at
-  the same speed. Transforms up to 65536 points, and the data rows and scratch hierarchical plans run
-  on, are each thread's, shared by every plan, instead of each plan's; a bank's taps are held
-  once, not up to three times.
+  template on an Einstein Telescope bank), with no result changed by sharing the working
+  memory, and at the same speed. Transforms up to 65536 points, and the data rows and scratch
+  hierarchical plans run on, are each thread's, shared by every plan, instead of each plan's;
+  a bank's taps are held once, not up to three times. (The FP16 first gate of ARM builds still
+  keeps its own data rows, 4 bytes a bin of each band per block filtered together.)
 - A CPU `HierarchicalSearch` over several roots without a memory budget computes every root's
   series in the same memory, and keeps each root's compiled chunks (it kept eight in all, so
   a search over more roots compiled every chunk again).

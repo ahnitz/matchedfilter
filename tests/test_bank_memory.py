@@ -99,10 +99,14 @@ def test_taps_read_back_as_given_and_their_spectra_are_their_transforms(cplx):
 
 def test_a_plan_holds_no_data_rows_or_transforms():
     """The bytes of a hierarchical plan follow its templates, not the blocks it filters
-    together, and are below what one block row for each of those would add."""
-    small, large = (_core.HMF(N, 1, 32, [64, 256], group).nbytes for group in (1, 64))
-    assert large - small < 64 * 256
-    assert large < 1.6 * 32 * 8 * (N + 64 + 256)
+    together, and are below what one block row for each of those would add. The FP16 first
+    gate (ARM builds with FP16 vectors) is the exception: it keeps its own copy of every data
+    row and template, 4 bytes a bin of each band."""
+    bands, nt = (64, 256), 32
+    small, large = (_core.HMF(N, 1, nt, list(bands), group).nbytes for group in (1, 64))
+    gate_row = 4 * sum(bands) if _core.gate16() else 0
+    assert large - small < 64 * 256 + 63 * gate_row
+    assert large < 1.6 * nt * 8 * (N + sum(bands)) + (nt + 64) * gate_row
 
 
 def _filter(seed, nt=24):
