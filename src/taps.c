@@ -89,8 +89,9 @@ void ap_taps_rows(const ap_taps *t, const int64_t *rows, int count, size_t strid
   }
 }
 
-int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n, float *out){
-  ap_plan *fft=ap_create(n);
+int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n, ap_plan *with,
+                    float *out){
+  ap_plan *fft=with ? with : ap_create(n);
   float *block=ap_scratch64(2*n*sizeof(float));
   const int ok = fft && block;
   int held=0;
@@ -101,6 +102,6 @@ int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n, 
     ap_fft(fft,block,out+(size_t)j*2*n,AP_FORWARD);
   }
   ap_free(block);
-  ap_destroy(fft);
+  if(!with) ap_destroy(fft);
   return ok ? 0 : -1;
 }

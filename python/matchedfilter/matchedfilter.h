@@ -15,7 +15,6 @@
  */
 #ifndef MATCHEDFILTER_H
 #define MATCHEDFILTER_H
-#include "taps.h"
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -52,6 +51,8 @@ typedef struct {
    indexed by bin exactly as ap_binmax.  counts, if given, holds one crossing
    count per pair in the same order. */
 typedef struct ap_mf_plan ap_mf_plan;
+/* A bank's FIR taps, held once by reference count (src/taps.h). */
+typedef struct ap_taps ap_taps;
 
 ap_mf_plan *ap_mf_create(size_t n, int ndata, int ntmpl);
 ap_mf_plan *ap_mf_create_pairbatch(size_t n, int ndata, int ntmpl);

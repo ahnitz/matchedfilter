@@ -29,10 +29,13 @@ int      ap_lane_width(void);
 ap_plan *ap_create_like(const ap_plan *like, size_t N);
 ap_plan *ap_create_pairbatch_like(const ap_plan *like, size_t N);
 int      ap_plan_lanes(const ap_plan *p);
+/* Names the back end plan p runs on. */
+const void *ap_plan_backend(const ap_plan *p);
 /* The heap bytes plan p holds now: its handle, and its transform's blocks where it has one of
    its own (0 for NULL). Up to 65536 points a transform is the running thread's, shared by
    every plan of its kind and length there and kept until the thread exits:
    ap_transforms_nbytes is what the calling thread's hold. */
+#define AP_THREAD_TRANSFORM_MAX 65536u
 size_t   ap_plan_nbytes(const ap_plan *p);
 size_t   ap_transforms_nbytes(void);
 

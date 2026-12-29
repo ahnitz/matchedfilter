@@ -54,7 +54,8 @@ typedef struct {
    every call, and at a leaf bank's sizes they are several times the size of its templates. */
 typedef struct {
   size_t n;                   /* the shape: what decides every size below */
-  int nd, pb, w, slot;
+  int nd, pb, slot;
+  const void *be;             /* the back end (ap_plan_backend) */
   uint64_t user;              /* the plan whose data the rows hold (its serial) */
   float *dre,*dim;            /* [nd][n] */
   float *pr,*pi;              /* scratch for one product, split */
@@ -184,21 +185,27 @@ static int alloc_pair(float **a,float **b,size_t bytes){
 
 static uint64_t last_serial;
 
+/* The blocks rows r own, and r itself last. */
+enum { ROWS_BLOCKS = 25 };
+static void rows_blocks(mf_rows *r,void *out[ROWS_BLOCKS]){
+  void *blocks[ROWS_BLOCKS]={
+    r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,r->dsi,
+    r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
+    r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
+  memcpy(out,blocks,sizeof(blocks));
+}
 static void rows_destroy(mf_rows *r){
   if(!r) return;
-  void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,r->dsi,
-                  r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                  r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
-  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) ap_free(blocks[i]);
+  void *blocks[ROWS_BLOCKS];
+  rows_blocks(r,blocks);
+  for(int i=0;i<ROWS_BLOCKS;i++) ap_free(blocks[i]);
 }
-
-static size_t rows_nbytes(const mf_rows *r){
+static size_t rows_nbytes(mf_rows *r){
   if(!r) return 0;
-  const void *blocks[]={r->dre,r->dim,r->pr,r->pi,r->scratch,r->ebr,r->ebi,r->tsr,r->tsi,r->dsr,
-                        r->dsi,r->corrbuf,r->pkbuf,r->qds,r->qscr,r->qd,r->qdok,r->qdm,r->qdmok,
-                        r->band.rows,r->band.scale,r->band.scratch,r->gre,r->gim,r};
+  void *blocks[ROWS_BLOCKS];
+  rows_blocks(r,blocks);
   size_t total=0;
-  for(size_t i=0;i<sizeof(blocks)/sizeof(blocks[0]);i++) total+=ap_block_bytes(blocks[i]);
+  for(int i=0;i<ROWS_BLOCKS;i++) total+=ap_block_bytes(blocks[i]);
   return total;
 }
 
@@ -207,7 +214,7 @@ static mf_rows *rows_create(const ap_mf_plan *p,int slot){
   mf_rows *r=calloc(1,sizeof(*r));
   if(!r) return NULL;
   const size_t n=p->n, data=(size_t)p->nd*n*sizeof(float), lanes=n*(size_t)p->pb*sizeof(float);
-  r->n=n; r->nd=p->nd; r->pb=p->pb; r->w=p->w; r->slot=slot;
+  r->n=n; r->nd=p->nd; r->pb=p->pb; r->be=ap_plan_backend(p->fft); r->slot=slot;
   r->dre=ap_alloc64(data); r->dim=ap_alloc64(data);
   r->pr=ap_alloc64(n*sizeof(float)); r->pi=ap_alloc64(n*sizeof(float));
   r->scratch=ap_alloc64(2*n*sizeof(float));
@@ -238,10 +245,12 @@ int ap_mf_bind_rows(ap_mf_plan *p,int slot){
   if(!p || !p->borrows || p->rows) return 0;
   rows_store *s=rows_store_get();
   if(!s) return -1;
+  /* of one back end: two of one float width may differ in int16 lanes, which size its scratch */
+  const void *be=ap_plan_backend(p->fft);
   mf_rows *r=NULL;
   for(int i=0;i<s->count && !r;i++){
     mf_rows *h=s->held[i];
-    if(h->n==p->n && h->nd==p->nd && h->pb==p->pb && h->w==p->w && h->slot==slot) r=h;
+    if(h->n==p->n && h->nd==p->nd && h->pb==p->pb && h->be==be && h->slot==slot) r=h;
   }
   if(!r){
     if(s->count==s->cap){
@@ -339,8 +348,10 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
 #endif
   p->ntpad = p->pb ? ((ntmpl + p->pb - 1)/p->pb)*p->pb : ntmpl;
   p->serial=__atomic_add_fetch(&last_serial,1,__ATOMIC_RELAXED);
-  p->borrows=borrows;
-  if(!borrows) p->rows=rows_create(p,0);
+  /* Long rows are megabytes and few plans have them: a plan keeps its own, and they go when it
+     does, as its transform does. */
+  p->borrows=borrows && n<=AP_THREAD_TRANSFORM_MAX;
+  if(!p->borrows) p->rows=rows_create(p,0);
   if(p->sparse_only){
     p->tmre=ap_zalloc64((size_t)p->ntpad*n*sizeof(float));
     p->tmim=ap_zalloc64((size_t)p->ntpad*n*sizeof(float));
@@ -348,7 +359,7 @@ static ap_mf_plan *create_mf(size_t n, int ndata, int ntmpl, int pair, int spars
     p->tre=ap_alloc64((size_t)p->ntpad*n*sizeof(float));
     p->tim=ap_alloc64((size_t)p->ntpad*n*sizeof(float));
   }
-  if((!borrows && !p->rows) || (p->sparse_only ? (!p->tmre||!p->tmim) : (!p->tre||!p->tim))){
+  if((!p->borrows && !p->rows) || (p->sparse_only ? (!p->tmre||!p->tmim) : (!p->tre||!p->tim))){
     ap_mf_destroy(p); return NULL; }
   if(p->pb){
     /* The padding rows are transformed like any other lane and their results

@@ -475,8 +475,8 @@ class HierarchicalFilter(MatchedFilter):
         taps = getattr(self, "_taps", None)
         if taps is not None:
             plan.set_taps(taps[0])
-            if self._holds:
-                plan.hold(self._holds)
+            if self._holds and not plan.hold(self._holds):
+                raise RuntimeError("the compiled plan refused hold=%r" % HOLDS[self._holds])
         return plan
 
     # ---- joint-trial arms (_trial) ----------------------------------------------

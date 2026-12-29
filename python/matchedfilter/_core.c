@@ -440,7 +440,7 @@ static PyObject *taps_into(TapsObject *self,PyObject *args,int spectra){
                     "a length a transform has");
   else {
     Py_BEGIN_ALLOW_THREADS
-    if(spectra) r=ap_taps_spectra(self->t,rows,count,(size_t)width,out.buf);
+    if(spectra) r=ap_taps_spectra(self->t,rows,count,(size_t)width,NULL,out.buf);
     else { ap_taps_rows(self->t,rows,count,(size_t)width,out.buf); r=0; }
     Py_END_ALLOW_THREADS
     if(r<0) PyErr_NoMemory();
@@ -1163,8 +1163,7 @@ static PyObject *HMF_set_thresholds(HMFObject *self,PyObject *args){
   Py_RETURN_NONE;
 }
 
-/* set_taps(taps, stride, counts, complex=False): taps float32 or complex64 (nt, stride),
-   counts int64 (nt,). */
+/* set_taps(taps): a Taps with a row per template. */
 static PyObject *HMF_set_taps(HMFObject *self,PyObject *args){
   PyObject *taps;
   if(!PyArg_ParseTuple(args,"O!",&TapsType,&taps)) return NULL;

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "matchedfilter.h"
+#include "taps.h"
 #include "transform.h"
 
 typedef struct {

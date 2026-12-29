@@ -22,9 +22,8 @@
 /* A plan names a transform (its back end, length and kind); the transform itself -- tables and
    working buffers, 40 to 250 KB at the lengths a leaf bank uses -- is the running thread's,
    one per name however many plans ask for it (transform_of). A bank of a million templates is
-   ten thousand plans of the same few lengths. Lengths past SHARED_MAX keep one of their own:
+   ten thousand plans of the same few lengths. Lengths past AP_THREAD_TRANSFORM_MAX keep one of their own:
    few plans have them, and theirs is megabytes that should go when the plan does. */
-#define SHARED_MAX 65536u
 struct ap_plan {
   const ap_backend *be;
   size_t n;
@@ -95,11 +94,13 @@ static inline void *transform_of(const ap_plan *p){
   return h;
 }
 
+const void *ap_plan_backend(const ap_plan *p){ return p ? p->be : NULL; }
+
 static ap_plan *plan_on(const ap_backend *b,size_t N,int pairbatch){
   ap_plan *p=calloc(1,sizeof(*p));
   if(!p) return NULL;
   p->be=b; p->n=N; p->pairbatch=pairbatch; p->pbmax=ap_env_int("MF_PBMAX",-1);
-  if(N<=SHARED_MAX) p->h=transform_find(p);
+  if(N<=AP_THREAD_TRANSFORM_MAX) p->h=transform_find(p);
   else p->h=pairbatch ? b->create_pairbatch(N) : b->create(N);
   if(!p->h){ free(p); return NULL; }
   return p;

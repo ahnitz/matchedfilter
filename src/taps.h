@@ -9,12 +9,14 @@
    Template t has len[t] taps, centre tap len[t] / 2 at lag 0. They lie split, 64-byte aligned
    and unpadded beyond that, complex ones conjugated: what the direct correlation multiplies the
    data by (backend.h, td_corr_ex). */
-typedef struct {
+struct ap_plan;
+struct ap_taps {
   int refs, nt, cplx;
   int *len;                   /* [nt] taps, 0 or more */
   size_t *off;                /* [nt] template t's first float in slab */
   float *slab;
-} ap_taps;
+};
+typedef struct ap_taps ap_taps;
 
 /* Rows of stride taps each (float32, or interleaved complex64 with cplx), counts[t] of them
    used. NULL for a count outside [0, stride] or when it cannot be allocated. */
@@ -39,8 +41,10 @@ void ap_taps_block_over(const float *tr, const float *ti, int len, size_t n, flo
                         int *held);
 
 /* Templates rows[0..count) (NULL: 0..count) written out: their taps as given, zero-padded to
-   stride and interleaved where complex; or their n-point spectra [count][2n], not conjugated.
+   stride and interleaved where complex; or their n-point spectra [count][2n], not conjugated,
+   by the transform fft (NULL: one of the active back end).
    0, or -1 when a transform or its buffer cannot be had. */
 void ap_taps_rows(const ap_taps *t, const int64_t *rows, int count, size_t stride, float *out);
-int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n, float *out);
+int ap_taps_spectra(const ap_taps *t, const int64_t *rows, int count, size_t n,
+                    struct ap_plan *fft, float *out);
 #endif
