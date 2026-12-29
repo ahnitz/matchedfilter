@@ -1383,43 +1383,6 @@ static HWY_NOINLINE MF_Q15PREP_SECTION void q15_data(size_t N, const float *re, 
 
 /* Quantise one data block's split spectrum into contiguous natural-order [N] qdr and [N] qdi
    rows for q15_screen_gather, with the identical scale and rounding as q15_data. */
-/* re, im times sc as int16, natural order; zeros when sc is not positive. */
-static HWY_INLINE void q15_quantise(size_t N, const float *re, const float *im, double sc,
-                                    int16_t *qr, int16_t *qi){
-  if(!(sc > 0.0)){
-    memset(qr, 0, N * sizeof(int16_t));
-    memset(qi, 0, N * sizeof(int16_t));
-    return;
-  }
-  const float scf = (float)sc;
-  const vf vs = V_SET1(scf);
-  size_t k = 0;
-#if defined(AP_SIMD_AVX1)
-  const __m128i vmin32 = _mm_set1_epi32(-32767), vmax32 = _mm_set1_epi32(32767);
-  for(; k + 8 <= N; k += 8){
-    __m128i r, i;
-    avx1_quant8_split(V_LOADU(re + k), V_LOADU(im + k), vs, vmin32, vmax32, &r, &i);
-    _mm_storeu_si128((__m128i *)(qr + k), r);
-    _mm_storeu_si128((__m128i *)(qi + k), i);
-  }
-#else
-  const vi vmin32 = hn::Set(AP_DI, -32767), vmax32 = hn::Set(AP_DI, 32767);
-  for(; k + (size_t)AP_QW <= N; k += (size_t)AP_QW){
-    const vi r0 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(re + k), vs)), vmin32), vmax32);
-    const vi r1 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(re + k + AP_W), vs)), vmin32), vmax32);
-    const vi i0 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(im + k), vs)), vmin32), vmax32);
-    const vi i1 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(im + k + AP_W), vs)), vmin32), vmax32);
-    hn::StoreU(hn::OrderedDemote2To(AP_DQ, r0, r1), AP_DQ, qr + k);
-    hn::StoreU(hn::OrderedDemote2To(AP_DQ, i0, i1), AP_DQ, qi + k);
-  }
-#endif
-  for(; k < N; k++){
-    const int r = (int)lrintf(re[k] * scf), i = (int)lrintf(im[k] * scf);
-    qr[k] = (int16_t)(r > 32767 ? 32767 : r < -32767 ? -32767 : r);
-    qi[k] = (int16_t)(i > 32767 ? 32767 : i < -32767 ? -32767 : i);
-  }
-}
-
 static HWY_NOINLINE MF_Q15PREP_SECTION void q15_data_contig(
     size_t N, const float *re, const float *im, int n1, int n2, int w,
     int16_t *qdr, int16_t *qdi, float *scale_out){
@@ -1427,14 +1390,24 @@ static HWY_NOINLINE MF_Q15PREP_SECTION void q15_data_contig(
   const double D = (AP_Q15_L1 - 1.5 * (double)N) * 32768.0 / AP_Q15_TNORM(N) - sqrt((double)N);
   const double sc = !isfinite(ss) ? -1.0 : ss > 0.0 ? 0.999 * D / sqrt(ss) : 0.0;
   *scale_out = (float)sc;
-  if(!(sc > 0.0) || n1 <= 0 || (w == AP_W && n1 == AP_W && (size_t)n1 * (size_t)n2 == N)){
-    q15_quantise(N, re, im, sc, qdr, qdi);
+  if(!(sc > 0.0)){
+    memset(qdr, 0, N * sizeof(int16_t));
+    memset(qdi, 0, N * sizeof(int16_t));
     return;
   }
   const float scf = (float)sc;
   const vf vs = V_SET1(scf);
 #if defined(AP_SIMD_AVX1)
   const __m128i vmin32 = _mm_set1_epi32(-32767), vmax32 = _mm_set1_epi32(32767);
+  if((n1 <= 0 || (w == AP_W && n1 == AP_W && (size_t)n1 * (size_t)n2 == N)) && N % 8 == 0){
+    for(size_t k = 0; k < N; k += 8){
+      __m128i qr, qi;
+      avx1_quant8_split(V_LOADU(re + k), V_LOADU(im + k), vs, vmin32, vmax32, &qr, &qi);
+      _mm_storeu_si128((__m128i *)(qdr + k), qr);
+      _mm_storeu_si128((__m128i *)(qdi + k), qi);
+    }
+    return;
+  }
   if(w == AP_W && n1 > 0 && n1 % AP_W == 0 && (size_t)n1 * (size_t)n2 == N){
     const int ng = n1 / AP_W;
     for(int b = 0; b < n2; b++){
@@ -1451,6 +1424,18 @@ static HWY_NOINLINE MF_Q15PREP_SECTION void q15_data_contig(
   }
 #else
   const vi vmin32 = hn::Set(AP_DI, -32767), vmax32 = hn::Set(AP_DI, 32767);
+  if((n1 <= 0 || (w == AP_W && n1 == AP_W && (size_t)n1 * (size_t)n2 == N)) &&
+     N % (size_t)AP_QW == 0){
+    for(size_t k = 0; k < N; k += (size_t)AP_QW){
+      const vi r0 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(re + k), vs)), vmin32), vmax32);
+      const vi r1 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(re + k + AP_W), vs)), vmin32), vmax32);
+      const vi i0 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(im + k), vs)), vmin32), vmax32);
+      const vi i1 = hn::Min(hn::Max(hn::NearestInt(V_MUL(V_LOADU(im + k + AP_W), vs)), vmin32), vmax32);
+      hn::StoreU(hn::OrderedDemote2To(AP_DQ, r0, r1), AP_DQ, qdr + k);
+      hn::StoreU(hn::OrderedDemote2To(AP_DQ, i0, i1), AP_DQ, qdi + k);
+    }
+    return;
+  }
   if(w == AP_W && n1 > 0 && n1 % AP_QW == 0 && (size_t)n1 * (size_t)n2 == N){
     const int ng = n1 / AP_W;
     for(int b = 0; b < n2; b++){
@@ -1514,32 +1499,25 @@ static HWY_INLINE void q15_deint_slice(const float *HWY_RESTRICT src,
 /* Deinterleave data band [k0, khi) directly from interleaved spectrum `spec` into an
    L1D-resident stack buffer (wrapping cyclic slot k & (N - 1) when k0 > 0) and quantise
    into contiguous [N] qdr, qdi rows without staging through split float bank storage. */
-/* Bins [k0, khi) of an interleaved spectrum as N-point split coarse input: bin k in cyclic slot
-   k & (N - 1), zero where the band is shorter; the first N bins when k0 is 0. */
-static HWY_INLINE void q15_band_split(const float *spec, size_t k0, size_t khi, size_t N,
-                                      float *re, float *im){
-  if(k0 == 0){
-    q15_deint_slice(spec, re, im, N);
-    return;
-  }
-  const size_t raw_len = khi > k0 ? khi - k0 : 0;
-  const size_t len = raw_len < N ? raw_len : N;
-  if(len < N){
-    memset(re, 0, N * sizeof(float));
-    memset(im, 0, N * sizeof(float));
-  }
-  const size_t u0 = k0 & (N - 1);
-  const size_t first = len < N - u0 ? len : N - u0;
-  if(first) q15_deint_slice(spec + 2 * k0, re + u0, im + u0, first);
-  if(len > first) q15_deint_slice(spec + 2 * (k0 + first), re, im, len - first);
-}
-
 static HWY_NOINLINE MF_Q15PREP_SECTION int q15_data_band(
     size_t N, const float *spec, size_t k0, size_t khi,
     int16_t *qdr, int16_t *qdi, float *scale_out){
   if(N == 0 || N > 1024) return -1;
   alignas(64) float re_buf[1024], im_buf[1024];
-  q15_band_split(spec, k0, khi, N, re_buf, im_buf);
+  if(k0 == 0){
+    q15_deint_slice(spec, re_buf, im_buf, N);
+  } else {
+    const size_t raw_len = khi > k0 ? khi - k0 : 0;
+    const size_t len = raw_len < N ? raw_len : N;
+    if(len < N){
+      memset(re_buf, 0, N * sizeof(float));
+      memset(im_buf, 0, N * sizeof(float));
+    }
+    const size_t u0 = k0 & (N - 1);
+    const size_t first = len < N - u0 ? len : N - u0;
+    if(first) q15_deint_slice(spec + 2 * k0, re_buf + u0, im_buf + u0, first);
+    if(len > first) q15_deint_slice(spec + 2 * (k0 + first), re_buf, im_buf, len - first);
+  }
   q15_data_contig(N, re_buf, im_buf, 0, 0, 0, qdr, qdi, scale_out);
   return 0;
 }

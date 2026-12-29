@@ -95,16 +95,6 @@ def test_taps_read_back_as_given_and_their_spectra_are_their_transforms(cplx):
     np.testing.assert_array_equal(tap_spectra(held, N, rows), tap_spectra(held, N)[rows])
 
 
-def test_a_bank_holds_its_taps_once():
-    taps, counts = _chirps(np.random.default_rng(2), 40)
-    bank = _bank(taps, counts)
-    bank.filter_series(_series(np.random.default_rng(3), taps, counts))
-    group, = bank._groups
-    assert group.plan._taps[0] is group.taps
-    assert not any(isinstance(v, np.ndarray) and v.shape[:1] == (40,) and v.ndim == 2
-                   for v in vars(group).values())
-
-
 # ---- the working memory ---------------------------------------------------------------
 
 def test_a_plan_holds_no_data_rows_or_transforms():

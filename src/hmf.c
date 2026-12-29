@@ -1530,7 +1530,8 @@ static int hmf_valid_partition(int nt,int nc,const int *offsets,const int *membe
 
 /* The coarse plans of a screener bank at band m: a pair-batched FP32 plan where nc fills a
    vector and m is within the pair-batch limit (as hmf_create_tier sizes a tier's; Tier 1 runs
-   on listed pairs only, so holds the template-major rows alone: kind), else a plain one, and the FP16 gate where this build has it. Every screener spectrum is loaded. */
+   on listed pairs only, so holds the template-major rows alone: kind), else a plain one, and
+   the FP16 gate where this build has it. Every screener spectrum is loaded. */
 static int hmf_cluster_plans(ap_hmf_plan *p,size_t m,int nc,const float *specs,int kind,
                              ap_mf_plan **out_mf,void **out_g16){
   const long pbmax=ap_env_int("MF_PBMAX",-1);
