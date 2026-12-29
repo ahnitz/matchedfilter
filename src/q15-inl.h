@@ -1544,33 +1544,6 @@ static HWY_NOINLINE MF_Q15PREP_SECTION int q15_data_band(
   return 0;
 }
 
-/* The same of a template's spectrum: conjugated, and at the templates' norm (q15.h,
-   AP_Q15_TNORM), as hmf_q15_template_row quantises a stored one. */
-static HWY_NOINLINE MF_Q15PREP_SECTION int q15_template_band(
-    size_t N, const float *spec, size_t k0, size_t khi,
-    int16_t *qtr, int16_t *qti, float *scale_out){
-  if(N == 0 || N > 1024) return -1;
-  alignas(64) float re_buf[1024], im_buf[1024];
-  q15_band_split(spec, k0, khi, N, re_buf, im_buf);
-  const double ss = q15_sumsq(N, re_buf, im_buf);
-  double sc = !isfinite(ss) ? -1.0 : ss > 0.0 ? AP_Q15_TNORM(N) / sqrt(ss) : 0.0;
-  if(sc > 0.0){
-    /* N is a multiple of the lanes: 64 or more, a power of two */
-    const vf sg = V_SIGNMASK();
-    vf m = V_ZERO();
-    for(size_t k = 0; k < N; k += (size_t)AP_W){
-      const vf r = V_LOADU(re_buf + k), i = V_LOADU(im_buf + k);
-      m = V_MAX(m, V_MAX(V_MUL(r, r), V_MUL(i, i)));
-      V_STOREU(im_buf + k, V_XOR(i, sg));
-    }
-    const double amax = sqrt((double)v_reduce_max(m));
-    if(sc * amax > 32767.0) sc = 32767.0 / amax;
-  }
-  *scale_out = (float)sc;
-  q15_quantise(N, re_buf, im_buf, sc, qtr, qti);
-  return 0;
-}
-
 static HWY_INLINE void q15_lanethr_inline(float threshold, const float *qds,
                                           int qds_stride, const float *qts,
                                           float margin, int nomargin, int16_t *out){

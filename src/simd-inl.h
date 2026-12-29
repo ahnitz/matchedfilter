@@ -68,7 +68,6 @@ typedef decltype(hn::Gt(hn::Zero(AP_D), hn::Zero(AP_D))) vm;
 #define V_ADD(a, b)     hn::Add((a), (b))
 #define V_SUB(a, b)     hn::Sub((a), (b))
 #define V_MUL(a, b)     hn::Mul((a), (b))
-#define V_MAX(a, b)     hn::Max((a), (b))
 #define V_FMADD(a,b,c)  hn::MulAdd((a), (b), (c))          /*  a*b + c */
 #define V_FMSUB(a,b,c)  hn::MulSub((a), (b), (c))          /*  a*b - c */
 #define V_FNMADD(a,b,c) hn::NegMulAdd((a), (b), (c))       /* -a*b + c */

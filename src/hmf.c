@@ -1118,18 +1118,14 @@ static int load_tier(ap_hmf_plan *p,hmf_tier *tr,int t,const float *spec,int wit
   tier_row(p,tr,t,spec);
   if(ap_mf_holds_templates(tr->mf) && ap_mf_set_template(tr->mf,t,tr->scratch)) return -1;
   if(with_g16 && tr->g16 && ap_gate16_set_template(tr->g16,t,tr->scratch)) return -1;
-  if(!ap_mf_holds_templates(tr->mf)) ap_mf_forget_made(tr->mf);
   if(tr->qtm)
     tr->qts[t]=hmf_q15_template_row(tr->scratch,tr->m,tr->qtm+(size_t)t*(2*tr->m+32));
   return 0;
 }
-/* What a plan that holds no spectra keeps of a later tier that screens in Q15: its Q15 rows, or
-   (AP_HMF_HOLD_TAPS) nothing, and hmf_make_rows makes those its survivors need. */
+/* A plan that holds no spectra keeps a later tier that screens in Q15 as its Q15 rows alone. */
 static void tier_drop_later(ap_hmf_plan *p,int i){
   hmf_tier *tr=&p->tier[i];
-  if(!p->hold || i==0 || !tr->mf || !tr->qrows) return;
-  ap_mf_drop_templates(tr->mf);
-  if(p->hold==AP_HMF_HOLD_TAPS){ ap_free(tr->qtm); ap_free(tr->qts); tr->qtm=NULL; tr->qts=NULL; }
+  if(p->hold && i>0 && tr->mf && tr->qrows) ap_mf_drop_templates(tr->mf);
 }
 /* Materialize tier i's own mf/g16/qtm/qts when it can no longer borrow owner->tier[j]. */
 static int hmf_unshare_tier(ap_hmf_plan *p,int i){
@@ -1213,7 +1209,7 @@ static int hmf_read_template(const ap_hmf_plan *p,int t,float *spec){
   return p->hold ? ap_taps_spectra(p->taps,&row,1,p->n,p->full_fft,spec) : ap_mf_get_template(p->full,t,spec);
 }
 int ap_hmf_set_hold(ap_hmf_plan *p,int what){
-  if(!p || what<AP_HMF_HOLD_SPECTRA || what>AP_HMF_HOLD_TAPS) return -1;
+  if(!p || what<AP_HMF_HOLD_SPECTRA || what>AP_HMF_HOLD_SCREENERS) return -1;
   if(what==p->hold) return 0;
   /* Only before any template is loaded: what a plan holds of one is settled when it is. */
   for(int t=0;t<p->nt;t++) if(p->tready[t]) return -1;
@@ -1236,7 +1232,6 @@ static int hmf_tier_restore(ap_hmf_plan *p,int i){
     hmf_tier *dummy=NULL;
     return hmf_resolve_tier_exec(p,i,&dummy,NULL);
   }
-  if(p->hold==AP_HMF_HOLD_TAPS && i>0 && tr->qrows){ tr->dropped=0; return 0; }
   if(ap_mf_hold_templates(tr->mf)) return -1;
   if(tr->qrows && !tr->qtm){
     tr->qtm=ap_alloc64((size_t)p->nt*(2*tr->m+32)*sizeof(int16_t));
@@ -2848,72 +2843,6 @@ static int run_gate_pairs(ap_hmf_plan *p,hmf_tier *tr,hmf_tier *t_exec,int d0,in
                                 tr->cebuf,NULL,lo,hi,nt);
 }
 
-/* Q15 rows of tier i for the npairs templates ts (from t0), in the thread's rows of the plan
-   that runs the tier: those not made yet are, from the taps, a vector of templates to a
-   transform. One transform gives a template's rows for every later tier too. */
-static const ap_mf_q15_made *hmf_make_rows(ap_hmf_plan *p,int i,const int *ts,int npairs,int t0){
-  struct { ap_mf_q15_made *m; const hmf_tier *x; } out[AP_HMF_MAX_TIERS];
-  size_t bins=0;
-  for(int j=i;j<p->ntiers;j++){
-    const hmf_tier *tr=&p->tier[j], *x=tr->shared_tier ? tr->shared_tier : tr;
-    /* a later tier's too, but where it no longer cuts its owner's band (hmf_unshare_tier) */
-    const int cut=!ap_mf_holds_templates(x->mf) && x->qrows && (x==tr || hmf_tier_can_share(p,tr));
-    out[j].x=x;
-    out[j].m=cut ? ap_mf_q15_made_rows(x->mf) : NULL;
-    if(!out[j].m){ if(j==i) return NULL; continue; }
-    if(tier_khi(p,tr)>bins) bins=tier_khi(p,tr);
-    if(!tr->k0 && tr->m>bins) bins=tr->m;
-  }
-  const size_t n=p->n;
-  hmf_ensure_fwd_batch(p,0);
-  ap_plan *fft=p->fwd_cplx_batch;
-  const int w=fft ? ap_plan_lanes(fft) : 1;
-  float *blocks=hmf_ws_work(hmf_ws_get(),HMF_WORK_TEMPLATE,(size_t)w*4*n);
-  if(!blocks) return NULL;
-  float *spectra=blocks+(size_t)w*2*n;
-  unsigned char *made=out[i].m->made;
-  const float *srcs[AP_MAX_LANES]; float *outs[AP_MAX_LANES]; size_t haves[AP_MAX_LANES];
-  for(int l=0;l<w;l++){ srcs[l]=blocks+(size_t)l*2*n; outs[l]=spectra+(size_t)l*2*n; haves[l]=n; }
-  int t[AP_MAX_LANES], held[AP_MAX_LANES]={0}, cnt=0, begun=0;
-  for(int j=0;j<=npairs;j++){
-    if(j<npairs){
-      const int gt=t0+ts[j];
-      if(made[gt]) continue;
-      made[gt]=1;                         /* claimed: a template comes once however often it fired */
-      t[cnt++]=gt;
-    }
-    if(cnt<w && (j<npairs || !cnt)) continue;
-    if(fft){
-      if(!begun){ memset(blocks,0,(size_t)w*2*n*sizeof(float)); begun=1; }
-      for(int l=0;l<cnt;l++)
-        ap_taps_block_over(ap_taps_re(p->taps,t[l]),ap_taps_im(p->taps,t[l]),p->taps->len[t[l]],n,
-                           blocks+(size_t)l*2*n,&held[l]);
-      if(ap_fft_forward_batch_prefix(fft,srcs,haves,cnt,1.0f,bins,outs)<0) goto fail;
-    } else {
-      const int64_t row=t[0];
-      if(ap_taps_spectra(p->taps,&row,1,n,p->full_fft,spectra)) goto fail;
-    }
-    for(int k=i;k<p->ntiers;k++){
-      const hmf_tier *tr=&p->tier[k];
-      if(!out[k].m) continue;
-      for(int l=0;l<cnt;l++){
-        int16_t *q=out[k].m->rows+(size_t)t[l]*(2*tr->m+32);
-        float *scale=out[k].m->scale+t[l];
-        if(ap_q15_template_band_on(p->full_fft,tr->m,outs[l],tr->k0,tier_khi(p,tr),q,q+tr->m,
-                                   scale)) goto fail;
-        /* the tier's templates are over the root of their expected power (tier_row) */
-        *scale=(float)(*scale*sqrt(tier_power(p,out[k].x,t[l])));
-        out[k].m->made[t[l]]=1;
-      }
-    }
-    cnt=0;
-  }
-  return out[i].m;
-fail:
-  for(int l=0;l<cnt;l++) made[t[l]]=0;
-  return NULL;
-}
-
 static int hmf_run_body(ap_hmf_plan *p,hmf_ws *ws,int d0,int nd,int t0,int nt,
                         size_t binsize,float threshold,
                         ap_peak *peaks,int *counts,size_t start,size_t end){
@@ -3063,11 +2992,6 @@ static int hmf_run_body(ap_hmf_plan *p,hmf_ws *ws,int d0,int nd,int t0,int nt,
       if(qlag && hmf_ensure_cebuf(p,tr)) return -1;
       const int16_t *qtm=t_exec->qtm;
       const float *qts=t_exec->qts;
-      if(use_q15 && !qtm && p->hold){
-        const ap_mf_q15_made *made=hmf_make_rows(p,i,checked_t,nfire,t0);
-        if(!made) return -1;
-        qtm=made->rows; qts=made->scale;
-      }
       if(use_q15 && qtm){
         const ap_mf_q15_band *q=ap_mf_q15_band_rows(t_exec->mf,ql);
         if(!q) return -1;

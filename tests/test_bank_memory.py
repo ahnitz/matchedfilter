@@ -1,6 +1,6 @@
 """What a bank holds: its templates once, in the forms its runs read. The working memory -- the
 transforms, the data rows, the scratch -- is the running thread's, shared by every plan, so
-sharing it may change no result; and a bank that holds no spectra (hold="taps") finds
+sharing it may change no result; and a bank that holds no spectra (hold="screeners") finds
 what one that does finds."""
 import threading
 
@@ -169,12 +169,10 @@ def test_threads_run_on_their_own_working_memory():
 # ---- hold ---------------------------------------------------------------
 
 @pytest.mark.parametrize("cplx", [False, True])
-@pytest.mark.parametrize("hold", ["screeners", "taps"])
 @pytest.mark.parametrize("bands", [(128, 256), (128, 256, 512), (256,)])
 @pytest.mark.parametrize("binsize,direct", [(2048, "1"), (256, "1"), (64, "1"), (2048, "0")],
                          ids=["one-bin", "elects-again", "many-bins", "transforms"])
-def test_a_bank_without_spectra_finds_the_same_peaks(monkeypatch, cplx, bands, binsize, direct,
-                                                      hold):
+def test_a_bank_without_spectra_finds_the_same_peaks(monkeypatch, cplx, bands, binsize, direct):
     """However its survivors are refined: from the taps, with the coarse lag elected again for
     each output bin, or by the whole-block transform (more bins than the direct refine takes,
     or that refine switched off). (A bank without spectra shares no second-tier screeners,
@@ -186,19 +184,18 @@ def test_a_bank_without_spectra_finds_the_same_peaks(monkeypatch, cplx, bands, b
     x = _series(rng, taps, counts)
     want, got = (_peaks(_bank(taps, counts, coarse_band_hz=bands, binsize=binsize,
                               analytic=not cplx, hold=h).filter_series(x))
-                 for h in ("spectra", hold))
+                 for h in ("spectra", "screeners"))
     _assert_same_peaks(got, want, tol=2e-5)
 
 
-@pytest.mark.parametrize("hold", ["screeners", "taps"])
-def test_a_bank_without_spectra_answers_every_kind_of_call(monkeypatch, hold):
+def test_a_bank_without_spectra_answers_every_kind_of_call(monkeypatch):
     """A second profile, a part of the templates (whose gates have no shared screeners), one
     template at a time, and a filter's spectrum: each reads something the bank does not hold."""
     monkeypatch.setattr(mf.HierarchicalFilter, "_tier1_usable", lambda self, chain: False)
     rng = np.random.default_rng(8)
     taps, counts = _chirps(rng, 48)
     x = _series(rng, taps, counts)
-    banks = [_bank(taps, counts, hold=h) for h in ("spectra", hold)]
+    banks = [_bank(taps, counts, hold=h) for h in ("spectra", "screeners")]
     other = _reference(taps, counts) * np.linspace(1.0, 0.5, N, dtype=np.float32)
     for bank in banks:
         bank.set_reference(other, delta_f=RATE / N, profile="other")
@@ -217,13 +214,12 @@ def test_a_bank_without_spectra_answers_every_kind_of_call(monkeypatch, hold):
 
 
 def test_what_a_bank_holds_is_what_it_was_asked_to():
-    """Without spectra, at least they are gone; with taps alone, what is left is the taps, the
-    first gate's screeners and under a kilobyte a template of the rest. Filtering adds nothing."""
+    """Without spectra, at least they are gone, and filtering adds nothing."""
     rng = np.random.default_rng(9)
     taps, counts = _chirps(rng, 200)
     x = _series(rng, taps, counts)
     sizes = {}
-    for hold in ("spectra", "screeners", "taps"):
+    for hold in ("spectra", "screeners"):
         bank = _bank(taps, counts, hold=hold, coarse_band_hz=(128, 256, 512))
         bank.filter_series(x)
         sizes[hold] = bank.nbytes
@@ -231,8 +227,6 @@ def test_what_a_bank_holds_is_what_it_was_asked_to():
             bank.filter_series(x)
         assert bank.nbytes == sizes[hold]
     assert sizes["spectra"] - sizes["screeners"] >= 0.95 * 200 * 8 * N
-    assert sizes["screeners"] - sizes["taps"] >= 0.95 * 200 * 4 * (128 + 256)
-    assert sizes["taps"] <= bank._groups[0].taps.nbytes + 200 * (4 * 64 + 1000)
 
 
 @pytest.mark.parametrize("kw,why", [
@@ -242,8 +236,8 @@ def test_a_bank_that_cannot_drop_its_spectra_says_so(kw, why):
     with pytest.raises(ValueError, match="hold must be one of"):
         mf.TimeDomainFilterBank(np.ones((1, 9), np.float32), hold="nothing")
     taps, counts = _chirps(np.random.default_rng(10), 4)
-    with pytest.raises(ValueError, match="hold='taps'.*" + why):
-        mf.TimeDomainFilterBank(taps, counts, hold="taps", **kw)
+    with pytest.raises(ValueError, match="hold='screeners'.*" + why):
+        mf.TimeDomainFilterBank(taps, counts, hold="screeners", **kw)
 
 
 # ---- pinned settings ------------------------------------------------------------------

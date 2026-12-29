@@ -42,7 +42,7 @@ def _uncovered_message(n, snr, fd):
 
 
 #: What a bank may hold of its templates, as _core.HMF.hold numbers it.
-HOLDS = ("spectra", "screeners", "taps")
+HOLDS = ("spectra", "screeners")
 
 
 def _normalize_chain(chain, n):

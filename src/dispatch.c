@@ -479,12 +479,6 @@ int ap_q15_data_band_on(const ap_plan *p, size_t n, const float *spec, size_t k0
   return b->q15_data_band(n,spec,k0,khi,qdr,qdi,scale_out);
 }
 
-int ap_q15_template_band_on(const ap_plan *p, size_t n, const float *spec, size_t k0, size_t khi,
-                            int16_t *qtr, int16_t *qti, float *scale_out){
-  const ap_backend *b=be_of(p);
-  if(!b || !b->q15_template_band || !spec || !qtr || !qti || !scale_out) return -1;
-  return b->q15_template_band(n,spec,k0,khi,qtr,qti,scale_out);
-}
 
 int ap_q15_pairs_batch_on(const ap_plan *p, size_t n, const int16_t *qdm, const float *qds,
                           const int16_t *qtm, const float *qts, int d0, int t0,

@@ -123,26 +123,25 @@ def test_plans_of_two_targets_share_no_rows(case, _restore_target):
         _core.trim_caches()
 
 
-@pytest.mark.parametrize("hold", [1, 2])
 @pytest.mark.parametrize("q15", [False, True])
 @pytest.mark.parametrize("reference", [False, True])
-def test_a_plan_without_spectra_finds_the_same(case, hold, q15, reference):
-    """Whatever it holds, with the 16-bit first screen or without, and scaled by a reference or by
+def test_a_plan_without_spectra_finds_the_same(case, q15, reference):
+    """With the 16-bit first screen or without, and scaled by a reference or by
     each template's own power."""
     want = _run(_plan(case, (128, 256), q15=q15, reference=reference))
-    got = _run(_plan(case, (128, 256), hold=hold, q15=q15, reference=reference))
+    got = _run(_plan(case, (128, 256), hold=1, q15=q15, reference=reference))
     assert (want[0] >= 0).sum() > 10
     np.testing.assert_array_equal(got[0], want[0])
     np.testing.assert_allclose(got[1], want[1], rtol=1e-5)
 
 
-def test_a_child_makes_no_rows_of_another_band_for_its_owner(case):
-    """Owner and child share made rows only while they cut the same band of the spectrum."""
+def test_a_child_and_its_retuned_owner_each_screen_their_own_band(case):
+    """A child stops reading its owner's rows once the owner cuts another band of the spectrum."""
     bands, moved = (64, 128, 256), (0, 0, 40)
     _, spectra, power, data = case
-    want = [_passed(_plan(case, bands, hold=2, q15=True, offsets=k)) for k in ((0, 0, 0), moved)]
-    owner = _plan(case, bands, hold=2, q15=True)
-    child = _plan(case, bands, owner=owner, hold=2, q15=True)
+    want = [_passed(_plan(case, bands, hold=1, q15=True, offsets=k)) for k in ((0, 0, 0), moved)]
+    owner = _plan(case, bands, hold=1, q15=True)
+    child = _plan(case, bands, owner=owner, hold=1, q15=True)
     owner.set_band_offsets(list(moved))
     owner.set_reference(power)
     _load(owner, spectra)

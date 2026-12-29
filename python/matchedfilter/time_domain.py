@@ -843,17 +843,14 @@ class TimeDomainFilterBank:
     pack_templates : bool, optional
         Store real hierarchical templates Hermitian-packed, in half the memory. Exact, but
         slower to refine. Default False.
-    hold : {"spectra", "screeners", "taps"}, optional
+    hold : {"spectra", "screeners"}, optional
         What a hierarchical CPU bank keeps of its templates, for one too large to keep in
         memory whole. ``"spectra"`` (default): everything. ``"screeners"``: the taps and what
         the gates screen with, about a quarter of the memory; a survivor that needs its
         full-resolution spectrum has it made from its taps, which few do where templates are
-        short beside their blocks (most are refined from the taps directly). ``"taps"``: the
-        taps and the first gate's screeners, about a sixth; every template that survives that
-        gate has its later gates' rows made from its taps, once for the blocks filtered
-        together, which costs little over many blocks and about half the filtering again over a
-        few dozen. Triggers are those of the default up to rounding, and to the later gates
-        always screening in 16 bits, each template by itself.
+        short beside their blocks (most are refined from the taps directly). Triggers are
+        those of the default up to rounding, and to the later gates always screening in 16
+        bits, each template by itself.
     binsize : int, optional
         Samples per peak bin, fixing the bins on each window's grid. With the hierarchical
         engine, it also lets the bank choose block sizes by cost once a reference is set.

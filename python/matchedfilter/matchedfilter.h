@@ -376,11 +376,9 @@ int ap_hmf_set_taps(ap_hmf_plan *p, ap_taps *taps);
    the target has an int16 screen at the size). A survivor that needs its spectrum (one the direct
    refine leaves to the whole-block transform) or an FP32 row (one whose coarse lag is elected
    again per output bin) has it made from its taps.
-   TAPS: their taps and the first tier's screeners. The later tiers' Q15 rows are made too, a
-   vector of templates to a transform, for each template that survives the first tier.
    After ap_hmf_set_taps and before any template: -1 otherwise, for a plan that filters in two
    halves (DIF), or for one that shares another's templates and would hold them differently. */
-enum { AP_HMF_HOLD_SPECTRA, AP_HMF_HOLD_SCREENERS, AP_HMF_HOLD_TAPS };
+enum { AP_HMF_HOLD_SPECTRA, AP_HMF_HOLD_SCREENERS };
 int ap_hmf_set_hold(ap_hmf_plan *p, int what);
 int ap_hmf_set_direct(ap_hmf_plan *p, int on, int halfwidth);
 /* Ticks per lag x tap of the direct correlation on this core (< 0 on failure). */

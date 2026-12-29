@@ -71,14 +71,6 @@ int  ap_mf_guest_templates(ap_mf_plan *p);
    then runs that screen and nothing else. 0, or -1 where it has no such screen. */
 int  ap_mf_keep_q15_only(ap_mf_plan *p);
 
-/* The thread's space for Q15 template rows of a plan that holds none: [nt][2n+32] rows, a scale
-   each, and which are made. A few plans' last, the least recently run giving way;
-   ap_mf_forget_made has a plan's made again (its templates changed). NULL when it cannot be
-   allocated. */
-typedef struct { int16_t *rows; float *scale; unsigned char *made; int nt; } ap_mf_q15_made;
-ap_mf_q15_made *ap_mf_q15_made_rows(ap_mf_plan *p);
-void ap_mf_forget_made(ap_mf_plan *p);
-
 /* The bound rows' space for a hierarchical tier's own band-sliced Q15 data (ap_q15_data_band_on):
    [nd][2n+32] rows with a scale each, and the pair screen's scratch. NULL when it cannot be
    allocated. */
@@ -266,8 +258,6 @@ int ap_q15_data(const ap_plan *p, const float *re, const float *im, int n1, int 
                 int16_t *qd, float *scale_out);
 int ap_q15_lanethr(const ap_plan *p, float threshold, const float *qds, int qds_stride,
                    const float *qts, float margin, int nomargin, int16_t *out);
-int ap_q15_template_band_on(const ap_plan *p, size_t n, const float *spec, size_t k0, size_t khi,
-                            int16_t *qtr, int16_t *qti, float *scale_out);
 int ap_q15_data_band_on(const ap_plan *p, size_t n, const float *spec, size_t k0, size_t khi,
                         int16_t *qdr, int16_t *qdi, float *scale_out);
 int ap_q15_pairs_batch_on(const ap_plan *p, size_t n, const int16_t *qdm, const float *qds,

@@ -383,7 +383,7 @@ while True:
   blocks: the shortest size that suits their taps.
 - **`hold`** says what a bank keeps of its templates. `"screeners"` keeps their taps and what
   the gates screen with, and makes a full-resolution spectrum from the taps when a survivor
-  needs one. `"taps"` keeps the taps and the first gate's screeners only.
+  needs one.
 - **One search, many roots.** Roots run one after another and share the memory their series
   are computed in, so it does not grow with their number.
 - **Per-root arrays are the caller's.** A profile on a 0.5 Hz grid calibrates blocks of up to
@@ -404,7 +404,6 @@ settings:
 |---|---|---|---|
 | `"spectra"` (default) | 17,200 | 1 | 1 |
 | `"screeners"` | 4,650 | 1.00 | 1.00 |
-| `"taps"` | 2,970 | 1.42 to 1.71 | 1.03 |
 
 ## Devices and supported sizes
 

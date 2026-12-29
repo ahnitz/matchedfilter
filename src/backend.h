@@ -166,9 +166,6 @@ typedef struct {
   /* The heap bytes a plan made by create or create_pairbatch holds now (ap_block_bytes of
      every block destroy frees, including those made on first use). */
   size_t (*nbytes)(void *);
-  /* q15_data_band for a template's spectrum: conjugated, at the templates' norm. */
-  int (*q15_template_band)(size_t N, const float *spec, size_t k0, size_t khi,
-                           int16_t *qtr, int16_t *qti, float *scale_out);
 } ap_backend;
 
 /* The kernel for the target Highway's runtime dispatch selected, or NULL if

@@ -1385,7 +1385,7 @@ GUARDED(HMFObject,HMF_tier_stats)
 GUARDED(HMFObject,HMF_tier_inputs)
 static PyMethodDef HMF_methods[]={
   {"series_group",(PyCFunction)HMF_series_group_g,METH_NOARGS,"actual series block group"},
-  {"hold",(PyCFunction)HMF_hold_g,METH_VARARGS,"hold(what) -> whether the plan now does: 0 its templates' spectra, 1 their taps and screeners, 2 their taps and first screeners (after set_taps, before any template)"},
+  {"hold",(PyCFunction)HMF_hold_g,METH_VARARGS,"hold(what) -> whether the plan now does: 0 its templates' spectra, 1 their taps and screeners (after set_taps, before any template)"},
   {"set_taps",(PyCFunction)HMF_set_taps_g,METH_VARARGS,"set_taps(taps): each template's FIR taps, a Taps the plan keeps a reference to"},
   {"set_real_series",(PyCFunction)HMF_set_real_series_g,METH_VARARGS,"set_real_series(on, stride=1) -> True if run_series now reads real float32 series (half-size block transforms); stride 2 reads one lane of a complex series"},
   {"set_direct",(PyCFunction)HMF_set_direct_g,METH_VARARGS,"set_direct(on, halfwidth=1) -> True if survivors are now refined by direct correlation where cheaper"},

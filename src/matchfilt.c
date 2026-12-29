@@ -2599,61 +2599,9 @@ int ap_mf_keep_q15_only(ap_mf_plan *p){
   return 0;
 }
 
-/* The rows made for the plans this thread ran last, by plan: banks of one block run in turns
-   (paired lanes, detectors), each on many slabs of blocks, and each makes its rows once. */
-enum { MADE_PLANS = 12 };
-typedef struct {
-  struct { ap_mf_q15_made m; size_t cap; uint64_t user, used; } plan[MADE_PLANS];
-  uint64_t clock;
-} made_store;
-static void made_store_release(made_store *s){
-  for(int i=0;i<MADE_PLANS;i++){
-    ap_free(s->plan[i].m.rows); ap_free(s->plan[i].m.scale); ap_free(s->plan[i].m.made);
-  }
-  memset(s,0,sizeof(*s));
-}
-AP_THREAD_STORE(made_store, made_store, made_store_release)
-
-ap_mf_q15_made *ap_mf_q15_made_rows(ap_mf_plan *p){
-  made_store *s=made_store_get();
-  if(!s) return NULL;
-  int k=0;
-  for(int i=0;i<MADE_PLANS;i++){
-    if(s->plan[i].user==p->serial){ k=i; break; }
-    if(s->plan[i].used<s->plan[k].used) k=i;
-  }
-  ap_mf_q15_made *m=&s->plan[k].m;
-  s->plan[k].used=++s->clock;
-  if(s->plan[k].user==p->serial) return m;
-  const size_t want=(size_t)p->nt*(2*p->n+32);
-  s->plan[k].user=0;
-  if(s->plan[k].cap<want || m->nt<p->nt){
-    ap_free(m->rows); ap_free(m->scale); ap_free(m->made);
-    m->rows=ap_alloc64(want*sizeof(int16_t));
-    m->scale=ap_alloc64((size_t)p->nt*sizeof(float));
-    m->made=ap_alloc64((size_t)p->nt);
-    s->plan[k].cap=want; m->nt=p->nt;
-    if(!m->rows || !m->scale || !m->made){
-      ap_free(m->rows); ap_free(m->scale); ap_free(m->made);
-      memset(&s->plan[k],0,sizeof(s->plan[k]));
-      return NULL;
-    }
-  }
-  memset(m->made,0,(size_t)p->nt);
-  s->plan[k].user=p->serial;
-  return m;
-}
-
 void ap_mf_trim_rows(void){
   rows_store *s=rows_store_peek();
   if(s) rows_store_release(s);
-  made_store *m=made_store_peek();
-  if(m) made_store_release(m);
-}
-
-/* A new name: rows that hold what was made under the old one are another plan's. */
-void ap_mf_forget_made(ap_mf_plan *p){
-  if(p && p->borrows) p->serial=__atomic_add_fetch(&last_serial,1,__ATOMIC_RELAXED);
 }
 
 ap_mf_q15_band *ap_mf_q15_band_rows(ap_mf_plan *p,int lanes){
