@@ -14,7 +14,7 @@ from . import _calibration, _config
 from . import _settings, _trial
 from ._choice import _autotune_enabled, playing, _log_autotune
 from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (public here)
-from ._windows import MAX_BINSIZE, _blocks_over, _normalize_windows, _window_layout, _window_bin_phases
+from ._windows import MAX_BINSIZE, _fewer_blocks, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from ._hierarchical import HOLDS
@@ -848,9 +848,10 @@ class TimeDomainFilterBank:
         memory whole. ``"spectra"`` (default): everything. ``"screeners"``: the taps and what
         the gates screen with, about a quarter of the memory; a survivor that needs its
         full-resolution spectrum has it made from its taps, which few do where templates are
-        short beside their blocks (most are refined from the taps directly). Triggers are
-        those of the default up to rounding, and to the later gates always screening in 16
-        bits, each template by itself.
+        short beside their blocks (most are refined from the taps directly). The later gates
+        then screen each template by itself in 16 bits, so a few pairs near a gate's threshold
+        are decided differently: peaks well above the threshold are the default's up to
+        rounding, and a bin near it may report another sample.
     binsize : int, optional
         Samples per peak bin, fixing the bins on each window's grid. With the hierarchical
         engine, it also lets the bank choose block sizes by cost once a reference is set.
@@ -2062,7 +2063,7 @@ class TimeDomainFilterBank:
         for the bank's calls and one for single-template calls (single): a follow-up's
         windows replaced the bank calls' layout, and half the leaf calls of a pycbc GPU job
         (13,529 of 26,588) laid their blocks out again. binned: the call's peak bins are its
-        windows', so a CPU call's blocks are laid from them rather than on the series' grid."""
+        windows', so a short CPU call's blocks may be laid from them rather than on the series' grid."""
         on_grid = not binned or single or _device.parse(self.device).kind != "cpu"
         cache_key = (cache_key, on_grid)
         name = "_cached_single_layout" if single else "_cached_layout"
@@ -2628,22 +2629,27 @@ class TimeDomainFilterBank:
         if W.shape[0]:
             cplan = g.get_correlation_plan()
             lo, hi = cplan.valid
+            def meeting(st):
+                """Of blocks st, those that meet a window: (starts, valid starts, valid ends,
+                each one's first window)."""
+                b0, b1 = st + lo, np.minimum(st + hi, S)
+                j = np.searchsorted(W[:, 1], b0, side='right')   # first window ending after b0
+                hit = j < W.shape[0]
+                hit[hit] = W[j[hit], 0] < b1[hit]
+                return st[hit], b0[hit], b1[hit], j[hit]
+            # the series' own grid, where calls over other windows find the same blocks
+            st, c0, c1, j = meeting(np.asarray(_automatic_series_layout(S, cplan.valid)[0],
+                                               dtype=np.int64))
             if cplan._gpu is None and not self._keeps_series:
-                st = _blocks_over(W, lo, hi)
-            else:
-                # on the series' own grid, where calls over other windows find the same blocks
-                st = np.asarray(_automatic_series_layout(S, cplan.valid)[0], dtype=np.int64)
-            b0, b1 = st + lo, np.minimum(st + hi, S)
-            j = np.searchsorted(W[:, 1], b0, side='right')   # first window ending after b0
-            hit = j < W.shape[0]
-            hit[hit] = W[j[hit], 0] < b1[hit]
-            st, c0, c1 = st[hit], b0[hit], b1[hit]
+                fewer = _fewer_blocks(st, W, lo, hi)
+                if fewer is not st:
+                    st, c0, c1, j = meeting(fewer)
             if st.size:
                 if cplan._gpu is None:
                     # Each block writes only from the first window it meets to the end
                     # of the last: no overhang computed into dest and then cleared.
                     jl = np.searchsorted(W[:, 0], c1, side='left') - 1
-                    c0 = np.maximum(c0, W[j[hit], 0])
+                    c0 = np.maximum(c0, W[j, 0])
                     c1 = np.minimum(c1, W[jl, 1])
                     bounds = np.ascontiguousarray(np.stack([c0 - st, c1 - st], axis=1),
                                                   dtype=np.uintp)

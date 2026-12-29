@@ -20,18 +20,19 @@ Alpha releases may change the API. Pin a version for reproducible work.
 ### Changed
 
 - Banks hold less than half of what they did on banks of many small leaves (46.5 to 19 KB a
-  template on an Einstein Telescope bank), with the same results to the bit and at the same
-  speed. Transforms up to 65536 points, and the data rows and scratch hierarchical plans run
+  template on an Einstein Telescope bank), with no result changed by sharing the working memory, and at
+  the same speed. Transforms up to 65536 points, and the data rows and scratch hierarchical plans run
   on, are each thread's, shared by every plan, instead of each plan's; a bank's taps are held
   once, not up to three times.
 - A CPU `HierarchicalSearch` over several roots without a memory budget computes every root's
   series in the same memory, and keeps each root's compiled chunks (it kept eight in all, so
   a search over more roots compiled every chunk again).
-- Calls take fewer blocks. A window's blocks were taken from a grid fixed at the series' first
-  sample, which a window meets anywhere: 8 s of a middle filter's output took three 16384-sample
-  blocks where two hold it. CPU correlations, and a CPU bank's calls with a bin size, lay them
-  from the window. Correlations over different windows, and searches with and without a
-  `memory_budget`, now agree up to rounding rather than to the bit.
+- Short calls take fewer blocks. A window's blocks were taken from a grid fixed at the series'
+  first sample, which a short window meets anywhere: 8 s of a middle filter's output took three
+  16384-sample blocks where two hold it. CPU correlations, and a CPU bank's calls with a bin
+  size, lay a window of up to 64 blocks from its own start where that takes fewer. Such calls
+  agree with those over other windows, and a search with a `memory_budget` with one without,
+  up to rounding rather than to the bit; longer windows are unchanged.
 - A `HierarchicalSearch` refuses to run while it is running (from a hook, or in another
   thread): the second run would rewrite the series the first reads.
 - `coarse_band_hz` pins a bank's gate bands and nothing else. The bank used to run a pinned

@@ -11,6 +11,7 @@ On a GPU search the root runs on the device or the host, as measured (_gpuroot).
 """
 from collections import OrderedDict
 from typing import Callable, Dict, List, NamedTuple, Optional
+import threading
 import time
 
 import numpy as np
@@ -825,7 +826,7 @@ class HierarchicalSearch:
     leaf_options : dict, optional
         Keyword arguments for each leaf's :class:`TimeDomainFilterBank` (engine,
         false_dismissal, binsize, coarse_band_hz, first_stage_snr, device, fft_lengths,
-        tap_sample_rate, data_sample_rate), not ``threshold``.
+        tap_sample_rate, data_sample_rate, hold), not ``threshold``.
     inner_options : dict, optional
         Keyword arguments for the banks that compute the inner nodes' outputs: ``fft_lengths``,
         the block sizes they may use. Default None: each chooses by measured cost, for the
@@ -1000,7 +1001,7 @@ class HierarchicalSearch:
         self._root_spectrum = None       # the running root's spectrum (Root.read_spectrum)
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
-        self._running = False            # a run is in progress (another is refused)
+        self._running = threading.Lock()  # held while a run is in progress (another is refused)
         self._block_nodes = set()        # the inner nodes of the block running (a budget)
         self._trial_run = None           # the leaf banks' joint trials of a run under a budget
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
@@ -1274,7 +1275,10 @@ class HierarchicalSearch:
             ``windows(leaf, chunk, channel, extra)`` says where a leaf's peaks are searched,
             widened by ``extra`` samples: None (the block's valid span), a list of
             (start, stop), or empty (the leaf is skipped in this chunk and channel). Windows
-            are clipped to the valid span.
+            are clipped to the valid span. They are samples of the leaf's own output: where
+            the filters above a leaf move a signal by some samples (a bank fitted with time
+            shifts), the stretch of data a caller means lies that much later in the leaf's
+            output, and its window is the caller's to shift.
         on_series : callable, optional
             ``on_series(SeriesContext)`` runs when a root's output for a chunk is ready (inner
             nodes' series are read through :meth:`PeaksContext.series`). It may return
@@ -1331,29 +1335,29 @@ class HierarchicalSearch:
         # another search takes it and what its plans built on it is released.
         # A run writes the search's own series, rows and per-chunk state: another started
         # meanwhile (from a hook, or by another thread) would rewrite what this one reads.
-        if self._running:
+        if not self._running.acquire(blocking=False):
             raise RuntimeError("this HierarchicalSearch is already running: a hook or another "
                                "thread cannot run it again until that run ends; use another "
                                "search")
-        device = _parse_device(self.leaf_options.get("device"))
-        arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
-        lease = arena.begin(self) if arena is not None else None
-        leaf0, self._leaf_calls = self.timings["leaf"], 0
-        self._running = True
+        lease = None
         try:
+            device = _parse_device(self.leaf_options.get("device"))
+            arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
+            lease = arena.begin(self) if arena is not None else None
+            leaf0, self._leaf_calls = self.timings["leaf"], 0
             self._run(inputs, windows, on_series, on_peaks, on_chunk)
             # production's wall per leaf call, for a later joint trial's stake (_banktrial._PRODUCTION)
             if self._leaf_calls:
                 _banktrial._note_production(self.leaf_options.get("device"),
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
-            self._running, self._root_spectrum = False, None
-            self._root_psd_buf = None
+            self._root_spectrum = self._root_psd_buf = None
             try:
                 self._give_root_outputs()
             finally:
                 if lease is not None:
                     lease.suspend()
+                self._running.release()
 
     def _run(self, inputs, windows, on_series, on_peaks, on_chunk):
         channels = list(inputs)

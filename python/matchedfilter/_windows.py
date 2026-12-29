@@ -84,6 +84,24 @@ def _normalize_windows(windows, S: int) -> np.ndarray:
     return np.asarray(merged, dtype=np.int64)
 
 
+#: The most blocks a window (or a correlation's windows) may take on the series' own grid for
+#: them to be laid from the window where that takes fewer. Past it a block is under 2% of the
+#: call, and results on long data stay what the grid gives (a block's place decides which
+#: pairs its gates see together).
+_SHORT_CALL = 64
+
+
+def _fewer_blocks(grid: np.ndarray, W: np.ndarray, lo: int, hi: int) -> np.ndarray:
+    """The blocks (int64 starts) that cover windows W: those of the series' grid that meet
+    them, `grid`, or where the call is short and it takes fewer, blocks laid from the windows
+    (_blocks_over)."""
+    if 0 < grid.size <= _SHORT_CALL:
+        fewest = _blocks_over(W, lo, hi)
+        if fewest.size < grid.size:
+            return fewest
+    return grid
+
+
 def _blocks_over(W: np.ndarray, lo: int, hi: int) -> np.ndarray:
     """Starts (int64) of the fewest n-sample blocks whose valid lags [lo, hi) cover the sorted,
     disjoint windows W of a series: the first valid span begins at the first window, and each
@@ -108,21 +126,20 @@ def _window_layout(g, W: np.ndarray, S: int, on_grid: bool = True):
 
     on_grid: blocks start at multiples of the valid span from the series' first sample, so
     calls over different windows share them; without a bin size, where a block is a bin, they
-    are the answer's bins. Otherwise each window's are laid from its own start, which can take
-    one fewer: blocks are transformed a vector at a time, so a 17th costs what 16 do. Each
-    window by itself either way, so a call over several gives what a call over each does."""
+    are the answer's bins. Otherwise a short window's are laid from its own start where that
+    takes fewer (_fewer_blocks): blocks are transformed a vector at a time, so a 17th costs
+    what 16 do. Each window by itself either way, so a call over several gives what a call
+    over each does."""
     STEP = g.n_valid
     c_bad = g.c_bad
     parts_t, parts_s, parts_e = [], [], []
     for v_start, v_stop in W.tolist():
-        if on_grid:
-            first_block_idx = max(0, (v_start - c_bad) // STEP)
-            # Only starts whose valid span can intersect this window. Building the
-            # whole remaining series per narrow window makes sparse layouts quadratic.
-            ts = np.arange(first_block_idx * STEP, min(S, v_stop - c_bad), STEP,
-                           dtype=np.int64)
-        else:
-            ts = _blocks_over(np.array([[v_start, v_stop]]), c_bad, c_bad + STEP)
+        first_block_idx = max(0, (v_start - c_bad) // STEP)
+        # Only starts whose valid span can intersect this window. Building the
+        # whole remaining series per narrow window makes sparse layouts quadratic.
+        ts = np.arange(first_block_idx * STEP, min(S, v_stop - c_bad), STEP, dtype=np.int64)
+        if not on_grid:
+            ts = _fewer_blocks(ts, np.array([[v_start, v_stop]]), c_bad, c_bad + STEP)
         if not ts.size:
             continue
         # The first block ends after v_start and the exclusive stop keeps every

@@ -368,42 +368,45 @@ search = HierarchicalSearch(
     leaf_options=dict(binsize=2048, fft_lengths=(1024,), coarse_band_hz=(128, 256, 512),
                       hold="screeners"),
     inner_options=dict(fft_lengths=(16384,)))
-search.run(first_block)        # builds and calibrates every bank
+search.run(first_inputs)       # {channel: BlockInput}: builds and calibrates every bank
 search.release_setup()         # frees what only that needed
 while True:
-    search.run(next_block(), on_peaks=report)
+    search.run(next_inputs(), on_peaks=report)
 ```
 
 - **Fixed settings.** One `fft_lengths` size leaves no timed trial to run: the cost model
   settles the rest when a bank is built. `coarse_band_hz` pins the gate bands as well; the
   thresholds still come from each root's profile, for the false-dismissal budget. Try a few
-  on the machine that will run the search, or let a bank choose and read what it chose from
-  `bank.chosen_layout`. Two gate bands hold about 1 KB a template less than three.
+  on the machine that will run the search, or let a bank choose (no `fft_lengths`) and read
+  what it chose from `bank.chosen_layout`. Two gate bands hold about 1 KB a template less than three.
   `inner_options` does the same for the middle filters, whose spectra are held on their
   blocks: the shortest size that suits their taps.
 - **`hold`** says what a bank keeps of its templates. `"screeners"` keeps their taps and what
   the gates screen with, and makes a full-resolution spectrum from the taps when a survivor
-  needs one.
+  needs one. Peaks well above the threshold are the same up to rounding; a bin near it may
+  report another sample, since the later gates then screen each template by itself.
 - **One search, many roots.** Roots run one after another and share the memory their series
   are computed in, so it does not grow with their number.
 - **Per-root arrays are the caller's.** A profile on a 0.5 Hz grid calibrates blocks of up to
   4096 samples as one at the input's resolution does, in kilobytes for megabytes. A root's
   `spectrum` may be a loader, read once a run. A leaf's `taps` may be one too, and is not
   called again once its bank is built.
-- **Input blocks.** `BlockInput.valid` is the span searched: the new samples. The root's
-  transform is of the whole input block whatever that span, so with short updates it is most
-  of the work. Divide the block's spectrum by the noise spectrum once and pass that, rather
-  than `psds`, which has every root divide it again.
+- **Input blocks.** `BlockInput.valid` is the span of the block the search may look at. The
+  root's transform is of the whole input block whatever that span, so with short updates it
+  is most of the work. Divide the block's spectrum by the noise spectrum once and pass that,
+  rather than `psds`, which has every root divide it again.
+- **Where the new data is.** A leaf's peaks are searched in its `windows`, in samples of the
+  leaf's own output. Filters fitted with time shifts move a signal: one arriving at sample
+  t comes out of a leaf at t plus the shifts of the filters above it (and of its own
+  template, `Leaf.lags`). So give `run` a `windows` function that returns the new samples
+  moved by each leaf's shift, and a `valid` wide enough to hold them all. Searching one
+  window for every leaf misses signals near its ends.
 
 Measured on one Zen 5 core: 12 roots of an Einstein Telescope bank (1024 s blocks, 49,372
 templates of 297 complex taps on average, in leaves of 86; 1024-sample blocks, bands
-128/256/512 Hz). The work is in instructions, against `hold="spectra"` with the same
-settings:
-
-| `hold` | leaf bytes a template | work, 1 to 16 s of new data | work, 464 s |
-|---|---|---|---|
-| `"spectra"` (default) | 17,200 | 1 | 1 |
-| `"screeners"` | 4,650 | 1.00 | 1.00 |
+128/256/512 Hz). A leaf bank held 17,200 bytes a template with `hold="spectra"` and 4,650
+with `"screeners"`, which ran the same number of instructions at every update length from
+1 s to 464 s.
 
 ## Devices and supported sizes
 

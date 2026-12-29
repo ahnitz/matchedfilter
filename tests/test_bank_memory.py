@@ -37,7 +37,7 @@ def _series(rng, taps, counts, size=20000, amp=9.0):
     x = (rng.standard_normal(size) + 1j * rng.standard_normal(size)).astype(np.complex64)
     for k, t in enumerate((0, len(counts) // 2, len(counts) - 1)):
         at = 3000 + 5000 * k
-        x[at:at + counts[t]] += amp * np.conj(taps[t, :counts[t]][::1]).conj()
+        x[at:at + counts[t]] += amp * taps[t, :counts[t]]
     return x
 
 
@@ -448,6 +448,55 @@ def test_a_held_bank_stays_small_when_its_hits_are_filtered_again():
         grown.append(bank.nbytes - before)
     for a, b in zip(*found):
         np.testing.assert_array_equal(a[1], b[1])
-        np.testing.assert_allclose(a[2], b[2], atol=2e-4)
+        np.testing.assert_allclose(a[2], b[2], atol=2e-5)
     # one full spectrum of every template is 60 x 8 KB
     assert grown[1] < 0.5 * 60 * 8 * N < grown[0]
+
+
+def test_a_search_holds_what_its_leaf_options_say():
+    """hold reaches every leaf bank of a search, which is then a fraction of the size and finds
+    the same peaks clear of the threshold, with the shared screeners a search runs by default."""
+    inputs = _noise_inputs(np.random.default_rng(34), blocks=2)
+    found, held = [], []
+    for hold in ("spectra", "screeners"):
+        search = HierarchicalSearch([_root(np.random.default_rng(35 + i), 3, "r%d" % i)
+                                     for i in range(2)], 3.0,
+                                    leaf_options=dict(fft_lengths=(N,), binsize=2048, hold=hold))
+        found.append(_collect(search, inputs))
+        banks = list(search._leaf_banks.values())
+        assert len(banks) == 6 and {b.hold for b in banks} == {hold}
+        held.append(sum(b.nbytes for b in banks))
+    assert held[1] < 0.5 * held[0]
+    clear = moved = 0
+    for key, (t, s, v) in found[0].items():
+        t2, s2, v2 = found[1][key]
+        np.testing.assert_array_equal(t2, t)
+        loud = (abs(v) > 3.3) & (abs(v2) > 3.3)
+        same = s == s2
+        moved += int((~same).sum())
+        assert same[loud].all()
+        np.testing.assert_allclose(v2[same], v[same], atol=2e-5)
+        clear += int(loud.sum())
+    assert clear > 20 and moved <= 0.02 * sum(len(f[0]) for f in found[0].values())
+
+
+def test_a_run_from_another_thread_is_refused():
+    search = HierarchicalSearch([_root(np.random.default_rng(37), 2, "r")], 3.0,
+                                leaf_options=dict(fft_lengths=(N,), binsize=2048))
+    inputs = _noise_inputs(np.random.default_rng(38))
+    errors = []
+
+    def other():
+        try:
+            search.run(inputs)
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    def on_peaks(ctx):
+        if not errors:
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join()
+    search.run(inputs, on_peaks=on_peaks)
+    assert errors and "already running" in errors[0]
+    search.run(inputs)

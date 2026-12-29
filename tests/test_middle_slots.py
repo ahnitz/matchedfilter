@@ -119,7 +119,8 @@ def test_a_window_takes_no_more_blocks_than_hold_it(cplx):
             W = np.array([[at, at + span]])
             assert len(bank._windows_layout(g, S, W, None)[0]) == -(-span // step)
             got = bank.correlate_series(x, windows=W)
-            np.testing.assert_allclose(got[:, at:at + span], full[:, at:at + span], atol=2e-3)
+            np.testing.assert_allclose(got[:, at:at + span], full[:, at:at + span],
+                                       atol=2e-6 * abs(full).max())
             assert not got[:, :at].any() and not got[:, at + span:].any()
     two = np.array([[9000, 9400], [9000 + step - 10, 9000 + step + 200]])
     assert _blocks_over(two, lo, hi).tolist() == [9000 - lo, 9000 + step - lo]
@@ -128,7 +129,10 @@ def test_a_window_takes_no_more_blocks_than_hold_it(cplx):
     assert _blocks_over(early, lo, hi).tolist() == [3 * step - 40]
     got = bank.correlate_series(x, windows=early)
     a, b = early[1]
-    np.testing.assert_allclose(got[:, a:b], full[:, a:b], atol=2e-3)
+    np.testing.assert_allclose(got[:, a:b], full[:, a:b], atol=2e-6 * abs(full).max())
     assert not got[:, :a].any()
+    # a long window keeps the grid: its results are what they were
+    long = np.array([[5000, 5000 + 70 * step]])
+    assert (bank._windows_layout(g, S, long, None)[0] % step == 0).all()
     bank.keep_series(x)
     assert (bank._windows_layout(g, S, early, None)[0] % step == 0).all()
