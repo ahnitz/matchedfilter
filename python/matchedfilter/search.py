@@ -1288,11 +1288,9 @@ class HierarchicalSearch:
         A chunk in which no leaf has a window in any channel (``windows`` returned nothing
         for it) is not computed at all: none of the three hooks runs for it.
 
-        Under a memory budget a hook may not run the same search again: ``run`` raises
-        RuntimeError if called while a run of the search is in progress (its per-chunk state
-        would be rewritten and released under it), and so it does for a search over
-        several roots, which share the memory their series are computed in (on the CPU). A
-        search over one root without a budget may.
+        A search runs once at a time: ``run`` raises RuntimeError if called while a run of it is
+        in progress, from a hook or another thread (it would rewrite the series the first run's
+        hooks read).
 
         The order of the hooks. Roots are searched one after another, and within a chunk
         every channel together (a hook may read or refilter any channel's series of the
