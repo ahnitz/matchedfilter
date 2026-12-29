@@ -193,7 +193,8 @@ def test_a_follow_up_leaves_the_bank_call_layout_kept(device, monkeypatch):
     lay = []
     real = TimeDomainFilterBank._window_layout
     monkeypatch.setattr(TimeDomainFilterBank, "_window_layout",
-                        staticmethod(lambda g, W, S: lay.append(W.tobytes()) or real(g, W, S)))
+                        staticmethod(lambda g, W, S, **kw: lay.append(W.tobytes())
+                                     or real(g, W, S, **kw)))
     W = slice(3000, 37000)
     first = bank.filter_series(x, windows=W)
     bank.filter_series(x, windows=slice(10000, 12000), template_index=3)
