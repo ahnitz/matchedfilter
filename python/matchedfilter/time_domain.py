@@ -14,7 +14,7 @@ from . import _calibration, _config
 from . import _settings, _trial
 from ._choice import _autotune_enabled, playing, _log_autotune
 from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (public here)
-from ._windows import MAX_BINSIZE, _fewest_blocks, _normalize_windows, _window_layout, _window_bin_phases
+from ._windows import MAX_BINSIZE, _SHORT_CALL, _fewest_blocks, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from ._hierarchical import HOLDS
@@ -2021,6 +2021,9 @@ class TimeDomainFilterBank:
         self.set_reference(w, delta_f=df)
 
     _window_layout = staticmethod(_window_layout)   # _windows._window_layout
+    #: Whether a correlation over short windows may lay its blocks from them (_windows_layout):
+    #: a search's middle banks. Elsewhere it equals the whole correlation there bit for bit.
+    _lays_short_calls = False
 
     def _call_windows(self, windows, S):
         """A call's windows over a series of S samples, normalised, with their cache key.
@@ -2050,17 +2053,21 @@ class TimeDomainFilterBank:
             wmemo[wkey] = (W, cache_key)
         return W, cache_key
 
-    def _group_blocks(self, g, W, S, cache_key, single=False):
+    def _group_blocks(self, g, W, S, cache_key, single=False, binned=False):
         """The blocks a template group filters for windows W of a series of S samples: each
         block's start and its searched lags (block starts, window starts, window ends), as
         `_window_layout` lays them out. The group keeps its last layout under cache_key, one
         for the bank's calls and one for single-template calls (single): a follow-up's
         windows replaced the bank calls' layout, and half the leaf calls of a pycbc GPU job
-        (13,529 of 26,588) laid their blocks out again."""
+        (13,529 of 26,588) laid their blocks out again. binned: the call's peak bins are its
+        windows', so its blocks may lie anywhere: a short CPU call's are laid from its window
+        (without a bin size a block is a bin, and the series' own grid is the answer's)."""
+        short = binned and not single and _device.parse(self.device).kind == "cpu"
+        cache_key = (cache_key, short)
         name = "_cached_single_layout" if single else "_cached_layout"
         layout = getattr(g, name, None)
         if layout is None or layout[0] != cache_key:
-            bstarts, bws, bwe = self._window_layout(g, W, S)
+            bstarts, bws, bwe = self._window_layout(g, W, S, short=short)
             setattr(g, name, (cache_key, bstarts, bws, bwe))
             return bstarts, bws, bwe
         return layout[1:]
@@ -2211,7 +2218,9 @@ class TimeDomainFilterBank:
                 _settle_device_writes()
 
             N = g.n
-            bstarts, bws, bwe = self._group_blocks(g, W, S, cache_key, tmpl_arg is not None)
+            bstarts, bws, bwe = self._group_blocks(
+                g, W, S, cache_key, tmpl_arg is not None,
+                binned=binsize is not None or self.binsize is not None)
             if bstarts.size == 0:
                 continue
             tmap = (np.array([template_index], np.int64) if tmpl_arg is not None
@@ -2606,8 +2615,8 @@ class TimeDomainFilterBank:
         (block starts, per-block copy-out bounds or None, the runs it fills, the flat
         [a0, b0, a1, b1, ...] edges of the runs it clears). Cached per group for a few
         recent (S, W, support): a search asks the same each chunk."""
-        keeping = self.__dict__.get("_keeps_series", False)
-        key = (S, W.tobytes(), None if support is None else support.tobytes(), keeping)
+        short = self._lays_short_calls and not self.__dict__.get("_keeps_series", False)
+        key = (S, W.tobytes(), None if support is None else support.tobytes(), short)
         cache = g.__dict__.setdefault('_windows_layouts', OrderedDict())
         hit_ = cache.get(key)
         if hit_ is not None:
@@ -2630,12 +2639,12 @@ class TimeDomainFilterBank:
                 st = st[hit]
                 # The series' own grid of blocks, from its first sample, meets a short window
                 # anywhere: the 8 s a low-latency update computes of a middle filter took three
-                # 16384-sample blocks where two hold it. Blocks laid from the windows are used
-                # where that saves a sixteenth of them or more; over long windows, and where
-                # calls share the blocks of a kept series, the grid stays.
-                if cplan._gpu is None and st.size and not keeping:
+                # 16384-sample blocks where two hold it. A search's short calls have theirs laid
+                # from the windows where that takes fewer, unless they share the blocks of a kept
+                # series.
+                if cplan._gpu is None and 0 < st.size <= _SHORT_CALL and short:
                     fewest = _fewest_blocks(W, lo, hi)
-                    if 16 * (st.size - fewest.size) >= st.size:
+                    if fewest.size < st.size:
                         st = fewest
                         b0 = st.astype(np.int64) + lo
                         b1 = np.minimum(st.astype(np.int64) + hi, S)

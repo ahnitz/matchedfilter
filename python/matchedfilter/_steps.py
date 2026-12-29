@@ -1009,7 +1009,7 @@ def _compile_steps(calls, corr_calls=(), scaled=(), split_modes=True, scheduled=
         merge_bs = []
         for g, plan in zip(groups, group_plans):
             N = g.n
-            bstarts, bws, bwe = bank._group_blocks(g, W, S, cache_key)
+            bstarts, bws, bwe = bank._group_blocks(g, W, S, cache_key, binned=aligned)
             if bstarts.size == 0:
                 continue
             bs = int(binsize) if binsize is not None else (bank.binsize or N)

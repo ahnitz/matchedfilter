@@ -590,9 +590,9 @@ def test_layout_cache_reused_for_identical_windows(monkeypatch):
     count = {"n": 0}
     orig = TimeDomainFilterBank._window_layout
 
-    def spy(g, W, S_):
+    def spy(g, W, S_, **kw):
         count["n"] += 1
-        return orig(g, W, S_)
+        return orig(g, W, S_, **kw)
 
     monkeypatch.setattr(TimeDomainFilterBank, "_window_layout", staticmethod(spy))
     ser = _analytic(15)
@@ -603,3 +603,32 @@ def test_layout_cache_reused_for_identical_windows(monkeypatch):
     assert count["n"] == first
     bank.filter_series(ser, windows=GEOMETRIES["edges"])
     assert count["n"] > first
+
+
+def test_a_short_window_of_a_bank_takes_the_fewest_blocks():
+    """A bank's call over one short window lays its blocks from the window where the series' own
+    grid would take one more: the peaks are those of a whole search, up to rounding."""
+    from matchedfilter._windows import _window_layout
+    rng = np.random.default_rng(41)
+    n, S = 1024, 1 << 15
+    t = np.arange(400) / 2048.0
+    taps = np.exp(2j * np.pi * (60 * t + np.outer(900 + 40 * np.arange(20), t * t))) * np.hanning(400)
+    taps = (taps / np.linalg.norm(taps, axis=1)[:, None]).astype(np.complex64)
+    x = (rng.standard_normal(S) + 1j * rng.standard_normal(S)).astype(np.complex64)
+    x[9000:9400] += 9 * taps[7]
+    bank = TimeDomainFilterBank(taps, engine="flat", fft_lengths=(n,), threshold=4.0, binsize=256)
+    g, = bank._groups
+    grid = len(_window_layout(g, np.array([[8192, 12288]]), S)[0])
+    unbinned, _, _ = bank._group_blocks(g, np.array([[8192, 12288]]), S, "key")
+    assert len(unbinned) == grid and (unbinned % g.n_valid == 0).all()
+    starts, lo, hi = bank._group_blocks(g, np.array([[8192, 12288]]), S, "key", binned=True)
+    assert len(starts) == -(-4096 // g.n_valid) <= grid
+    assert starts[0] + lo[0] == 8192 and starts[-1] + hi[-1] == 12288
+    got = bank.filter_series(x, windows=[(8192, 12288)])
+    want = TimeDomainFilterBank(taps, engine="flat", fft_lengths=(4 * n,), threshold=4.0,
+                                binsize=256).filter_series(x, windows=[(8192, 12288)])
+    a, b = (np.lexsort((r.sample_indices, r.template_indices)) for r in (got, want))
+    assert len(a) > 0
+    np.testing.assert_array_equal(got.template_indices[a], want.template_indices[b])
+    np.testing.assert_array_equal(got.sample_indices[a], want.sample_indices[b])
+    np.testing.assert_allclose(got.snr[a], want.snr[b], atol=2e-4)

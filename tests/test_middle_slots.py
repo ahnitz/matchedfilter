@@ -103,7 +103,7 @@ def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
     a long window, or a series whose spectra are kept for other calls, the grid stays."""
     from matchedfilter._windows import _fewest_blocks
     rng = np.random.default_rng(31)
-    n, S, counts = 4096, 1 << 17, np.array([901, 1201])
+    n, S, counts = 4096, 1 << 18, np.array([901, 1201])
     taps = np.zeros((2, 1201), np.complex64 if cplx else np.float32)
     for row, c in zip(taps, counts):
         row[:c] = rng.standard_normal(c) + (1j * rng.standard_normal(c) if cplx else 0)
@@ -111,7 +111,9 @@ def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
     x = x if cplx else x.astype(np.complex64)
 
     def bank():
-        return TimeDomainFilterBank(taps, counts, engine="corr", fft_lengths=(n,))
+        b = TimeDomainFilterBank(taps, counts, engine="corr", fft_lengths=(n,))
+        b._lays_short_calls = True                  # as a search's middle bank (_InnerBatch)
+        return b
     full = bank().correlate_series(x)
     b = bank()
     g, = b._groups
@@ -127,7 +129,7 @@ def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
             assert not got[:, :at].any() and not got[:, at + span:].any()
     two = np.array([[9000, 9400], [9000 + step - 10, 9000 + step + 200]])
     assert _fewest_blocks(two, lo, hi).tolist() == [9000 - lo, 9000 + step - lo]
-    long = np.array([[5000, 5000 + 40 * step]])
+    long = np.array([[5000, 5000 + 70 * step]])
     assert (b._windows_layout(g, S, np.minimum(long, S), None)[0] % step == 0).all()
     b.keep_series(x)
     assert (b._windows_layout(g, S, np.array([[3 * step + lo - 40, 3 * step + lo + 40]]), None)[0]

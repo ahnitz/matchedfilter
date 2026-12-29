@@ -583,6 +583,7 @@ class _InnerBatch:
             self.row_of[int(ci)] = divmod(r, 2) if self.packed else (r, None)
         self.bank = TimeDomainFilterBank(taps, rows_counts, engine="corr", device=device,
                                          **(options or {}))
+        self.bank._lays_short_calls = True
         for g in self.bank._groups:
             plan = g.get_correlation_plan()
             # what correlating the rows' series allocates on first use, allocated now
