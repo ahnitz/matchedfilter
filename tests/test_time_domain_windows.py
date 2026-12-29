@@ -401,11 +401,11 @@ def test_correlate_union_values_and_exact_zeros(layout):
     ser = _analytic(10)
     bank = _corr_bank(layout)
     for w in GEOMETRIES.values():
-        got = _corr_check(bank, ser, w)
+        got = _corr_check(bank, ser, w, tol=2e-6)
         assert np.count_nonzero(got) > 0
-    _corr_check(bank, ser, GEOMETRIES["touching"], template_index=4)
+    _corr_check(bank, ser, GEOMETRIES["touching"], tol=2e-6, template_index=4)
     sc = np.linspace(0.5, 2.0, bank.n_templates).astype(np.float32)
-    _corr_check(bank, ser, GEOMETRIES["edges"], scales=sc)
+    _corr_check(bank, ser, GEOMETRIES["edges"], tol=2e-6, scales=sc)
 
 
 def test_correlate_overwrites_garbage_out():
@@ -553,7 +553,6 @@ def test_filter_series_computes_only_intersecting_blocks(engine, monkeypatch):
 
 @pytest.mark.parametrize("layout", ["contiguous", "interleaved"])
 def test_correlate_series_computes_only_intersecting_blocks(layout, monkeypatch):
-    from matchedfilter._filter import _automatic_series_layout
     bank = _corr_bank(layout)
     calls = []
     orig = TimeDomainFilterBank._windows_layout
@@ -572,12 +571,16 @@ def test_correlate_series_computes_only_intersecting_blocks(layout, monkeypatch)
     for g in bank._groups:
         cp = g.get_correlation_plan()
         lo, hi = cp.valid
-        st, _, _ = _automatic_series_layout(S, cp.valid)
-        want = [int(s) for s in st
-                if any(int(s) + lo < b and min(int(s) + hi, S) > a for a, b in W)]
-        # every intersecting block once (edge blocks in calls of their own), no other block
         got = sorted(b for c in calls if c[0] == id(g) for b in c[1])
-        assert got == want and 0 < len(want) < len(st) // 2
+        # no more blocks than each window alone needs, every one of them meeting a window, and
+        # every window sample a block can produce in one of them
+        assert 0 < len(got) <= sum(-(-(b - a) // (hi - lo)) for a, b in W)
+        covered = np.zeros(S + hi, bool)
+        for s in got:
+            assert any(s + lo < b and s + hi > a for a, b in W)
+            assert not covered[s + lo:s + hi].any()
+            covered[s + lo:s + hi] = True
+        assert all(covered[max(a, lo):b].all() for a, b in W)
     calls.clear()
     assert not np.any(bank.correlate_series(_analytic(14), windows=[]))
     assert calls == []

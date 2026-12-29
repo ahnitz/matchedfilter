@@ -14,7 +14,7 @@ from . import _calibration, _config
 from . import _settings, _trial
 from ._choice import _autotune_enabled, playing, _log_autotune
 from ._results import FilterResults, _EMPTY_FILTER_RESULTS  # noqa: F401  (public here)
-from ._windows import MAX_BINSIZE, _SHORT_CALL, _fewest_blocks, _normalize_windows, _window_layout, _window_bin_phases
+from ._windows import MAX_BINSIZE, _blocks_over, _normalize_windows, _window_layout, _window_bin_phases
 # The bank's layout planning lives in _layout.
 from ._layout import _corr_partition, _partition_templates
 from ._hierarchical import HOLDS
@@ -46,6 +46,19 @@ def reference_profile(template, psd, f_low, f_high, delta_f) -> np.ndarray:
     if f_high and float(f_high) > 0:
         w[f > float(f_high)] = 0.0
     return w
+
+
+def _checked_block_sizes(fft_lengths, engine):
+    """fft_lengths as a sorted tuple of ints: powers of two from 128, and up to 65536 for the
+    hierarchical engine, whose gates run no further. ValueError for anything else, which would
+    fail later, in the kernel or the gate model."""
+    largest = 65536 if engine == 'hier' else None
+    if (len(fft_lengths) == 0 or any(n != int(n) for n in fft_lengths)
+            or any(n < 128 or int(n) & (int(n) - 1) or (largest and n > largest)
+                   for n in fft_lengths)):
+        raise ValueError("fft_lengths must be powers of two from 128%s; got %r"
+                         % (" to 65536 for engine 'hier'" if largest else "", fft_lengths))
+    return tuple(sorted(int(n) for n in fft_lengths))
 
 
 def _settle_device_writes():
@@ -453,6 +466,8 @@ class _TemplateGroup:
                 device=self.device
             )
             fp.set_templates(self.full_spectra())
+            if getattr(self.plan, "_holds", 0):
+                return fp                # every template's spectrum: not kept past the call
             self._flat_plan = fp
         return self._flat_plan
 
@@ -1002,16 +1017,7 @@ class TimeDomainFilterBank:
                 if valid_for_pinned:
                     candidate_ns = valid_for_pinned
         else:
-            # Block sizes are powers of two from 128; the hierarchical engine's gates run up
-            # to 65536. (Anything else failed later, in the kernel or the gate model.)
-            largest = 65536 if self.engine == 'hier' else None
-            if (len(fft_lengths) == 0 or any(n != int(n) for n in fft_lengths)
-                    or any(n < 128 or int(n) & (int(n) - 1) or (largest and n > largest)
-                           for n in fft_lengths)):
-                raise ValueError("fft_lengths must be powers of two from 128%s; got %r"
-                                 % (" to 65536 for engine 'hier'" if largest else "",
-                                    fft_lengths))
-            candidate_ns = tuple(sorted(int(n) for n in fft_lengths))
+            candidate_ns = _checked_block_sizes(fft_lengths, self.engine)
 
         # Peak granularity the caller asks for (samples); None keeps one peak per block.
         self.binsize = int(binsize) if binsize else None
@@ -2021,9 +2027,8 @@ class TimeDomainFilterBank:
         self.set_reference(w, delta_f=df)
 
     _window_layout = staticmethod(_window_layout)   # _windows._window_layout
-    #: Whether a correlation over short windows may lay its blocks from them (_windows_layout):
-    #: a search's middle banks. Elsewhere it equals the whole correlation there bit for bit.
-    _lays_short_calls = False
+    #: Whether a series' block spectra are kept (keep_series), for calls that share its blocks.
+    _keeps_series = False
 
     def _call_windows(self, windows, S):
         """A call's windows over a series of S samples, normalised, with their cache key.
@@ -2060,14 +2065,13 @@ class TimeDomainFilterBank:
         for the bank's calls and one for single-template calls (single): a follow-up's
         windows replaced the bank calls' layout, and half the leaf calls of a pycbc GPU job
         (13,529 of 26,588) laid their blocks out again. binned: the call's peak bins are its
-        windows', so its blocks may lie anywhere: a short CPU call's are laid from its window
-        (without a bin size a block is a bin, and the series' own grid is the answer's)."""
-        short = binned and not single and _device.parse(self.device).kind == "cpu"
-        cache_key = (cache_key, short)
+        windows', so a CPU call's blocks are laid from them rather than on the series' grid."""
+        on_grid = not binned or single or _device.parse(self.device).kind != "cpu"
+        cache_key = (cache_key, on_grid)
         name = "_cached_single_layout" if single else "_cached_layout"
         layout = getattr(g, name, None)
         if layout is None or layout[0] != cache_key:
-            bstarts, bws, bwe = self._window_layout(g, W, S, short=short)
+            bstarts, bws, bwe = self._window_layout(g, W, S, on_grid=on_grid)
             setattr(g, name, (cache_key, bstarts, bws, bwe))
             return bstarts, bws, bwe
         return layout[1:]
@@ -2615,8 +2619,7 @@ class TimeDomainFilterBank:
         (block starts, per-block copy-out bounds or None, the runs it fills, the flat
         [a0, b0, a1, b1, ...] edges of the runs it clears). Cached per group for a few
         recent (S, W, support): a search asks the same each chunk."""
-        short = self._lays_short_calls and not self.__dict__.get("_keeps_series", False)
-        key = (S, W.tobytes(), None if support is None else support.tobytes(), short)
+        key = (S, W.tobytes(), None if support is None else support.tobytes(), self._keeps_series)
         cache = g.__dict__.setdefault('_windows_layouts', OrderedDict())
         hit_ = cache.get(key)
         if hit_ is not None:
@@ -2628,44 +2631,31 @@ class TimeDomainFilterBank:
         if W.shape[0]:
             cplan = g.get_correlation_plan()
             lo, hi = cplan.valid
-            st, _, _ = _automatic_series_layout(S, cplan.valid)
-            st = np.asarray(st, dtype=np.uintp)
+            if cplan._gpu is None and not self._keeps_series:
+                st = _blocks_over(W, lo, hi)
+            else:
+                # on the series' own grid, where calls over other windows find the same blocks
+                st = np.asarray(_automatic_series_layout(S, cplan.valid)[0], dtype=np.int64)
+            b0, b1 = st + lo, np.minimum(st + hi, S)
+            j = np.searchsorted(W[:, 1], b0, side='right')   # first window ending after b0
+            hit = j < W.shape[0]
+            hit[hit] = W[j[hit], 0] < b1[hit]
+            st, c0, c1 = st[hit], b0[hit], b1[hit]
             if st.size:
-                b0 = st.astype(np.int64) + lo
-                b1 = np.minimum(st.astype(np.int64) + hi, S)
-                j = np.searchsorted(W[:, 1], b0, side='right')   # first window ending after b0
-                hit = j < W.shape[0]
-                hit[hit] = W[j[hit], 0] < b1[hit]
-                st = st[hit]
-                # The series' own grid of blocks, from its first sample, meets a short window
-                # anywhere: the 8 s a low-latency update computes of a middle filter took three
-                # 16384-sample blocks where two hold it. A search's short calls have theirs laid
-                # from the windows where that takes fewer, unless they share the blocks of a kept
-                # series.
-                if cplan._gpu is None and 0 < st.size <= _SHORT_CALL and short:
-                    fewest = _fewest_blocks(W, lo, hi)
-                    if fewest.size < st.size:
-                        st = fewest
-                        b0 = st.astype(np.int64) + lo
-                        b1 = np.minimum(st.astype(np.int64) + hi, S)
-                        j = np.searchsorted(W[:, 1], b0, side='right')
-                        hit = np.ones(st.size, dtype=bool)
-                if st.size:
-                    c0, c1 = b0[hit], b1[hit]
-                    if cplan._gpu is None:
-                        # Each block writes only from the first window it meets to the end
-                        # of the last: no overhang computed into dest and then cleared.
-                        jl = np.searchsorted(W[:, 0], c1, side='left') - 1
-                        c0 = np.maximum(c0, W[j[hit], 0])
-                        c1 = np.minimum(c1, W[jl, 1])
-                        s64 = st.astype(np.int64)
-                        bounds = np.ascontiguousarray(np.stack([c0 - s64, c1 - s64], axis=1),
-                                                      dtype=np.uintp)
-                    # the blocks are in order and disjoint: runs break where one ends short
-                    brk = np.flatnonzero(c0[1:] > c1[:-1]) + 1
-                    written = np.stack([c0[np.concatenate(([0], brk))],
-                                        c1[np.concatenate((brk - 1, [c1.size - 1]))]], axis=1)
-                    keep = _intersect_runs(W, written)      # W: sorted, disjoint
+                if cplan._gpu is None:
+                    # Each block writes only from the first window it meets to the end
+                    # of the last: no overhang computed into dest and then cleared.
+                    jl = np.searchsorted(W[:, 0], c1, side='left') - 1
+                    c0 = np.maximum(c0, W[j[hit], 0])
+                    c1 = np.minimum(c1, W[jl, 1])
+                    bounds = np.ascontiguousarray(np.stack([c0 - st, c1 - st], axis=1),
+                                                  dtype=np.uintp)
+                # the blocks are in order and disjoint: runs break where one ends short
+                brk = np.flatnonzero(c0[1:] > c1[:-1]) + 1
+                written = np.stack([c0[np.concatenate(([0], brk))],
+                                    c1[np.concatenate((brk - 1, [c1.size - 1]))]], axis=1)
+                keep = _intersect_runs(W, written)      # W: sorted, disjoint
+            st = st.astype(np.uintp)
         # the complement of what is filled, as runs
         edges = np.concatenate(([0], keep.ravel(), [S]))
         if support is not None:

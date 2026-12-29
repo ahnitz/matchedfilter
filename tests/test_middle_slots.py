@@ -97,11 +97,11 @@ def test_host_outputs_on_unified_memory_are_one_submission(monkeypatch):
 
 
 @pytest.mark.parametrize("cplx", [False, True])
-def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
-    """A window meets the series' own grid of blocks anywhere, so a short one straddled a block
-    more than it needs: the blocks are laid from it, with the same output up to rounding. Over
-    a long window, or a series whose spectra are kept for other calls, the grid stays."""
-    from matchedfilter._windows import _fewest_blocks
+def test_a_window_takes_no_more_blocks_than_hold_it(cplx):
+    """A window meets the series' own grid of blocks anywhere, so it could straddle a block more
+    than it needs: the blocks are laid from it, with the whole correlation's output there up to
+    rounding. A series whose spectra are kept for other calls keeps the grid they share."""
+    from matchedfilter._windows import _blocks_over
     rng = np.random.default_rng(31)
     n, S, counts = 4096, 1 << 18, np.array([901, 1201])
     taps = np.zeros((2, 1201), np.complex64 if cplx else np.float32)
@@ -109,28 +109,26 @@ def test_a_short_window_takes_no_more_blocks_than_hold_it(cplx):
         row[:c] = rng.standard_normal(c) + (1j * rng.standard_normal(c) if cplx else 0)
     x = rng.standard_normal(S).astype(np.float32)
     x = x if cplx else x.astype(np.complex64)
-
-    def bank():
-        b = TimeDomainFilterBank(taps, counts, engine="corr", fft_lengths=(n,))
-        b._lays_short_calls = True                  # as a search's middle bank (_InnerBatch)
-        return b
-    full = bank().correlate_series(x)
-    b = bank()
-    g, = b._groups
+    bank = TimeDomainFilterBank(taps, counts, engine="corr", fft_lengths=(n,))
+    full = bank.correlate_series(x)
+    g, = bank._groups
     lo, hi = g.get_correlation_plan().valid
     step = hi - lo
     for span in (100, step - 1, step, step + 1, 2 * step - 5):
         for at in (lo, 3 * step + lo - 40, 5 * step + 700, S - span):
             W = np.array([[at, at + span]])
-            starts, _, _, _ = b._windows_layout(g, S, W, None)
-            assert len(starts) == -(-span // step)
-            got = b.correlate_series(x, windows=W)
+            assert len(bank._windows_layout(g, S, W, None)[0]) == -(-span // step)
+            got = bank.correlate_series(x, windows=W)
             np.testing.assert_allclose(got[:, at:at + span], full[:, at:at + span], atol=2e-3)
             assert not got[:, :at].any() and not got[:, at + span:].any()
     two = np.array([[9000, 9400], [9000 + step - 10, 9000 + step + 200]])
-    assert _fewest_blocks(two, lo, hi).tolist() == [9000 - lo, 9000 + step - lo]
-    long = np.array([[5000, 5000 + 70 * step]])
-    assert (b._windows_layout(g, S, np.minimum(long, S), None)[0] % step == 0).all()
-    b.keep_series(x)
-    assert (b._windows_layout(g, S, np.array([[3 * step + lo - 40, 3 * step + lo + 40]]), None)[0]
-            % step == 0).all()
+    assert _blocks_over(two, lo, hi).tolist() == [9000 - lo, 9000 + step - lo]
+    # no block before the first lag a filter reaches: a window that ends there has none
+    early = np.array([[0, lo - 5], [3 * step + lo - 40, 3 * step + lo + 40]])
+    assert _blocks_over(early, lo, hi).tolist() == [3 * step - 40]
+    got = bank.correlate_series(x, windows=early)
+    a, b = early[1]
+    np.testing.assert_allclose(got[:, a:b], full[:, a:b], atol=2e-3)
+    assert not got[:, :a].any()
+    bank.keep_series(x)
+    assert (bank._windows_layout(g, S, early, None)[0] % step == 0).all()

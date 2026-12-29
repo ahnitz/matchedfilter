@@ -18,7 +18,7 @@ import numpy as np
 from . import _banktrial, _batches, _core, _gatedraws, _gpuroot, _held, _hierarchical, _steps, gatechain
 from ._choice import playing
 from ._errors import UnsupportedSize
-from .time_domain import (TimeDomainFilterBank, FilterResults, _EMPTY_FILTER_RESULTS,
+from .time_domain import (TimeDomainFilterBank, _checked_block_sizes, FilterResults, _EMPTY_FILTER_RESULTS,
                           _OwnedReference, _SAME_PROFILE, _mapped_zeros, _normalize_windows,
                           _settle_device_writes)
 from .device import parse as _parse_device
@@ -176,21 +176,21 @@ class Root:
     """
 
     def __init__(self, spectrum, band, children=(), profile=None, node_id=None):
-        self.spectrum = (spectrum if callable(spectrum)
-                         else np.ascontiguousarray(spectrum, dtype=np.complex64))
         self.band = (int(band[0]), int(band[1]))
+        self.spectrum = spectrum if callable(spectrum) else self._checked(spectrum)
         self.children = list(children)
         self.profile = profile
         self.node_id = node_id
 
     def read_spectrum(self):
         """The spectrum: the array given, or what the loader returns now."""
-        if not callable(self.spectrum):
-            return self.spectrum
-        spectrum = np.ascontiguousarray(self.spectrum(), dtype=np.complex64)
+        return self._checked(self.spectrum()) if callable(self.spectrum) else self.spectrum
+
+    def _checked(self, spectrum):
+        spectrum = np.ascontiguousarray(spectrum, dtype=np.complex64)
         if spectrum.ndim != 1 or len(spectrum) < self.band[1]:
-            raise ValueError("a root's spectrum loader must return a 1-D spectrum that covers "
-                             "its band (%d bins); got shape %r" % (self.band[1], spectrum.shape))
+            raise ValueError("a root's spectrum must be 1-D and cover its band (%d bins); got "
+                             "shape %r" % (self.band[1], spectrum.shape))
         return spectrum
 
 
@@ -583,7 +583,6 @@ class _InnerBatch:
             self.row_of[int(ci)] = divmod(r, 2) if self.packed else (r, None)
         self.bank = TimeDomainFilterBank(taps, rows_counts, engine="corr", device=device,
                                          **(options or {}))
-        self.bank._lays_short_calls = True
         for g in self.bank._groups:
             plan = g.get_correlation_plan()
             # what correlating the rows' series allocates on first use, allocated now
@@ -899,7 +898,7 @@ class HierarchicalSearch:
         up to the remaining headroom within ``memory_budget`` (``_core.map_keep``;
         ``_core.map_stats()`` counts them); what the next block's first chunk has not taken
         is given back to the system before its leaf hooks run, and all of it when the root's
-        run ends. The results are those without a budget, bit for bit, when
+        run ends. The results are those without a budget, up to rounding, when
         every call runs the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the
         key's trial already settled), for ``windows`` and hooks whose answers do not depend
         on the order in which hooks have run. While a trial is open, the budgeted run may
@@ -933,10 +932,16 @@ class HierarchicalSearch:
         if "threshold" in self.leaf_options:
             raise ValueError("the leaf threshold is the search's (threshold, envelope_floor), "
                              "not a leaf option")
+        hold = self.leaf_options.get("hold", "spectra")
+        if hold not in _hierarchical.HOLDS:
+            raise ValueError("hold must be one of %s; got %r"
+                             % (", ".join(_hierarchical.HOLDS), hold))
         self.inner_options = dict(inner_options or {})
         if set(self.inner_options) - {"fft_lengths"}:
             raise ValueError("inner_options takes fft_lengths only; got %s"
                              % sorted(self.inner_options))
+        if self.inner_options.get("fft_lengths") is not None:
+            _checked_block_sizes(self.inner_options["fft_lengths"], "corr")
         self.context = int(context)
         if self.context < 0:
             raise ValueError("context must be non-negative")
@@ -952,6 +957,9 @@ class HierarchicalSearch:
         # The device every leaf bank and inner batch runs on: the leaf option, MF_DEVICE's
         # where None (device.parse), as a bank built with it reads it.
         self._device = _parse_device(self.leaf_options.get("device"))
+        if hold != "spectra" and self._device.kind != "cpu":
+            raise ValueError("hold=%r runs on the CPU only; this search's leaves run on %s"
+                             % (hold, self._device))
         if memory_budget is not None:
             try:
                 budget = float(memory_budget)
@@ -984,7 +992,6 @@ class HierarchicalSearch:
         self._chunk_plans = {}           # root -> its CPU chunks' keys -> _ChunkPlan, latest last
         self._rows = {}                  # a batch's place in its root's tree, and its length ->
         #                                  the _Rows every root's batch there writes (CPU)
-        self._chunk_roots = {}              # root -> whether its chunks run as one table
         self._root_outs = {}             # (root, channel, n, parity) -> output buffer
         self._root_psd_buf = None        # reusable host scratch for BlockInput(..., psds=...)
         self._root_pos = {}              # channel -> its position (a GPU search's root buffers)
@@ -993,8 +1000,7 @@ class HierarchicalSearch:
         self._root_spectrum = None       # the running root's spectrum (Root.read_spectrum)
         self._root_tmpl = set()          # (root, n) whose spectrum the device holds this run
         self._blocks = {}                # root -> its last run's blocks of children (a budget)
-        self._running = False            # a run is in progress (a nested run is refused
-        #                                  under a budget)
+        self._running = False            # a run is in progress (another is refused)
         self._block_nodes = set()        # the inner nodes of the block running (a budget)
         self._trial_run = None           # the leaf banks' joint trials of a run under a budget
         self._block_held = {}            # root -> per block of its last run, (bytes held at the
@@ -1167,8 +1173,9 @@ class HierarchicalSearch:
         For a search that runs over new data for as long as its process lives: called once
         its banks are built (after its first run), it gives back the calibration's simulated
         draws and plans, and the memory building left free, a few hundred megabytes whatever
-        the bank's size. They are the process's, so other searches' too; a bank built or
-        calibrated later computes what it needs again.
+        the bank's size. They are the process's, so other searches' too: no other thread may be
+        building or calibrating a bank meanwhile, and one built later computes what it needs
+        again.
         """
         _gatedraws.release_draws()
         gatechain.release_plans()
@@ -1311,7 +1318,7 @@ class HierarchicalSearch:
         ``on_peaks`` for earlier chunks only (not every block's, as without a budget), no
         ``on_chunk`` at all before the last block (``on_chunk`` runs after a chunk's last
         block, by which time every chunk has been asked about), and every ``on_series`` up
-        to chunk k. The peaks equal those without a budget, bit for bit, when every call runs
+        to chunk k. The peaks equal those without a budget, up to rounding, when every call runs
         the same arm of its key's joint leaf trial (MF_AUTOTUNE=0, or the trial already
         settled), for ``windows`` and hooks whose answers do not depend on the order in which
         hooks have run; while a trial is open, some chunks may run another, equally valid
@@ -1324,21 +1331,12 @@ class HierarchicalSearch:
         # A GPU search's plans take their scratch from the device's arena while it runs
         # (_gpuhost.Arena, _gpuroot.device_arena); it keeps the arena between its runs, until
         # another search takes it and what its plans built on it is released.
-        # Under a budget a run holds per-chunk state (the root outputs, the spectra kept of
-        # them, the block's banks) that a run started from one of its hooks would rewrite and
-        # release under it: refused. So is one over several roots, which would rewrite the rows
-        # the outer root's series are in. A nested run over the one root is exact.
-        if self.memory_budget is not None and self._running:
-            raise RuntimeError("HierarchicalSearch.run called from a hook of a run of the same "
-                               "search under a memory budget: the nested run would rewrite "
-                               "and release the outer run's per-chunk state; use another "
-                               "search for it")
-        if self._shares_rows and self._running and len(self.roots) > 1:
-            raise RuntimeError("HierarchicalSearch.run called from a hook of a run of the same "
-                               "search over several roots: they share the memory their series "
-                               "are computed in, so the nested run would rewrite the outer "
-                               "root's; use another search for it")
-        outer = self._running, self._root_spectrum
+        # A run writes the search's own series, rows and per-chunk state: another started
+        # meanwhile (from a hook, or by another thread) would rewrite what this one reads.
+        if self._running:
+            raise RuntimeError("this HierarchicalSearch is already running: a hook or another "
+                               "thread cannot run it again until that run ends; use another "
+                               "search")
         device = _parse_device(self.leaf_options.get("device"))
         arena = _gpuroot.device_arena(device) if device.kind == "gpu" else None
         lease = arena.begin(self) if arena is not None else None
@@ -1351,7 +1349,7 @@ class HierarchicalSearch:
                 _banktrial._note_production(self.leaf_options.get("device"),
                                      self.timings["leaf"] - leaf0, self._leaf_calls)
         finally:
-            self._running, self._root_spectrum = outer
+            self._running, self._root_spectrum = False, None
             self._root_psd_buf = None
             try:
                 self._give_root_outputs()
@@ -2072,11 +2070,9 @@ class HierarchicalSearch:
         whose every inner correlation of a chunk is deferred to the chunk's table, and no
         trial of the leaf banks is open or playing (a trial takes its rounds on the leaf
         calls, through filter_series_many)."""
-        ok = self._chunk_roots.get(id(root))
-        if ok is None:
-            # (a leaf bank's device is the search's leaf option, MF_DEVICE's where None, and
-            # the inner batches' rows are on the host there)
-            ok = self._chunk_roots[id(root)] = self._device.kind == "cpu"
+        # (a leaf bank's device is the search's leaf option, MF_DEVICE's where None, and the
+        # inner batches' rows are on the host there)
+        ok = self._device.kind == "cpu"
         if not playing():
             # A bank of the round that decided its trial takes the winner at its next call,
             # which a leaf with no window left never makes: take it here, before the chunk,

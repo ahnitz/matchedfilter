@@ -364,8 +364,10 @@ def test_a_root_spectrum_loader_is_read_once_a_run_and_not_kept():
         for key, w in want.items():
             np.testing.assert_array_equal(got[key][2], w[2])
     loaded.spectrum = lambda: spectrum[:100]
-    with pytest.raises(ValueError, match="covers its band"):
+    with pytest.raises(ValueError, match="cover its band"):
         search.run(inputs)
+    with pytest.raises(ValueError, match="cover its band"):
+        Root(spectrum[:100], root.band)
 
 
 def test_a_search_runs_on_after_its_setup_memory_is_released():
@@ -381,15 +383,6 @@ def test_a_search_runs_on_after_its_setup_memory_is_released():
     for key, w in want.items():
         for a, b in zip(got[key], w):
             np.testing.assert_array_equal(a, b)
-
-
-def test_a_nested_run_over_several_roots_is_refused():
-    roots = [_root(np.random.default_rng(18 + i), 2, "r%d" % i) for i in range(2)]
-    search = HierarchicalSearch(roots, 3.0, leaf_options=dict(fft_lengths=(N,), binsize=2048))
-    inputs = _noise_inputs(np.random.default_rng(20))
-    with pytest.raises(RuntimeError, match="several roots"):
-        search.run(inputs, on_peaks=lambda ctx: search.run(inputs))
-    search.run(inputs)
 
 
 def test_a_root_visits_its_own_banks_only():
@@ -435,5 +428,32 @@ def test_inner_options_set_the_middle_filters_blocks():
     for key, w in found[0].items():
         np.testing.assert_array_equal(found[1][key][1], w[1])
         np.testing.assert_allclose(found[1][key][2], w[2], atol=2e-5)
-    with pytest.raises(ValueError, match="fft_lengths only"):
-        HierarchicalSearch([], 3.0, inner_options=dict(engine="flat"))
+    for bad, message in ((dict(engine="flat"), "fft_lengths only"),
+                         (dict(fft_lengths=(1000,)), "powers of two")):
+        with pytest.raises(ValueError, match=message):
+            HierarchicalSearch([], 3.0, inner_options=bad)
+    with pytest.raises(ValueError, match="hold must be one of"):
+        HierarchicalSearch([], 3.0, leaf_options=dict(hold="nothing"))
+
+
+def test_a_held_bank_stays_small_when_its_hits_are_filtered_again():
+    """Filtering each template by itself, and the bank below its threshold, makes full spectra:
+    a bank that holds none keeps a few of them at most, and finds what one that does finds."""
+    rng = np.random.default_rng(33)
+    taps, counts = _chirps(rng, 60)
+    x = _series(rng, taps, counts, size=1 << 16)
+    found, grown = [], []
+    for hold in ("spectra", "screeners"):
+        bank = _bank(taps, counts, hold=hold)
+        bank.filter_series(x)
+        before = bank.nbytes
+        got = [_peaks(bank.filter_series(x, windows=[(2000, 40000)], template_index=t,
+                                         threshold=4.5)) for t in range(len(counts))]
+        got.append(_peaks(bank.filter_series(x, threshold=4.5)))
+        found.append(got)
+        grown.append(bank.nbytes - before)
+    for a, b in zip(*found):
+        np.testing.assert_array_equal(a[1], b[1])
+        np.testing.assert_allclose(a[2], b[2], atol=2e-4)
+    # one full spectrum of every template is 60 x 8 KB
+    assert grown[1] < 0.5 * 60 * 8 * N < grown[0]

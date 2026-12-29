@@ -35,7 +35,7 @@ def _single_step(bank, g):
     The group's own arrays (its template indices, taps and counts) are referenced, not copied.
     A template with taps (the bank's taps at the data's rate, as the group keeps them) has its
     spectrum made from them in the extension when a call needs it, into a slot of the group's
-    store of template spectra (``_core.SpectrumStore``: up to ``min(T, 256)`` slots, each
+    store of template spectra (``_core.SpectrumStore``: up to 256 slots, 8 with ``hold``, each
     allocated when a template first takes it, the least recently used given up first), which
     every table compiled from the group shares; a template never asked for holds nothing. Any
     other template's spectrum (a resampled bank's, or one whose taps do not fit a block) is
@@ -66,7 +66,9 @@ def _single_step(bank, g):
         counts, taps = bank.tap_counts[g.template_indices], g.taps
         # a template whose taps do not fit a block has its spectrum given
         given = np.flatnonzero((counts < 1) | (counts > g.n))
-        store = _core.SpectrumStore(min(nt, 256), g.n)
+        # as many as a search's follow-ups return to; a few where the bank is to stay small
+        slots = 8 if bank.hold != "spectra" else 256
+        store = _core.SpectrumStore(min(nt, slots), g.n)
     if given.size:
         spectra = np.array(g.full_spectra(given), dtype=np.complex64, copy=True, order="C")
         spectrum_rows = np.full(nt, -1, dtype=np.int64)

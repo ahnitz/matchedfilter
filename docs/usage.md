@@ -327,7 +327,7 @@ data and what the run keeps so that nothing is computed twice: the root's output
 chunk, and the block spectra of it that the middles' correlations read (two to four times
 the root output's size for each block-size group of the middles). Nor does it cover the search's read-only copies of the roots'
 profiles (a fine-grid reference per root and profile, about 4 MB each in production). The
-peaks are those without a budget, bit for bit, when every call runs the same arm of its
+peaks are those without a budget, up to rounding, when every call runs the same arm of its
 key's joint leaf trial (`MF_AUTOTUNE=0`, or the key's trial already settled), for a
 `windows` and hooks whose answers do not depend on the order in which hooks have run.
 While a trial is open, the budgeted run may run another arm -- an equally valid

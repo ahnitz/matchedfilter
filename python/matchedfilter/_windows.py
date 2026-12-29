@@ -84,51 +84,47 @@ def _normalize_windows(windows, S: int) -> np.ndarray:
     return np.asarray(merged, dtype=np.int64)
 
 
-#: The most blocks a window (or a correlation's windows) may take on the series' own grid for
-#: them to be laid from the window instead where that takes fewer: past it one block is under
-#: 2% of the call.
-_SHORT_CALL = 64
-
-
-def _fewest_blocks(W: np.ndarray, lo: int, hi: int):
-    """Starts of the fewest blocks whose valid lags [lo, hi) cover the sorted, disjoint windows
-    W: the first block's valid span begins at the first window, and each next one's where the
-    last one's ends or at the next window it does not reach. The spans are disjoint."""
-    starts, done = [], -1
+def _blocks_over(W: np.ndarray, lo: int, hi: int) -> np.ndarray:
+    """Starts (int64) of the fewest n-sample blocks whose valid lags [lo, hi) cover the sorted,
+    disjoint windows W of a series: the first valid span begins at the first window, and each
+    next one where the last ends, or at the next window that reaches past it. Spans are
+    disjoint. No block computes a sample before lo."""
+    step = hi - lo
+    parts, done = [np.empty(0, dtype=np.int64)], lo
     for v0, v1 in W.tolist():
         at = max(v0, done)
-        while at < v1:
-            start = max(0, at - lo)
-            starts.append(start)
-            at = done = start + hi
-    return np.asarray(starts, dtype=np.uintp)
+        if at < v1:
+            parts.append(np.arange(at - lo, v1 - lo, step, dtype=np.int64))
+            done = int(parts[-1][-1]) + hi
+    return np.concatenate(parts)
 
 
-def _window_layout(g, W: np.ndarray, S: int, short: bool = False):
+def _window_layout(g, W: np.ndarray, S: int, on_grid: bool = True):
     """Block entries (start, window start, window end) for normalised windows W.
 
     One entry per (block, window) pair: two windows inside one block give
     two entries for the same start, each with its own peak-search span, so
     a peak in the gap can never be reported or displace a real one.
-    Per window this is the bank's established vectorised layout, on the series' own grid of
-    blocks. short: lay a short window's blocks from the window instead where that takes fewer
-    (_SHORT_CALL): blocks are transformed a vector at a time, so a 17th costs what 16 do. Each
-    window by itself, so a call over several gives what a call over each does."""
+
+    on_grid: blocks start at multiples of the valid span from the series' first sample, so
+    calls over different windows share them; without a bin size, where a block is a bin, they
+    are the answer's bins. Otherwise each window's are laid from its own start, which can take
+    one fewer: blocks are transformed a vector at a time, so a 17th costs what 16 do. Each
+    window by itself either way, so a call over several gives what a call over each does."""
     STEP = g.n_valid
     c_bad = g.c_bad
     parts_t, parts_s, parts_e = [], [], []
     for v_start, v_stop in W.tolist():
-        first_block_idx = max(0, (v_start - c_bad) // STEP)
-        # Only starts whose valid span can intersect this window. Building the
-        # whole remaining series per narrow window makes sparse layouts quadratic.
-        ts = np.arange(first_block_idx * STEP, min(S, v_stop - c_bad), STEP,
-                       dtype=np.int64)
+        if on_grid:
+            first_block_idx = max(0, (v_start - c_bad) // STEP)
+            # Only starts whose valid span can intersect this window. Building the
+            # whole remaining series per narrow window makes sparse layouts quadratic.
+            ts = np.arange(first_block_idx * STEP, min(S, v_stop - c_bad), STEP,
+                           dtype=np.int64)
+        else:
+            ts = _blocks_over(np.array([[v_start, v_stop]]), c_bad, c_bad + STEP)
         if not ts.size:
             continue
-        if short and ts.size <= _SHORT_CALL:
-            fewest = _fewest_blocks(np.array([[v_start, v_stop]]), c_bad, c_bad + STEP).astype(np.int64)
-            if fewest.size < ts.size:
-                ts = fewest
         # The first block ends after v_start and the exclusive stop keeps every
         # block's valid start before v_stop, so every generated block intersects.
         bvt0 = ts + c_bad

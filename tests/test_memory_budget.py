@@ -973,27 +973,17 @@ def test_a_budget_with_the_joint_trial_open_across_blocks(monkeypatch, tmp_path)
         gc.enable()
 
 
-def test_a_hook_running_the_same_budgeted_search_again_is_refused():
-    """A hook that runs the same search again would rewrite the outer run's root outputs
-    and release its state under a budget: refused by name. Without a budget it is allowed
-    (and exact)."""
+@pytest.mark.parametrize("budget", [None, FLOOR])
+def test_a_hook_running_the_same_search_again_is_refused(budget):
+    """A run from a hook of the same search would rewrite the series the hook reads: refused,
+    and the search runs again once the outer run has ended."""
     rng = np.random.default_rng(48)
     root = _two_levels(rng, ("A",))
     inputs = _inputs(rng, ("A",), nblocks=2)
-    for budget in (None, FLOOR):
-        search = _search(root, budget)
-        nested = []
-
-        def on_peaks(ctx):
-            if not nested:
-                nested.append(1)
-                search.run(inputs)
-        if budget is None:
-            search.run(inputs, on_peaks=on_peaks)
-        else:
-            with pytest.raises(RuntimeError, match="memory budget"):
-                search.run(inputs, on_peaks=on_peaks)
-            search.run(inputs)                        # usable again afterwards
+    search = _search(root, budget)
+    with pytest.raises(RuntimeError, match="already running"):
+        search.run(inputs, on_peaks=lambda ctx: search.run(inputs))
+    search.run(inputs)
 
 
 def test_a_middle_without_series_is_told_apart_from_another_blocks_middle():
