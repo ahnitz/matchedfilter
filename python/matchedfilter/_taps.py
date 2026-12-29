@@ -5,8 +5,6 @@ plans, follow-up steps and spectra all read the one object; nothing else holds t
 """
 import numpy as np
 
-from . import _core
-
 
 def tap_rows(taps, stride, rows=None):
     """The taps of a _core.Taps as they were given.
