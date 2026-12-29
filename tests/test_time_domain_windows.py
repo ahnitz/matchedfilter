@@ -635,3 +635,27 @@ def test_a_short_window_of_a_bank_takes_the_fewest_blocks():
     np.testing.assert_array_equal(got.template_indices[a], want.template_indices[b])
     np.testing.assert_array_equal(got.sample_indices[a], want.sample_indices[b])
     np.testing.assert_allclose(got.snr[a], want.snr[b], atol=2e-4)
+
+
+def test_bins_are_those_of_the_blocks_filtered():
+    """A single-template call lays its blocks on the series' grid and the bank's from the window:
+    after one, the other over the same windows still bins its peaks from its own blocks."""
+    rng = np.random.default_rng(43)
+    taps, x = rng.standard_normal((6, 300)).astype(np.float32), None
+    taps /= np.linalg.norm(taps, axis=1)[:, None]
+    x = (rng.standard_normal(S) + 1j * rng.standard_normal(S)).astype(np.complex64)
+    kw = dict(windows=[(5000, 13000), (14001, 20000)], binsize=192, threshold=2.0)
+
+    def bank():
+        return TimeDomainFilterBank(taps, engine="flat", fft_lengths=(1024,), threshold=2.0)
+    want_all, want_one = bank().filter_series(x, **kw), bank().filter_series(x, template_index=2, **kw)
+    used = bank()
+    for _ in range(2):
+        for want, one in ((want_one, dict(template_index=2)), (want_all, {})):
+            used._defer = -1                 # each group's own calls, as a batch's (not a step table)
+            got = used.filter_series(x, **kw, **one)
+            used._defer = 0
+            got = got.result() if hasattr(got, "result") else got
+            np.testing.assert_array_equal(got.template_indices, want.template_indices)
+            np.testing.assert_array_equal(got.sample_indices, want.sample_indices)
+            np.testing.assert_allclose(got.snr, want.snr, atol=2e-5)

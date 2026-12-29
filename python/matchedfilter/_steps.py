@@ -1015,7 +1015,7 @@ def _compile_steps(calls, corr_calls=(), scaled=(), split_modes=True, scheduled=
             bs = int(binsize) if binsize is not None else (bank.binsize or N)
             bph = None
             if aligned:
-                bph = _bin_phases(g, plan, W, cache_key, bs, bstarts, bws, bwe)
+                bph = _bin_phases(g, plan, W, bs, bstarts, bws, bwe)
                 if bph is not None and bs not in merge_bs:
                     merge_bs.append(bs)
             for sub_st, sub_ws, sub_we, sub_ph in _blocks_by_bin_count(plan, N, bs, bstarts,

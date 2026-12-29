@@ -2235,7 +2235,7 @@ class TimeDomainFilterBank:
             bs = int(binsize) if binsize is not None else (self.binsize or N)
             bph = None
             if aligned:
-                bph = _bin_phases(g, active_plan, W, cache_key, bs, bstarts, bws, bwe)
+                bph = _bin_phases(g, active_plan, W, bs, bstarts, bws, bwe)
                 if bph is not None and bs not in merge_bs:
                     merge_bs.append(bs)
             # A repeat of a deferred call this group's plan has made before goes straight to
@@ -3356,15 +3356,16 @@ def _dif_plan(plan):
             and not getattr(plan, '_is_hierarchical', False))
 
 
-def _bin_phases(g, plan, W, cache_key, bs, bstarts, bws, bwe):
+def _bin_phases(g, plan, W, bs, bstarts, bws, bwe):
     """Each block's bin phase for windows W at bin size bs, or None where every window's
     bins already start at its blocks' window starts (`_window_bin_phases`).
 
     Every entry is padded to the call's largest bin count: an entry with fewer bins starts
     its numbering whole bins earlier (empty bins before its window), so the group is one
     call rather than one per bin count; each call pays its setup and the Q15 screen's
-    preparation again. The group memoises the phases under (cache_key, bs)."""
-    pkey = ('_bin_phase', cache_key, bs)
+    preparation again. The group memoises the phases by what they are worked out from: one
+    template's blocks and the bank's lie differently over the same windows (_group_blocks)."""
+    pkey = (W.tobytes(), bstarts.tobytes(), bs)
     memo = g.__dict__.setdefault('_phase_memo', {})
     if pkey not in memo:
         if len(memo) >= 16:

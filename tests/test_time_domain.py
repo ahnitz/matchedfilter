@@ -438,7 +438,8 @@ def test_correlate_series_window():
     res_slice = bank.correlate_series(data, windows=v_slice)
 
     # Valid slice window must match full
-    np.testing.assert_allclose(res_slice[:, 20000:40000], res_full[:, 20000:40000], atol=1e-5)
+    np.testing.assert_allclose(res_slice[:, 20000:40000], res_full[:, 20000:40000],
+                               atol=2e-6 * abs(res_full).max())
     # Outside margins must remain zero
     assert np.all(res_slice[:, :14000] == 0)
     assert np.all(res_slice[:, 45000:] == 0)

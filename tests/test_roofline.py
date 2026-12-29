@@ -71,6 +71,7 @@ def test_fine_counts_exact(setup, threshold):
 
 def test_middle_counts_exact(setup):
     taps, x = setup
+    BLOCKS = 9                                       # laid from the window: ceil(4000 / 448)
     m = TimeDomainFilterBank(taps, engine="corr", fft_lengths=[N])
     s0 = _roofline.snapshot([m], [])
     m.correlate_series(x, windows=WIN)
