@@ -395,18 +395,16 @@ while True:
   of the work. Divide the block's spectrum by the noise spectrum once and pass that, rather
   than `psds`, which has every root divide it again.
 
-Measured on one core of a busy Zen 5 desktop: 12 roots of an Einstein Telescope bank
-(1024 s blocks, 49,372 templates of 297 complex taps on average, in leaves of 86; 1024-sample
-blocks, bands 64/128/256):
+Measured on one Zen 5 core: 12 roots of an Einstein Telescope bank (1024 s blocks, 49,372
+templates of 297 complex taps on average, in leaves of 86; 1024-sample blocks, bands
+128/256/512 Hz). The work is in instructions, against `hold="spectra"` with the same
+settings:
 
-| | leaf bytes a template | templates in real time a core |
-|---|---|---|
-| 0.1.0a11 | 46,500 | 15.4 M |
-| default | 19,000 | 15.2 M |
-| `hold_spectra=False` | 6,900 | 14.7 M |
-
-With `hold_spectra=False`, an update of 8 s of new data took 14 ms a root, 8 ms of it the
-root's own filter, and one of 1 s took 12 ms.
+| `hold` | leaf bytes a template | work, 1 to 16 s of new data | work, 464 s |
+|---|---|---|---|
+| `"spectra"` (default) | 17,200 | 1 | 1 |
+| `"screeners"` | 4,650 | 1.00 | 1.00 |
+| `"taps"` | 2,970 | 1.42 to 1.71 | 1.03 |
 
 ## Devices and supported sizes
 
